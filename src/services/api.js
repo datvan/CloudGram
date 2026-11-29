@@ -34,22 +34,34 @@ async function request(method, path, body, signal, keepalive) {
 
 async function parse(res) {
     let data = {};
+    let code;
     try {
         data = await res.json();
     } catch {
         // an HTML error page from nginx or Cloudflare
-        const error = new ApiError(
-            res.status,
+        code =
             res.status === 429
                 ? "rate_limited"
                 : res.status === 502
                 ? "server_down"
-                : "bad_response",
+                : "bad_response";
+    }
+    if (code || !res.ok) {
+        const error = new ApiError(
+            res.status,
+            code ?? data.error ?? "error",
+            data,
         );
-        error.retryAfter = Number(res.headers?.get("Retry-After")) || 0;
+        const header = res.headers?.get("Retry-After")?.trim();
+        const seconds = /^\d+$/.test(header ?? "") ? Number(header) : NaN;
+        const date = Number.isNaN(seconds) && header ? Date.parse(header) : NaN;
+        error.retryAfter = Number.isFinite(seconds)
+            ? seconds
+            : Number.isFinite(date)
+            ? Math.max(0, (date - Date.now()) / 1000)
+            : 0;
         throw error;
     }
-    if (!res.ok) throw new ApiError(res.status, data.error ?? "error", data);
     return data;
 }
 

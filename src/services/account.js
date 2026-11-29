@@ -457,7 +457,10 @@ export async function logout() {
     const logClosed = closeUploadLog().catch(console.error);
     try {
         // give a pending tree write a moment so it is not lost
-        await Promise.race([flush(), new Promise((r) => setTimeout(r, 4000))]);
+        await Promise.race([
+            flush({ force: true }),
+            new Promise((r) => setTimeout(r, 4000)),
+        ]);
     } catch {
         // signing out anyway; the user asked to
     }

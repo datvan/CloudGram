@@ -42,6 +42,61 @@ test.after(() => {
     globalThis.URL = originalUrl;
 });
 
+test("spread out writes coalesce and count cap flushes early", async () => {
+    store.setThumbKey(key);
+    calls.length = 0;
+    status = 200;
+    handler = () => ({});
+    const first = store.storeThumb(bytes);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const second = store.storeThumb(bytes);
+    assert.equal(calls.length, 0);
+    await Promise.all([first, second]);
+    assert.equal(calls.length, 1);
+    assert.equal(Object.keys(calls[0].thumbs).length, 2);
+
+    calls.length = 0;
+    const start = Date.now();
+    await Promise.all(
+        Array.from({ length: 64 }, () => store.storeThumb(bytes)),
+    );
+    assert.equal(calls.length, 1);
+    assert.ok(Date.now() - start < 1400);
+});
+
+test("429 cooldown rejects puts and resumes after Retry-After", async () => {
+    store.setThumbKey(key);
+    const originalFetch = globalThis.fetch;
+    const originalNow = Date.now;
+    let now = originalNow();
+    let requests = 0;
+    Date.now = () => now;
+    globalThis.fetch = async () => {
+        requests++;
+        return requests === 1
+            ? {
+                  ok: false,
+                  status: 429,
+                  headers: { get: () => "2" },
+                  json: async () => ({}),
+              }
+            : { ok: true, status: 200, json: async () => ({}) };
+    };
+    try {
+        assert.equal(await store.storeThumb(bytes), null);
+        assert.equal(await store.storeThumb(bytes), null);
+        now += 1999;
+        assert.equal(await store.storeThumb(bytes), null);
+        assert.equal(requests, 1);
+        now++;
+        assert.ok(await store.storeThumb(bytes));
+        assert.equal(requests, 2);
+    } finally {
+        Date.now = originalNow;
+        globalThis.fetch = originalFetch;
+    }
+});
+
 test("store batches 70 encrypted thumbnails", async () => {
     store.setThumbKey(key);
     calls.length = 0;

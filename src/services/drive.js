@@ -66,6 +66,10 @@ let snapshot = {
 let dirty = false;
 let pushing = null;
 let pushTimer = null;
+let cooldownUntil = 0;
+let rateLimitBackoff = 0;
+let cooldownWake = null;
+let forceFlush = false;
 let flushPending = null;
 let batchDepth = 0;
 let batchDirty = false;
@@ -266,6 +270,10 @@ export function closeDrive() {
     stopThumbMigration();
     clearTimeout(pushTimer);
     pushTimer = null;
+    cooldownUntil = 0;
+    rateLimitBackoff = 0;
+    cooldownWake?.();
+    forceFlush = false;
     dek = null;
     setThumbKey(null);
     version = 0;
@@ -338,6 +346,7 @@ function markDirty(immediate, saveDelay = PUSH_DELAY) {
         return;
     }
     publish();
+    if (Date.now() < cooldownUntil) return;
     if (saveDelay > PUSH_DELAY && pushTimer) return;
     clearTimeout(pushTimer);
     pushTimer = setTimeout(
@@ -353,15 +362,27 @@ function markDirty(immediate, saveDelay = PUSH_DELAY) {
  * Write the tree out, retrying through version conflicts. Resolves once the
  * server has everything changed before the call.
  */
-export function flush() {
+export function flush({ force = false } = {}) {
     if (!dek) return Promise.resolve();
     if (!dirty && !pushing) return Promise.resolve();
+    if (force && Date.now() < cooldownUntil) {
+        forceFlush = true;
+        cooldownWake?.();
+    }
     if (flushPending) return flushPending;
+    const key = dek;
     const scheduled = Promise.resolve()
         .then(async () => {
             if (pushing) await pushing;
+            while (dek === key && !forceFlush && Date.now() < cooldownUntil) {
+                await new Promise((resolve) => {
+                    cooldownWake = resolve;
+                });
+                cooldownWake = null;
+            }
+            forceFlush = false;
             flushPending = null;
-            if (!dirty || !dek) return;
+            if (!dirty || dek !== key) return;
             pushing = push().finally(() => {
                 pushing = null;
                 publish();
@@ -370,7 +391,10 @@ export function flush() {
             await pushing;
         })
         .catch((error) => {
-            if (flushPending === scheduled) flushPending = null;
+            if (flushPending === scheduled) {
+                flushPending = null;
+                forceFlush = false;
+            }
             throw error;
         });
     flushPending = scheduled;
@@ -427,6 +451,8 @@ async function push() {
                 legacy = false;
                 dirty = dirtyShards.size > 0;
                 syncError = null;
+                cooldownUntil = 0;
+                rateLimitBackoff = 0;
                 ok = true;
                 return;
             } catch (error) {
@@ -448,11 +474,39 @@ async function push() {
                 // Too large will not pass by itself: the same tree is not sent
                 // every 5 s, only once a minute in case the limit was raised
                 clearTimeout(pushTimer);
-                pushTimer = setTimeout(
-                    () => flush().catch(swallow("drive.retryFlush")),
+                let delay =
                     error instanceof ApiError && error.status === 413
                         ? 60000
-                        : 5000,
+                        : 5000;
+                if (error instanceof ApiError && error.status === 429) {
+                    rateLimitBackoff = Math.min(
+                        rateLimitBackoff ? rateLimitBackoff * 2 : 10000,
+                        300000,
+                    );
+                    delay = Math.ceil(
+                        Math.max(
+                            (error.retryAfter || 0) * 1000,
+                            rateLimitBackoff,
+                        ) +
+                            Math.random() * 1000,
+                    );
+                    cooldownUntil = Date.now() + delay;
+                }
+                pushTimer = setTimeout(
+                    function retry() {
+                        const remaining = cooldownUntil - Date.now();
+                        if (remaining > 0) {
+                            pushTimer = setTimeout(
+                                retry,
+                                Math.min(remaining, 2147483647),
+                            );
+                            return;
+                        }
+                        pushTimer = null;
+                        if (cooldownWake) cooldownWake();
+                        else flush().catch(swallow("drive.retryFlush"));
+                    },
+                    Math.min(delay, 2147483647),
                 );
                 throw error;
             }

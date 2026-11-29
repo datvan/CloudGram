@@ -9,6 +9,9 @@ async function harness(initial = { version: 0 }) {
     const forgotten = [];
     let conflict = null;
     let beforeSave = null;
+    let now = 1_000_000;
+    let nextTimer = 0;
+    const timers = new Map();
     const source = (
         await Promise.all(
             ["treeStore.js", "drive.js"].map((name) =>
@@ -23,10 +26,11 @@ async function harness(initial = { version: 0 }) {
         .replace(/^import [\s\S]*?;\r?\n/gm, "")
         .replace(/\bexport /g, "");
     class ApiError extends Error {
-        constructor() {
-            super("version_conflict");
-            this.status = 409;
-            this.code = "version_conflict";
+        constructor(status = 409, code = "version_conflict", retryAfter = 0) {
+            super(code);
+            this.status = status;
+            this.code = code;
+            this.retryAfter = retryAfter;
         }
     }
     const api = {
@@ -77,8 +81,18 @@ async function harness(initial = { version: 0 }) {
         },
         stopThumbMigration() {},
         swallow: () => () => {},
-        setTimeout: (fn, ms) => (ms === 150 ? setTimeout(fn, 0) : 0),
-        clearTimeout,
+        Date: class extends Date {
+            static now() {
+                return now;
+            }
+        },
+        setTimeout: (fn, ms) => {
+            if (ms === 150) return setTimeout(fn, 0);
+            const id = ++nextTimer;
+            timers.set(id, { fn, at: now + ms });
+            return id;
+        },
+        clearTimeout: (id) => timers.delete(id),
         encryptJson: async (_, tree) => ({ ...tree, ct: "x" }),
         decryptJson: async (_, blob) => blob,
     });
@@ -90,6 +104,18 @@ async function harness(initial = { version: 0 }) {
         drive,
         calls,
         forgotten,
+        ApiError,
+        timers,
+        async advance(ms) {
+            now += ms;
+            for (const [id, timer] of timers) {
+                if (timer.at <= now) {
+                    timers.delete(id);
+                    timer.fn();
+                }
+            }
+            await new Promise((resolve) => setImmediate(resolve));
+        },
         get state() {
             return state;
         },
@@ -103,6 +129,130 @@ async function harness(initial = { version: 0 }) {
         },
     };
 }
+
+test("429 cooldown blocks mutations, grows, and resets after success", async () => {
+    const h = await harness();
+    await h.drive.openDrive({});
+    h.drive.createFile({ id: "a", name: "A" });
+    let failures = 2;
+    h.beforeSave(() => {
+        if (failures-- > 0) throw new h.ApiError(429, "rate_limited", 12);
+    });
+    await assert.rejects(h.drive.flush(), { status: 429 });
+    const firstTimer = [...h.timers.values()][0];
+    assert.ok(firstTimer.at >= 1_012_000 && firstTimer.at <= 1_013_000);
+    h.drive.update("a", { name: "B" });
+    assert.equal([...h.timers.values()][0], firstTimer);
+    await h.advance(11_000);
+    assert.equal(h.calls.length, 1);
+    await h.advance(2_000);
+    assert.equal(h.calls.length, 2);
+    const secondTimer = [...h.timers.values()][0];
+    assert.ok(secondTimer.at >= 1_033_000 && secondTimer.at <= 1_034_000);
+    await h.advance(21_000);
+    assert.equal(h.calls.length, 3);
+    assert.equal(h.drive.getSnapshot().error, null);
+    assert.equal(h.drive.getSnapshot().dirty, false);
+    failures = 1;
+    h.drive.update("a", { name: "C" });
+    await assert.rejects(h.drive.flush(), { status: 429 });
+    const resetTimer = [...h.timers.values()][0];
+    assert.ok(resetTimer.at >= 1_046_000 && resetTimer.at <= 1_047_000);
+});
+
+test("cooldown flush callers share the retry and wait for its result", async () => {
+    const h = await harness();
+    await h.drive.openDrive({});
+    h.drive.createFile({ id: "a", name: "A" });
+    h.beforeSave(() => {
+        h.beforeSave(null);
+        throw new h.ApiError(429, "rate_limited", 12);
+    });
+    await assert.rejects(h.drive.flush(), { status: 429 });
+    let done = false;
+    const first = h.drive.flush();
+    assert.equal(h.drive.flush(), first);
+    first.then(
+        () => {
+            done = true;
+        },
+        () => {
+            done = true;
+        },
+    );
+    h.drive.update("a", { name: "B" });
+    await h.advance(11_000);
+    assert.equal(done, false);
+    assert.equal(h.calls.length, 1);
+    await h.advance(2_000);
+    await first;
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.drive.getSnapshot().dirty, false);
+});
+
+test("forced flush skips cooldown", async () => {
+    const h = await harness();
+    await h.drive.openDrive({});
+    h.drive.createFile({ id: "a", name: "A" });
+    h.beforeSave(() => {
+        h.beforeSave(null);
+        throw new h.ApiError(429, "rate_limited", 12);
+    });
+    await assert.rejects(h.drive.flush(), { status: 429 });
+    const waiting = h.drive.flush();
+    await Promise.all([waiting, h.drive.flush({ force: true })]);
+    assert.equal(h.calls.length, 2);
+    await h.advance(13_000);
+    assert.equal(h.calls.length, 2);
+});
+
+test("closing during cooldown settles flush without another request", async () => {
+    const h = await harness();
+    await h.drive.openDrive({});
+    h.drive.createFile({ id: "a", name: "A" });
+    h.beforeSave(() => {
+        throw new h.ApiError(429, "rate_limited", 12);
+    });
+    await assert.rejects(h.drive.flush(), { status: 429 });
+    const waiting = h.drive.flush();
+    await Promise.resolve();
+    h.drive.closeDrive();
+    await waiting;
+    await h.advance(13_000);
+    assert.equal(h.calls.length, 1);
+});
+
+test("Retry-After parses seconds and HTTP dates for JSON and HTML errors", async () => {
+    const { api } = await import("../../src/services/api.js");
+    const originalFetch = globalThis.fetch;
+    try {
+        for (const [body, header, expected] of [
+            ['{"error":"rate_limited"}', "30", 30],
+            ["<html>", "30", 30],
+            [
+                '{"error":"rate_limited"}',
+                new Date(Date.now() + 60_000).toUTCString(),
+                60,
+            ],
+            ["<html>", new Date(Date.now() + 60_000).toUTCString(), 60],
+            ["<html>", "invalid", 0],
+            ['{"error":"rate_limited"}', null, 0],
+        ]) {
+            globalThis.fetch = async () =>
+                new Response(body, {
+                    status: 429,
+                    headers: header ? { "Retry-After": header } : {},
+                });
+            await assert.rejects(api.putTreeShards({}), (error) =>
+                expected === 60
+                    ? error.retryAfter > 58 && error.retryAfter <= 60
+                    : error.retryAfter === expected,
+            );
+        }
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
 
 test("stable hash and legacy migration writes every shard before dropping old tree", async () => {
     const h = await harness({
