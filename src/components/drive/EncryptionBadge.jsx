@@ -1,22 +1,12 @@
 import PropTypes from "prop-types";
-import { useSelector } from "react-redux";
 import { Tooltip } from "@mui/material";
 import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 import LockOpenIcon from "@mui/icons-material/LockOpen";
 
-import { activeEntry } from "../../redux/reducers/progressReducer";
 import { isEncrypted } from "../../services/fileCrypto";
 
 export default function EncryptionBadge({ item }) {
-    const progress = useSelector((state) => activeEntry(state, item?.id));
-    if (
-        !item ||
-        item.type !== "file" ||
-        item.file_id == null ||
-        progress?.type === "QUEUED" ||
-        progress?.type === "UPLOADING"
-    )
-        return null;
+    if (!item || item.type !== "file" || item.file_id == null) return null;
 
     const encrypted =
         isEncrypted(item) &&

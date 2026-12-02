@@ -4,6 +4,33 @@ import { createReencryptQueue } from "../../src/services/reencryptQueue.js";
 import reducer from "../../src/redux/reducers/progressReducer.js";
 import { reencryptProgress } from "../../src/redux/actions/progressAction.js";
 
+test("running progress is throttled except phase changes and completion", async () => {
+    const actions = [];
+    const queue = createReencryptQueue({
+        getRecord: (id) => ({ id }),
+        getClient: () => "client",
+        dispatch: (action) => actions.push(action),
+        reencryptRecord: async (_record, { onProgress }) => {
+            onProgress({ phase: "read", percentage: 1 });
+            onProgress({ phase: "read", percentage: 2 });
+            onProgress({ phase: "upload", percentage: 1 });
+            onProgress({ phase: "upload", percentage: 2 });
+            onProgress({ phase: "upload", percentage: 100 });
+        },
+    });
+    await queue.enqueueReencrypt(["a"]);
+    assert.deepEqual(
+        actions
+            .filter((a) => a.status === "running" && a.phase)
+            .map((a) => [a.phase, a.percentage]),
+        [
+            ["read", 1],
+            ["upload", 1],
+            ["upload", 100],
+        ],
+    );
+});
+
 test("queue runs sequentially, skips unavailable records and continues after failure", async () => {
     const events = [];
     const actions = [];

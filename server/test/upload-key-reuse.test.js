@@ -17,6 +17,7 @@ async function setup(limit = Infinity, thumb = null, ref = null) {
     let serial = 0;
     const deleted = [];
     const uploads = [];
+    const actions = [];
     const client = {
         deleteMessages: async (_peer, ids) => deleted.push(...ids),
         getMessages: async () => [],
@@ -45,20 +46,77 @@ async function setup(limit = Infinity, thumb = null, ref = null) {
         splitSizes: (size, max) => (size > max ? [max, size - max] : [size]),
         pieceName: (name, i) => `${name}.${i}`,
         turns: () => ({ take: async () => {}, give() {} }),
-        uploadParts: async (_client, _input, { resume }) => {
+        uploadParts: async (_client, _input, { resume, onProgress }) => {
             uploads.push({
                 key: resume.enc.key,
                 fileId: resume.fileId,
                 done: resume.done,
             });
+            onProgress?.(1);
             return {};
         },
-        Store: { dispatch() {} },
-        uploadProgress: () => ({}),
+        Store: { dispatch: (action) => actions.push(action) },
+        queueUploadProgress: (dispatch, action) => dispatch(action),
+        uploadProgress: (id, percentage) => ({
+            type: "UPLOADING",
+            id,
+            percentage,
+        }),
         errors: { RPCError: class extends Error {} },
     });
-    return { uploadFile, client, deleted, uploads };
+    return { uploadFile, client, deleted, uploads, actions };
 }
+
+test("quiet upload preserves callbacks without dispatching upload progress", async () => {
+    const { uploadFile, client, actions } = await setup();
+    const progress = [];
+    await uploadFile("id", new File(["abc"], "a"), {
+        client,
+        quiet: true,
+        onProgress: (value) => progress.push(value),
+    });
+    assert.deepEqual(progress, [100]);
+    assert.deepEqual(actions, []);
+    await uploadFile("id", new File(["abc"], "a"), { client });
+    assert.equal(actions[0].type, "UPLOADING");
+});
+
+test("replacement uploads never dispatch UPLOADING for single or split records", async () => {
+    const { uploadFile, client, actions } = await setup();
+    const source = (
+        await readFile(
+            new URL("../../src/services/reencrypt.js", import.meta.url),
+            "utf8",
+        )
+    )
+        .replace(/^import .*;\r?\n/gm, "")
+        .replace(/\bexport /g, "")
+        .replace('import("../utils/downloadFile.js")', "Promise.resolve({})")
+        .replace(
+            'import("../utils/uploadFile.js")',
+            "Promise.resolve({ default: testUploadFile })",
+        )
+        .replace('import("./drive.js")', "Promise.resolve({})");
+    const { realDeps } = vm.runInNewContext(`${source}\n;({ realDeps })`, {
+        testUploadFile: uploadFile,
+        File,
+    });
+    const api = await realDeps();
+    for (const parts of [undefined, [{ size: 2 }, { size: 1 }]]) {
+        const progress = [];
+        await api.uploadEncrypted(
+            { id: "id", name: "a", parts },
+            new Blob(["abc"]),
+            {
+                destination: client,
+                resume: { encrypted: true },
+                onProgress: (value) => progress.push(value),
+            },
+        );
+        assert.equal(progress.at(-1), 100);
+        assert.deepEqual(actions, []);
+    }
+});
 
 test("upload stores a reference or falls back to inline thumbnail", async () => {
     for (const ref of ["ref-1", null]) {
