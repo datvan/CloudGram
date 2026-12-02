@@ -1,6 +1,8 @@
 import { reencryptProgress } from "../redux/actions/progressAction.js";
 import { isEncrypted } from "./fileCrypto.js";
 
+const PROGRESS_EVERY = 250;
+
 export function createReencryptQueue(deps) {
     const pending = [];
     const items = new Map();
@@ -27,18 +29,29 @@ export function createReencryptQueue(deps) {
                 );
                 const client = await deps.getClient();
                 item.controller.signal.throwIfAborted();
+                let lastPhase;
+                let told = 0;
                 await deps.reencryptRecord(record, {
                     source: client,
                     destination: client,
                     signal: item.controller.signal,
                     onProgress: ({ phase, percentage }) => {
-                        if (!item.controller.signal.aborted)
-                            deps.dispatch(
-                                reencryptProgress(item.id, "running", {
-                                    phase,
-                                    percentage,
-                                }),
-                            );
+                        if (item.controller.signal.aborted) return;
+                        const now = performance.now();
+                        if (
+                            phase === lastPhase &&
+                            percentage < 100 &&
+                            now - told < PROGRESS_EVERY
+                        )
+                            return;
+                        lastPhase = phase;
+                        told = now;
+                        deps.dispatch(
+                            reencryptProgress(item.id, "running", {
+                                phase,
+                                percentage,
+                            }),
+                        );
                     },
                 });
                 if (!item.controller.signal.aborted)

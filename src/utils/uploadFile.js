@@ -234,6 +234,7 @@ export default async function uploadFile(
         onRetry,
         onEncryption,
         onProgress,
+        quiet = false,
     } = {},
 ) {
     // bigger than one message takes: raw slices, one message each
@@ -303,6 +304,7 @@ export default async function uploadFile(
         assertCurrent?.();
         const fraction = sentBytes / Math.max(1, file.size);
         onProgress?.(fraction * 100);
+        if (quiet) return;
         const rate = speed(sentBytes);
         const now = performance.now();
         if (fraction < 1 && now - told < PROGRESS_EVERY) return;

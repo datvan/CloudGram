@@ -56,6 +56,7 @@ export async function realDeps() {
                     new File([blob], record.name, { type: record.mime }),
                     {
                         client: destination,
+                        quiet: true,
                         resume,
                         onProgress,
                         assertCurrent:
@@ -79,6 +80,7 @@ export async function realDeps() {
                         ),
                         {
                             client: destination,
+                            quiet: true,
                             resume: partResume,
                             onProgress: (percentage) =>
                                 onProgress?.(
