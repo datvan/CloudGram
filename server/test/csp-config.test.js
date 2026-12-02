@@ -12,8 +12,8 @@ test("nginx permits Cloudflare integrations without arbitrary inline scripts", a
             /add_header Content-Security-Policy "([^"]+)" always;/g,
         ),
     ].map((match) => match[1]);
-    assert.equal(policies.length, 2);
-    assert.equal(policies[0], policies[1]);
+    assert.ok(policies.length >= 2);
+    for (const policy of policies) assert.equal(policy, policies[0]);
     const directives = new Map(
         policies[0].split(";").map((part) => {
             const [name, ...values] = part.trim().split(/\s+/);

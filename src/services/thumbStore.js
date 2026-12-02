@@ -26,8 +26,12 @@ const pending = new Map();
 let waiting = new Set();
 let writeTimer = null;
 let writes = [];
+let writeBytes = 0;
 let writeFlush = Promise.resolve();
 let unavailableUntil = 0;
+let putCooldownUntil = 0;
+let putBackoff = 10000;
+const maxWriteBytes = 3 * 1024 * 1024;
 let forgetTimer = null;
 let forgotten = new Set();
 
@@ -67,7 +71,12 @@ export function forgetThumbs(refs) {
 }
 
 export function storeThumb(input, stats) {
-    if (!input || !key || Date.now() < unavailableUntil)
+    if (
+        !input ||
+        !key ||
+        Date.now() < unavailableUntil ||
+        Date.now() < putCooldownUntil
+    )
         return Promise.resolve(null);
     try {
         let bytes = input;
@@ -81,7 +90,11 @@ export function storeThumb(input, stats) {
         const ref = newThumbRef();
         return new Promise((resolve) => {
             writes.push({ ref, bytes, resolve, epoch: generation, key, stats });
-            if (!writeTimer) writeTimer = setTimeout(flushWrites, 30);
+            writeBytes += 4 * Math.ceil((bytes.byteLength + 16) / 3);
+            if (writes.length >= 64 || writeBytes >= maxWriteBytes) {
+                clearTimeout(writeTimer);
+                writeTimer = setTimeout(flushWrites, 0);
+            } else if (!writeTimer) writeTimer = setTimeout(flushWrites, 1500);
         });
     } catch {
         return Promise.resolve(null);
@@ -92,12 +105,12 @@ function flushWrites() {
     writeTimer = null;
     const queued = writes;
     writes = [];
+    writeBytes = 0;
     writeFlush = writeFlush.then(() => processWrites(queued));
 }
 
 async function processWrites(queued) {
     let offset = 0;
-    const maxBytes = 3 * 1024 * 1024;
     async function worker() {
         while (offset < queued.length) {
             const batch = [];
@@ -106,9 +119,9 @@ async function processWrites(queued) {
                 const item = queued[offset];
                 const ctSize = 4 * Math.ceil((item.bytes.byteLength + 16) / 3);
                 if (batch.length && item.epoch !== batch[0].epoch) break;
-                if (batch.length && size + ctSize > maxBytes) break;
+                if (batch.length && size + ctSize > maxWriteBytes) break;
                 offset++;
-                if (ctSize > maxBytes) {
+                if (ctSize > maxWriteBytes) {
                     item.resolve(null);
                     continue;
                 }
@@ -119,6 +132,7 @@ async function processWrites(queued) {
             try {
                 if (
                     Date.now() < unavailableUntil ||
+                    Date.now() < putCooldownUntil ||
                     batch[0].epoch !== generation
                 )
                     throw new Error("Thumbnail store unavailable");
@@ -129,7 +143,8 @@ async function processWrites(queued) {
                 );
                 if (
                     batch[0].epoch !== generation ||
-                    Date.now() < unavailableUntil
+                    Date.now() < unavailableUntil ||
+                    Date.now() < putCooldownUntil
                 )
                     throw new Error(
                         "Drive changed or thumbnail store unavailable",
@@ -139,12 +154,24 @@ async function processWrites(queued) {
                         batch.map((item, n) => [item.ref, blobs[n]]),
                     ),
                 );
+                putBackoff = 10000;
                 for (const [n, item] of batch.entries()) {
                     if (item.stats && item.epoch === generation)
                         item.stats.bytes += blobs[n].ct.length;
                     item.resolve(item.epoch === generation ? item.ref : null);
                 }
             } catch (error) {
+                if (error?.status === 429) {
+                    const delay =
+                        error.retryAfter > 0
+                            ? error.retryAfter * 1000
+                            : putBackoff;
+                    putCooldownUntil = Math.max(
+                        putCooldownUntil,
+                        Date.now() + delay,
+                    );
+                    putBackoff = Math.min(putBackoff * 2, 5 * 60 * 1000);
+                }
                 if (
                     error?.status === 503 &&
                     error.code === "thumbs_unavailable"
