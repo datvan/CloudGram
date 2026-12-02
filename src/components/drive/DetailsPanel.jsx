@@ -6,6 +6,7 @@ import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 
 import { kindLabel } from "./fileTypes";
 import { FileIcon } from "./FileIcon";
+import EncryptionBadge from "./EncryptionBadge";
 import LabelChips from "./LabelChips";
 import { useDrive } from "../../services/drive";
 import { formatDateTime, formatSize } from "../../utils/format";
@@ -67,6 +68,7 @@ export default function DetailsPanel({ items, folderName, onClose }) {
                         ? `Đã chọn ${items.length} mục`
                         : folderName}
                 </Typography>
+                <EncryptionBadge item={single} />
                 <IconButton onClick={onClose} aria-label="Đóng">
                     <CloseIcon />
                 </IconButton>

@@ -22,6 +22,7 @@ import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
 import ScheduleIcon from "@mui/icons-material/Schedule";
 
 import { FileIcon } from "./FileIcon";
+import EncryptionBadge from "./EncryptionBadge";
 import LabelChips from "./LabelChips";
 import { activeEntry } from "../../redux/reducers/progressReducer";
 import { DRAG_TYPE, kindOf } from "./fileTypes";
@@ -236,6 +237,7 @@ const ListRow = memo(function ListRow({
                     >
                         {item.name}
                     </Typography>
+                    <EncryptionBadge item={item} />
                     {item.starred && (
                         <StarIcon
                             sx={{ fontSize: 16, color: "text.secondary" }}
@@ -571,6 +573,7 @@ const FileCard = memo(function FileCard({ item, index, selected, props }) {
                 >
                     {item.name}
                 </Typography>
+                <EncryptionBadge item={item} />
                 <IconButton
                     size="small"
                     aria-label="Thao tác khác"
