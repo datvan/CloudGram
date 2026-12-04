@@ -10,10 +10,10 @@ import { swallow } from "./diag";
  * is queued and dropped once the file_id is safely in the vault.
  *
  * Entries are encrypted with the vault key, like the tree: they hold file
- * names and Dropbox links. File handles cannot be: IndexedDB stores them as
- * objects, not bytes. They sit in a store of their own, which leaves their
- * names readable to anything with access to this browser profile; that is the
- * price of resuming without picking the files again.
+ * names, full source digests for safe part reuse, and Dropbox links. File handles
+ * cannot be: IndexedDB stores them as objects, not bytes. They sit in a store of
+ * their own, which leaves their names readable to anything with access to this
+ * browser profile; that is the price of resuming without picking the files again.
  *
  * Every tab holds a Web Lock named after itself for as long as it is open. An
  * entry belongs to the tab that wrote it, and only entries whose tab is gone
@@ -41,7 +41,12 @@ navigator.locks
 let username = null;
 let key = null;
 let scope = null;
+let scopeController = null;
 export const uploadScope = () => scope;
+export const uploadScopeSignal = (captured) =>
+    captured && captured === scope
+        ? scopeController.signal
+        : AbortSignal.abort();
 /** What this tab has written, so a change does not have to read first. */
 const mine = new Map();
 /** Writes waiting to go out: an entry, or null for a delete. */
@@ -89,17 +94,23 @@ const request = (req) =>
 /** Called once the vault key is open; entries are per account. */
 export function openUploadLog(name, dek) {
     if (LOG_OWNER && username) closeUploadLog().catch(console.error);
+    const previous = scopeController;
     username = name;
     key = dek;
     scope = {};
+    scopeController = new AbortController();
+    previous?.abort();
 }
 
 export function closeUploadLog() {
     const settled = LOG_OWNER ? settleWrites() : Promise.resolve();
+    const controller = scopeController;
     username = null;
     key = null;
     scope = null;
+    scopeController = null;
     mine.clear();
+    controller?.abort();
     return settled;
 }
 

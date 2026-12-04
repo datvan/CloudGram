@@ -15,9 +15,16 @@ function fixture(record = { id: "a", type: "file", name: "file", file_id: 1 }) {
             events.push("upload");
             return { message: { id: 10 }, changes: { enc: { key: "new" } } };
         },
-        update: (id, changes) => {
+        update: (id, changes, options = {}) => {
             events.push("update");
             current = { ...current, ...changes };
+            if (
+                !options.preserveContentHash &&
+                !Object.hasOwn(changes, "sha256")
+            ) {
+                delete current.sha256;
+                delete current.hashedSize;
+            }
             return current;
         },
         flush: async () => {
@@ -39,8 +46,122 @@ function fixture(record = { id: "a", type: "file", name: "file", file_id: 1 }) {
             deps,
             ...options,
         });
-    return { deps, events, other, run, current: () => current };
+    return {
+        deps,
+        events,
+        other,
+        run,
+        current: () => current,
+        setCurrent: (changes) => {
+            current = { ...current, ...changes };
+        },
+    };
 }
+
+for (const metadata of [
+    { sha256: "b".repeat(64), hashedSize: 12 },
+    { sha256: undefined, hashedSize: undefined },
+]) {
+    for (const failFlush of [false, true]) {
+        test(`concurrent hash ${
+            metadata.sha256 ? "update" : "clear"
+        }, rollback=${failFlush}`, async () => {
+            const f = fixture({
+                id: "a",
+                file_id: 1,
+                sha256: "a".repeat(64),
+                hashedSize: 8,
+            });
+            let release;
+            const waiting = new Promise((resolve) => {
+                release = resolve;
+            });
+            f.deps.uploadEncrypted = async () => {
+                await waiting;
+                return {
+                    message: { id: 10 },
+                    changes: { enc: { key: "new" } },
+                };
+            };
+            let flushes = 0;
+            f.deps.flush = async () => {
+                if (failFlush && !flushes++) throw new Error("flush failed");
+            };
+            const running = f.run();
+            f.setCurrent(metadata);
+            release();
+            if (failFlush) await assert.rejects(running, /flush failed/);
+            else await running;
+            assert.equal(f.current().file_id, failFlush ? 1 : 10);
+            assert.equal(f.current().sha256, metadata.sha256);
+            assert.equal(f.current().hashedSize, metadata.hashedSize);
+        });
+    }
+}
+
+for (const metadata of [
+    { sha256: "b".repeat(64), hashedSize: 12 },
+    { sha256: undefined, hashedSize: undefined },
+])
+    test("rollback preserves hash changes during flush of byte-preserving replacement", async () => {
+        const f = fixture({
+            id: "a",
+            file_id: 1,
+            sha256: "a".repeat(64),
+            hashedSize: 8,
+        });
+        let calls = 0;
+        f.deps.flush = async () => {
+            if (!calls++) {
+                f.setCurrent(metadata);
+                throw new Error("flush failed");
+            }
+        };
+        await assert.rejects(f.run(), /flush failed/);
+        assert.equal(f.current().sha256, metadata.sha256);
+        assert.equal(f.current().hashedSize, metadata.hashedSize);
+    });
+
+test("successful transform invalidates hash", async () => {
+    const f = fixture({
+        id: "a",
+        file_id: 1,
+        sha256: "a".repeat(64),
+        hashedSize: 8,
+    });
+    await f.run({ transform: async (blob) => blob });
+    assert.equal(f.current().sha256, undefined);
+    assert.equal(f.current().hashedSize, undefined);
+});
+
+test("transform invalidates hash and rollback restores only unchanged metadata", async () => {
+    for (const concurrent of [false, true]) {
+        const f = fixture({
+            id: "a",
+            file_id: 1,
+            sha256: "a".repeat(64),
+            hashedSize: 8,
+        });
+        let calls = 0;
+        f.deps.flush = async () => {
+            if (!calls++) {
+                assert.equal(f.current().sha256, undefined);
+                if (concurrent)
+                    f.setCurrent({ sha256: "b".repeat(64), hashedSize: 12 });
+                throw new Error("flush failed");
+            }
+        };
+        await assert.rejects(
+            f.run({ transform: async (blob) => blob }),
+            /flush failed/,
+        );
+        assert.equal(
+            f.current().sha256,
+            concurrent ? undefined : "a".repeat(64),
+        );
+        assert.equal(f.current().hashedSize, concurrent ? undefined : 8);
+    }
+});
 
 for (const deleteOriginal of [false, true])
     test(`migration copies encrypted cover, deleteOriginal=${deleteOriginal}`, async () => {

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
+import { createHash } from "node:crypto";
 
 import { partsOf } from "../../src/utils/partGroup.js";
 import {
@@ -37,6 +38,10 @@ async function load(path, globals, exports) {
         setThumbKey() {},
         URL,
         Response,
+        AbortController,
+        AbortSignal,
+        uploadScopeSignal: () => new AbortController().signal,
+        hashBlob: async () => "a".repeat(64),
         setTimeout,
         clearTimeout,
         setInterval,
@@ -47,6 +52,332 @@ async function load(path, globals, exports) {
         ...globals,
     });
     return vm.runInContext(`${source}\n;({${exports.join(",")}})`, context);
+}
+
+test("queue hashes original bytes in six slots and persists only untransformed results", async () => {
+    const scope = {};
+    const scopeController = new AbortController();
+    const records = new Map();
+    const pending = [];
+    const sent = [];
+    const logs = [];
+    let next = 0;
+    const queue = await load(
+        "../../src/utils/uploadQueue.js",
+        {
+            UPLOAD_OWNER: true,
+            uploadScope: () => scope,
+            uploadScopeSignal: () => scopeController.signal,
+            isMigrating: () => false,
+            isOnline: () => true,
+            getClient: () => ({}),
+            onClientChange() {},
+            helpers: {},
+            createFile: (row) => {
+                const record = { ...row, id: String(++next) };
+                records.set(record.id, record);
+                return record;
+            },
+            getRecord: (id) => records.get(id),
+            fileOps: {
+                getByID: async (id) => records.get(id),
+                setFileId: async (id, file_id, extra) =>
+                    Object.assign(records.get(id), extra, { file_id }),
+            },
+            flush: async () => {},
+            Store: { dispatch() {} },
+            batchProgress() {},
+            queuedProgress() {},
+            completedProgress() {},
+            logEntry: (_id, entry) => logs.push(entry),
+            patchEntry: (_id, entry) => logs.push(entry),
+            saveHandle() {},
+            dropEntry() {},
+            settleWrites: async () => {},
+            fromUpload() {},
+            hashBlob: (file, { signal }) =>
+                new Promise((resolve, reject) => {
+                    signal.addEventListener(
+                        "abort",
+                        () => reject(new Error("aborted")),
+                        { once: true },
+                    );
+                    pending.push(() =>
+                        resolve(
+                            createHash("sha256")
+                                .update(file.bytes)
+                                .digest("hex"),
+                        ),
+                    );
+                }),
+            uploadFile: async (id, file) => {
+                sent.push(id);
+                return {
+                    message: { id: Number(id) },
+                    changes: { sentAs: file.photo ? "photo" : "file" },
+                };
+            },
+            sentChanges: (_message, kind) => ({ sentAs: kind }),
+        },
+        ["enqueueUpload", "adoptMessage", "queuedCount"],
+    );
+    const files = ["aa", "bb", "cc", "dd", "ee", "ff", "gg"].map(
+        (bytes, i) => ({
+            name: bytes,
+            size: bytes.length,
+            bytes,
+            photo: i === 1,
+        }),
+    );
+    const rows = files.map((file, i) =>
+        queue.enqueueUpload({
+            file,
+            ...(i === 2 ? { resume: { done: [] } } : {}),
+        }),
+    );
+    assert.equal(pending.length, 6);
+    assert.equal(sent.length, 0);
+    pending.shift()();
+    await new Promise(setImmediate);
+    assert.equal(pending.length, 6);
+    while (pending.length) pending.shift()();
+    await new Promise(setImmediate);
+    assert.equal(sent.length, 7);
+    assert.equal(
+        rows[0].sha256,
+        createHash("sha256").update("aa").digest("hex"),
+    );
+    assert.equal(rows[0].hashedSize, 2);
+    assert.equal(rows[1].sha256, undefined);
+    assert.equal(
+        rows[2].sha256,
+        createHash("sha256").update("cc").digest("hex"),
+    );
+    assert.notEqual(rows[0].sha256, rows[2].sha256);
+    assert.equal(
+        logs.some((entry) => entry.resume?.sourceSha256 === rows[0].sha256),
+        true,
+    );
+    assert.equal(
+        logs.some((entry) => Object.hasOwn(entry, "sha256")),
+        false,
+    );
+    const adopted = { id: "adopted", name: "old", size: 2 };
+    records.set(adopted.id, adopted);
+    await queue.adoptMessage(adopted.id, { id: 50 }, "file");
+    assert.equal(adopted.sha256, undefined);
+});
+
+for (const enabled of [true, false]) {
+    test(`settle stops after account switch: owner=${enabled}`, async () => {
+        let scope = {};
+        let resolveRecord;
+        const writes = [];
+        const queue = await load(
+            "../../src/utils/uploadQueue.js",
+            {
+                UPLOAD_OWNER: enabled,
+                uploadScope: () => scope,
+                isMigrating: () => false,
+                isOnline: () => true,
+                getClient: () => ({}),
+                onClientChange() {},
+                helpers: {},
+                createFile: (row) => ({ ...row, id: "1" }),
+                fileOps: {
+                    getByID: () =>
+                        new Promise((resolve) => {
+                            resolveRecord = resolve;
+                        }),
+                    setFileId: () => writes.push("tree"),
+                },
+                Store: { dispatch: () => writes.push("progress") },
+                batchProgress() {},
+                queuedProgress() {},
+                completedProgress() {},
+                logEntry() {},
+                patchEntry: () => writes.push("log"),
+                saveHandle() {},
+                dropEntry: () => writes.push("drop"),
+                settleWrites: async () => {},
+                fromUpload: () => writes.push("preview"),
+                uploadFile: async () => ({ message: { id: 42 }, changes: {} }),
+            },
+            ["enqueueUpload"],
+        );
+        queue.enqueueUpload({ file: { name: "x", size: 1 } });
+        await new Promise(setImmediate);
+        assert.ok(resolveRecord);
+        scope = {};
+        writes.length = 0;
+        resolveRecord({ id: "1", name: "new-account" });
+        await new Promise(setImmediate);
+        assert.deepEqual(writes, []);
+    });
+}
+
+for (const enabled of [true, false]) {
+    for (const switched of [true, false]) {
+        test(`in-flight upload scope guard: owner=${enabled}, switched=${switched}`, async () => {
+            let scope = {};
+            let client = {};
+            let callbacks;
+            let finish;
+            let saver;
+            const records = new Map();
+            const writes = [];
+            const queue = await load(
+                "../../src/utils/uploadQueue.js",
+                {
+                    UPLOAD_OWNER: enabled,
+                    uploadScope: () => scope,
+                    isMigrating: () => false,
+                    isOnline: () => true,
+                    getClient: () => client,
+                    onClientChange() {},
+                    helpers: {},
+                    createFile: (row) => {
+                        const record = { ...row, id: "1" };
+                        records.set(record.id, record);
+                        return record;
+                    },
+                    getRecord: (id) => records.get(id),
+                    fileOps: {
+                        getByID: async (id) => records.get(id),
+                        setFileId: async (id, fileId, extra) => {
+                            writes.push("tree");
+                            Object.assign(records.get(id), extra, {
+                                file_id: fileId,
+                            });
+                        },
+                    },
+                    flush: async () => {},
+                    Store: { dispatch: () => writes.push("progress") },
+                    batchProgress() {},
+                    queuedProgress() {},
+                    completedProgress() {},
+                    logEntry() {},
+                    patchEntry: () => writes.push("log"),
+                    saveHandle() {},
+                    dropEntry: () => writes.push("drop"),
+                    settleWrites: async () => writes.push("settleWrites"),
+                    fromUpload: () => writes.push("preview"),
+                    setInterval: (fn) => {
+                        saver = fn;
+                        return 1;
+                    },
+                    clearInterval() {},
+                    uploadFile: (_id, _file, options) => {
+                        callbacks = options;
+                        return new Promise((resolve) => {
+                            finish = resolve;
+                        });
+                    },
+                },
+                ["enqueueUpload"],
+            );
+            queue.enqueueUpload({ file: { name: "x", size: 1 } });
+            await new Promise(setImmediate);
+            assert.ok(callbacks);
+            if (switched) {
+                scope = {};
+                records.set("1", { id: "1", name: "new-account" });
+            } else client = {};
+            writes.length = 0;
+            callbacks.resume.done = new Set([1]);
+            saver();
+            await callbacks.onPiece();
+            if (switched) {
+                assert.throws(
+                    () => callbacks.onSend("file"),
+                    /account changed/,
+                );
+                assert.throws(
+                    () => callbacks.onProgress(50),
+                    /account changed/,
+                );
+                await assert.rejects(
+                    callbacks.onEncryption(),
+                    /account changed/,
+                );
+            } else {
+                callbacks.onProgress(50);
+                await callbacks.onEncryption();
+                await callbacks.onSend("file");
+            }
+            finish({ message: { id: 42 }, changes: { sentAs: "file" } });
+            await new Promise(setImmediate);
+            if (switched) {
+                assert.deepEqual(writes, []);
+                assert.deepEqual(records.get("1"), {
+                    id: "1",
+                    name: "new-account",
+                });
+            } else {
+                assert.equal(records.get("1").file_id, 42);
+                assert.ok(writes.includes("log"));
+                assert.ok(writes.includes("tree"));
+            }
+        });
+    }
+}
+
+for (const enabled of [true, false]) {
+    for (const action of ["cancel", "switch"]) {
+        test(`hash ${action} stops send with upload owner ${enabled}`, async () => {
+            let scope = {};
+            const controller = new AbortController();
+            let sent = 0;
+            let signal;
+            const record = { id: "1", name: "x", size: 1 };
+            const queue = await load(
+                "../../src/utils/uploadQueue.js",
+                {
+                    UPLOAD_OWNER: enabled,
+                    uploadScope: () => scope,
+                    uploadScopeSignal: () => controller.signal,
+                    isMigrating: () => false,
+                    isOnline: () => true,
+                    getClient: () => ({}),
+                    onClientChange() {},
+                    helpers: {},
+                    createFile: () => record,
+                    getRecord: () => record,
+                    Store: { dispatch() {} },
+                    batchProgress() {},
+                    queuedProgress() {},
+                    completedProgress() {},
+                    logEntry() {},
+                    patchEntry() {},
+                    saveHandle() {},
+                    dropEntry() {},
+                    hashBlob: (_file, options) =>
+                        new Promise((resolve, reject) => {
+                            signal = options.signal;
+                            signal.addEventListener(
+                                "abort",
+                                () => reject(new Error("aborted")),
+                                { once: true },
+                            );
+                        }),
+                    uploadFile: async () => {
+                        sent++;
+                    },
+                },
+                ["enqueueUpload", "cancelUploads", "hasJob"],
+            );
+            queue.enqueueUpload({ file: { name: "x", size: 1 } });
+            if (action === "cancel") queue.cancelUploads([record.id]);
+            else {
+                scope = {};
+                controller.abort();
+            }
+            assert.equal(signal.aborted, true);
+            await new Promise(setImmediate);
+            assert.equal(sent, 0);
+            assert.equal(queue.hasJob(record.id), false);
+        });
+    }
 }
 
 for (const result of ["skip", "denied", "throw", "granted"]) {
@@ -345,6 +676,9 @@ for (const state of [
             handle: { root: { requestPermission: async () => "granted" } },
         });
         assert.equal((await finished).kept, "not stored");
+        assert.equal(drive.getRecord(record.id).file_id, 42);
+        assert.equal(drive.getRecord(record.id).sha256, "a".repeat(64));
+        assert.equal(drive.getRecord(record.id).hashedSize, 1);
         assert.equal(removed, 0);
         assert.equal(queue.canRetryRemove(record.id), true);
         await queue.retryRemoveOriginals([record.id]);
@@ -379,6 +713,59 @@ for (const state of [
         assert.equal(dropped, true);
         assert.equal(actions.at(-1).kept, null);
         assert.equal(queue.canRetryRemove(record.id), false);
+    });
+}
+
+for (const [uploadOwner, logOwner] of [
+    [true, true],
+    [true, false],
+    [false, true],
+    [false, false],
+]) {
+    test(`upload scope signal follows account session: upload owner=${uploadOwner}, log owner=${logOwner}`, async () => {
+        const log = await load(
+            "../../src/services/uploadLog.js",
+            {
+                LOG_OWNER: logOwner,
+                UPLOAD_OWNER: uploadOwner,
+                uuid4: () => "tab",
+                navigator: {},
+            },
+            [
+                "openUploadLog",
+                "closeUploadLog",
+                "uploadScope",
+                "uploadScopeSignal",
+            ],
+        );
+        const telegram = await load(
+            "../../src/services/telegram.js",
+            { offloadDecryption() {} },
+            ["setClient", "stopClient"],
+        );
+        assert.equal(log.uploadScopeSignal(null).aborted, true);
+        log.openUploadLog("alice", "key-A");
+        const alice = log.uploadScope();
+        const signal = log.uploadScopeSignal(alice);
+        assert.equal(signal.aborted, false);
+        telegram.setClient({ destroy: async () => {} });
+        await telegram.stopClient();
+        telegram.setClient({});
+        assert.equal(log.uploadScope(), alice);
+        assert.equal(signal.aborted, false);
+        let aborted = false;
+        signal.addEventListener("abort", () => {
+            aborted = true;
+        });
+        log.openUploadLog("bob", "key-B");
+        assert.equal(aborted, true);
+        assert.equal(log.uploadScopeSignal(alice).aborted, true);
+        const bob = log.uploadScope();
+        const bobSignal = log.uploadScopeSignal(bob);
+        const closed = log.closeUploadLog();
+        assert.equal(bobSignal.aborted, true);
+        assert.equal(log.uploadScopeSignal(bob).aborted, true);
+        await closed;
     });
 }
 
@@ -622,7 +1009,7 @@ for (const enabled of [true, false]) {
             online = true;
             listener({});
             await new Promise(setImmediate);
-            assert.equal(sent.length, enabled && changed ? 0 : 1);
+            assert.equal(sent.length, changed ? 0 : 1);
             if (enabled && changed)
                 assert.equal(queue.hasJob(record.id), false);
         });
@@ -630,6 +1017,7 @@ for (const enabled of [true, false]) {
 }
 
 test("giving up on a cut upload that failed midway deletes its slices", async () => {
+    const scope = {};
     const deleted = [];
     const client = {
         deleteMessages: async (_to, ids) => deleted.push(...ids),
@@ -646,7 +1034,7 @@ test("giving up on a cut upload that failed midway deletes its slices", async ()
             isMigrating: () => false,
             UPLOAD_OWNER: false,
             helpers: {},
-            uploadScope: () => ({}),
+            uploadScope: () => scope,
             createFile: (r) => {
                 const row = { ...r, id: String(++next) };
                 records.set(row.id, row);

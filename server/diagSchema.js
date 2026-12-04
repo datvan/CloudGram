@@ -172,6 +172,7 @@ const EVENTS = {
             "deleted",
             "moved",
             "uploadFailed",
+            "duplicateCandidates",
             "nothingQueued",
             "uploadStarted",
             "scanFailed",

@@ -83,6 +83,8 @@ export async function uploadEntries(
         onTooBig,
         group,
         run,
+        signal,
+        ownerSignal,
     } = {},
 ) {
     trace(() =>
@@ -126,11 +128,15 @@ export async function uploadEntries(
             entry,
             parent,
             name,
-            unfinished: there.unfinished?.get(entry.file.size),
+            unfinished:
+                entry.duplicateUpload || entry.candidateOnly
+                    ? undefined
+                    : there.unfinished?.get(entry.file.size),
             taken: there.taken,
-            elsewhere: there.length
-                ? undefined
-                : uploaded.get(sizeKey(name, entry.file.size)),
+            elsewhere:
+                entry.duplicateUpload || entry.candidateOnly || there.length
+                    ? undefined
+                    : uploaded.get(sizeKey(name, entry.file.size)),
         };
     });
 
@@ -183,7 +189,9 @@ export async function uploadEntries(
         ]);
     }
 
-    const conflicts = placed.filter((p) => !p.unfinished && p.taken);
+    const conflicts = placed.filter(
+        (p) => !p.entry.duplicateUpload && !p.unfinished && p.taken,
+    );
     const choice = conflicts.length
         ? (await onConflict?.(
               conflicts.map((p) => ({
@@ -226,7 +234,11 @@ export async function uploadEntries(
         );
         return { ...counts, reason: "Đã huỷ tải lên." };
     }
-    if (UPLOAD_OWNER && (scope === null || scope !== uploadScope())) {
+    if (
+        signal?.aborted ||
+        ownerSignal?.aborted ||
+        (UPLOAD_OWNER && (scope === null || scope !== uploadScope()))
+    ) {
         trace(() =>
             diag("upload.entries.stop", { run: run?.diagId, reason: "scope" }),
         );
@@ -347,7 +359,28 @@ export async function uploadEntries(
                 linkFile(p.elsewhere, parentOf(entry), p.name);
                 counts.linked += 1;
                 keep(p, KEPT.linked);
+            } else if (
+                (entry.duplicateUpload &&
+                    (taken || named.has(nameKey(parentOf(entry), p.name)))) ||
+                (entry.candidateOnly &&
+                    !taken &&
+                    named.has(nameKey(parentOf(entry), p.name))) ||
+                (!taken && reserved.has(nameKey(parentOf(entry), p.name)))
+            ) {
+                const name = freeName(
+                    named,
+                    reserved,
+                    nextName,
+                    parentOf(entry),
+                    p.name,
+                );
+                reserved.add(nameKey(parentOf(entry), name));
+                if (queue(p, { name, group: undefined })) counts.renamed += 1;
+                else
+                    counts.reason =
+                        "Không thể đưa một số tệp vào hàng tải lên.";
             } else if (!taken) {
+                reserved.add(nameKey(parentOf(entry), p.name));
                 if (queue(p)) counts.queued += 1;
                 else
                     counts.reason =

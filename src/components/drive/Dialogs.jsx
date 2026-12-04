@@ -78,6 +78,7 @@ export function NameDialog({
                 <DialogContent>
                     <TextField
                         inputRef={inputRef}
+                        label="Tên"
                         fullWidth
                         value={name}
                         onChange={(e) => setName(e.target.value)}
@@ -680,8 +681,8 @@ export function UploadModeDialog({
                 {total == null
                     ? "Tải lên"
                     : total === 1
-                      ? "Tải lên 1 tệp"
-                      : `Tải lên ${total} tệp`}
+                    ? "Tải lên 1 tệp"
+                    : `Tải lên ${total} tệp`}
             </DialogTitle>
             <DialogContent>
                 {hasMedia && (
@@ -820,7 +821,11 @@ export function ScanDialog({ scan }) {
                         )
                     }
                 >
-                    {`Đang tải lên và quét tiếp… đã tìm thấy ${found}`}
+                    {scan?.checking
+                        ? `Đang kiểm tra nội dung: ${
+                              scan.hashName ?? ""
+                          } ${Math.round((scan.hashProgress ?? 0) * 100)}%`
+                        : `Đang tải lên và quét tiếp… đã tìm thấy ${found}`}
                 </Alert>
             </Snackbar>
         </>
@@ -833,6 +838,9 @@ ScanDialog.propTypes = {
         files: PropTypes.number,
         bytes: PropTypes.number,
         cancel: PropTypes.func,
+        checking: PropTypes.bool,
+        hashName: PropTypes.string,
+        hashProgress: PropTypes.number,
     }),
 };
 
@@ -956,7 +964,7 @@ export function UploadElsewhereDialog({ found, onChoose }) {
         {
             choice: "link",
             title: "Tạo liên kết tới bản đã có",
-            detail: "Xong ngay, không tải lại, không tốn thêm dung lượng. Hai nơi dùng chung một bản trên Telegram; đổi tên, chuyển hay xoá ở nơi này không ảnh hưởng nơi kia. Tệp gốc trên máy được giữ lại.",
+            detail: "Chỉ cùng tên và kích thước, chưa xác minh nội dung. Xong ngay, không tải lại, không tốn thêm dung lượng. Hai nơi dùng chung một bản trên Telegram; đổi tên, chuyển hay xoá ở nơi này không ảnh hưởng nơi kia. Tệp gốc trên máy được giữ lại.",
         },
         {
             choice: "upload",
@@ -1010,7 +1018,7 @@ export function UploadElsewhereDialog({ found, onChoose }) {
                     {options.map((o, i) => (
                         <ListItemButton
                             key={o.choice}
-                            autoFocus={i === 0}
+                            autoFocus={i === 1}
                             onClick={() => onChoose(o.choice)}
                             sx={{
                                 border: 1,

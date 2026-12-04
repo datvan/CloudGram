@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { sanitizeDiag } from "../diagSchema.js";
+import { prepareDuplicateEntries } from "../../src/services/dedupe.js";
 
 test("diagnostic batches match the previous serialization algorithm", async () => {
     const source = (
@@ -270,6 +271,7 @@ async function loadUpload({
     records = [],
     scopeChange = false,
     enqueue = true,
+    overrides = {},
 } = {}) {
     const actions = (
         await readFile(
@@ -304,11 +306,23 @@ async function loadUpload({
         diagStageEnd() {},
         diagRunEnd() {},
         Date,
+        AbortController,
         Promise,
         Set,
         Map,
         Math,
         uploadScope: () => (scopeChange && ++scopeCalls > 1 ? {} : scope),
+        uploadScopeSignal: () => new AbortController().signal,
+        createHashIndex: () => ({}),
+        prepareDuplicateEntries,
+        checkDuplicates: async (files) =>
+            files.map((file) => ({
+                file,
+                status: "unique",
+                matches: [],
+                batchMatches: [],
+            })),
+        drive: { getSnapshot: () => ({ records }) },
         UPLOAD_OWNER: scopeChange,
         SPLIT_RAW: true,
         uploadLimit: () => Infinity,
@@ -352,6 +366,7 @@ async function loadUpload({
                 cancel() {},
             };
         },
+        ...overrides,
         entriesOf: async (handle, scan) => {
             const item = { file: handle.file, handle };
             scan.add(item.file);
@@ -360,7 +375,7 @@ async function loadUpload({
         },
     });
     const api = vm.runInContext(
-        `${actions}\n${functions}\n;({newRun, finishRun, uploadEntries, dropHandlers, activeRun})`,
+        `${actions}\n${functions}\n;({newRun, sendBatch, stopRun, finishRun, uploadEntries, dropHandlers, activeRun})`,
         context,
     );
     return { api, events };
@@ -558,9 +573,13 @@ async function loadQueue({
     const context = vm.createContext({
         ...shared,
         ...pickers,
+        AbortController,
+        AbortSignal,
         UPLOAD_OWNER: true,
         FILE_ENCRYPTION: false,
         uploadScope: () => scope,
+        uploadScopeSignal: () => new AbortController().signal,
+        hashBlob: async () => "a".repeat(64),
         helpers: {},
         isOnline: () => connected,
         onClientChange() {},
@@ -984,4 +1003,158 @@ test("a picked folder is compared with remembered ones, and one that never answe
     assert.ok(steps.includes("sameEntry:end"));
     assert.ok(steps.includes("saveFolders:end"));
     assert.ok(!JSON.stringify(events()).includes("secret-token"));
+});
+
+test("duplicate preflight decisions queue only kept files and preserve nested paths", async () => {
+    const queued = [];
+    const { api } = await loadUpload({
+        overrides: {
+            checkDuplicates: async (files) =>
+                files.map((file, i) => ({
+                    file,
+                    status: i < 2 ? "confirmed" : "unique",
+                    matches: i < 2 ? [{ id: "m" }] : [],
+                    batchMatches: [],
+                })),
+            applyDuplicateDecisions: (items, decisions) =>
+                items.flatMap((item, i) =>
+                    decisions[i].action === "skip"
+                        ? []
+                        : [{ ...item, path: "a/new.txt" }],
+                ),
+            setDuplicates: (dialog) =>
+                dialog?.resolve([
+                    { action: "skip" },
+                    { action: "rename", name: "new.txt" },
+                ]),
+            buildTreeFromPaths: (entries) => ({
+                folders: [],
+                files: entries.map((entry) => ({
+                    ...entry,
+                    name: entry.path.split("/").pop(),
+                })),
+            }),
+            enqueueUpload: (entry) => {
+                queued.push(entry);
+                return {};
+            },
+        },
+    });
+    const run = api.newRun();
+    run.asMedia = false;
+    const files = ["a/skip.txt", "a/old.txt", "a/unique.txt"].map((path) => ({
+        file: { name: path.split("/").pop(), size: 1 },
+        path,
+    }));
+    await api.sendBatch(run, files);
+    assert.deepEqual(
+        queued.map((entry) => entry.path),
+        ["a/new.txt", "a/unique.txt"],
+    );
+    assert.equal(run.counts.skipped, 1);
+});
+
+for (const owner of [true, false])
+    for (const stage of ["hash", "dialog"]) {
+        test(`scope switch during ${stage} prevents enqueue with owner ${owner}`, async () => {
+            const scopeController = new AbortController();
+            let started;
+            const ready = new Promise((resolve) => {
+                started = resolve;
+            });
+            let queued = 0,
+                dismissals = 0;
+            const { api } = await loadUpload({
+                overrides: {
+                    UPLOAD_OWNER: owner,
+                    uploadScopeSignal: () => scopeController.signal,
+                    checkDuplicates: async (files, { signal }) => {
+                        if (stage === "hash")
+                            await new Promise((resolve, reject) => {
+                                started();
+                                signal.addEventListener(
+                                    "abort",
+                                    () =>
+                                        reject(
+                                            Object.assign(new Error(), {
+                                                name: "AbortError",
+                                            }),
+                                        ),
+                                    { once: true },
+                                );
+                            });
+                        return files.map((file) => ({
+                            file,
+                            status: "confirmed",
+                            matches: [{ id: "m" }],
+                            batchMatches: [],
+                        }));
+                    },
+                    setDuplicates: (value) => {
+                        if (value) started();
+                        else dismissals++;
+                    },
+                    enqueueUpload: () => {
+                        queued++;
+                        return {};
+                    },
+                },
+            });
+            const run = api.newRun();
+            run.asMedia = false;
+            api.activeRun.current = run;
+            const pending = api.sendBatch(run, [
+                { file: { name: "x", size: 1 }, path: "x" },
+            ]);
+            await ready;
+            scopeController.abort();
+            await pending.catch((error) => {
+                assert.equal(error.name, "AbortError");
+            });
+            assert.equal(queued, 0);
+            assert.equal(run.stopped, true);
+            if (stage === "dialog") assert.equal(dismissals, 1);
+        });
+    }
+
+test("cancel or skip all leaves earlier queued batches intact", async () => {
+    for (const answer of [null, [{ action: "skip" }]]) {
+        let queued = 0,
+            prompts = 0,
+            calls = 0;
+        const { api } = await loadUpload({
+            overrides: {
+                checkDuplicates: async (files) =>
+                    files.map((file) => ({
+                        file,
+                        status: ++calls === 1 ? "unique" : "confirmed",
+                        matches: calls === 1 ? [] : [{ id: "m" }],
+                        batchMatches: [],
+                    })),
+                applyDuplicateDecisions: () => [],
+                setDuplicates: (dialog) => {
+                    if (dialog) {
+                        prompts++;
+                        dialog.resolve(answer);
+                    }
+                },
+                enqueueUpload: () => {
+                    queued++;
+                    return {};
+                },
+            },
+        });
+        const run = api.newRun();
+        run.asMedia = false;
+        api.activeRun.current = run;
+        await api.sendBatch(run, [
+            { file: { name: "first", size: 1 }, path: "first" },
+        ]);
+        assert.equal(prompts, 0);
+        await api.sendBatch(run, [
+            { file: { name: "second", size: 1 }, path: "second" },
+        ]);
+        assert.equal(prompts, 1);
+        assert.equal(queued, 1);
+    }
 });

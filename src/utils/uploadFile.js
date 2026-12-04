@@ -188,9 +188,22 @@ async function fingerprint(file) {
         const start = Math.floor((file.size * i) / 8);
         samples.push(file.slice(start, start + CHUNK));
     }
-    const buffers = await Promise.all(
-        samples.map((sample) => sample.arrayBuffer()),
+    let failed = false;
+    let failure;
+    const results = await Promise.allSettled(
+        samples.map((sample) =>
+            Promise.resolve()
+                .then(() => sample.arrayBuffer())
+                .catch((error) => {
+                    if (!failed) {
+                        failed = true;
+                        failure = error;
+                    }
+                }),
+        ),
     );
+    if (failed) throw failure;
+    const buffers = results.map((result) => result.value);
     const bytes = new Uint8Array(
         8 + buffers.reduce((sum, buffer) => sum + buffer.byteLength, 0),
     );

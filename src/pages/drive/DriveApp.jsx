@@ -82,6 +82,15 @@ import DropboxDialog from "../../components/drive/DropboxDialog";
 import ResumeBanner from "../../components/drive/ResumeBanner";
 import TransferPanel from "../../components/drive/TransferPanel";
 import OversizeDialog from "../../components/drive/OversizeDialog";
+import DuplicateDialog from "../../components/drive/DuplicateDialog";
+import ExtractDialog from "../../components/drive/ExtractDialog";
+import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
+import {
+    checkDuplicates,
+    prepareDuplicateEntries,
+} from "../../services/dedupe";
+import { createHashIndex } from "../../services/hashIndex";
+import { applyDuplicateDecisions } from "../../services/duplicateDecisions";
 import ExternalPlayerDialog from "../../components/drive/ExternalPlayerDialog";
 import useMarquee from "../../components/drive/useMarquee";
 import {
@@ -107,7 +116,7 @@ import { activeEntry } from "../../redux/reducers/progressReducer";
 import * as drive from "../../services/drive";
 import { needsMigrationResume } from "../../services/migrateShared";
 import { regenerateThumbnail } from "../../services/thumbnailOverride";
-import { uploadScope } from "../../services/uploadLog";
+import { uploadScope, uploadScopeSignal } from "../../services/uploadLog";
 import { UPLOAD_OWNER } from "../../config/security";
 import { FILE_ENCRYPTION } from "../../config/features";
 import { enqueueReencrypt } from "../../services/reencryptQueue";
@@ -237,6 +246,15 @@ const byName = new Intl.Collator("vi", { numeric: true });
 // scroll position of each view, by its viewKey
 const scrollMemo = new Map();
 
+function isZipFile(item) {
+    return (
+        item?.type === "file" &&
+        item.file_id != null &&
+        !item.trashedAt &&
+        /\.zip$/i.test(item.name)
+    );
+}
+
 export default function DriveApp({ mode, onToggleMode }) {
     const navigate = useNavigate();
     const theme = useTheme();
@@ -253,6 +271,8 @@ export default function DriveApp({ mode, onToggleMode }) {
     const activeRun = useRef(null);
     // files whose names are taken where they go, waiting for an answer
     const [conflict, setConflict] = useState(null);
+    const [duplicates, setDuplicates] = useState(null);
+    const [extracting, setExtracting] = useState(null);
     const [elsewhere, setElsewhere] = useState(null);
     const [oversize, setOversize] = useState(null);
     // picked or dropped files still being read or checked (ScanDialog)
@@ -620,6 +640,9 @@ export default function DriveApp({ mode, onToggleMode }) {
             case "download":
                 downloadMany(targets);
                 break;
+            case "extract":
+                if (single && isZipFile(single)) setExtracting(single);
+                break;
             case "repair": {
                 const repairIds = targets
                     .filter(canRepair)
@@ -779,6 +802,7 @@ export default function DriveApp({ mode, onToggleMode }) {
             // fixed now; the user may browse away meanwhile
             target: uploadTarget,
             scope: uploadScope(),
+            controller: new AbortController(),
             found: 0,
             media: 0,
             // the whole folder is read, so `found` and `media` are final
@@ -805,6 +829,7 @@ export default function DriveApp({ mode, onToggleMode }) {
 
     function stopRun(run) {
         run.stopped = true;
+        run.controller.abort();
         run.skipWrite?.();
         run.stop?.();
     }
@@ -815,6 +840,7 @@ export default function DriveApp({ mode, onToggleMode }) {
         run.chain = run.chain
             .then(() => sendBatch(run, entries))
             .catch((err) => {
+                if (err.name === "AbortError" && run.stopped) return;
                 stopRun(run);
                 endRun(run);
                 setNotice({
@@ -839,6 +865,9 @@ export default function DriveApp({ mode, onToggleMode }) {
 
     async function sendBatch(run, entries) {
         if (run.stopped) return;
+        entries = entries.map((entry) =>
+            entry.file ? entry : { file: entry },
+        );
         // the rest of the scan goes on out of the way of the uploads
         setScanning((now) =>
             now?.phase === "reading" ? { ...now, phase: "background" } : now,
@@ -959,58 +988,158 @@ export default function DriveApp({ mode, onToggleMode }) {
             run.reason ??= "Tài khoản đã thay đổi; không thể bắt đầu tải lên.";
             return;
         }
-        const counts = await uploadEntries(entries, run.target, {
-            run,
-            asMedia: run.asMedia ?? false,
-            removeOriginal: run.removeOriginal,
-            group: run.group,
-            onConflict: async (list) => {
-                if (run.choice) return run.choice;
-                const choice = await new Promise((resolve) =>
-                    setConflict({ list, resolve }),
-                );
-                if (run.stopped) return "cancel";
-                run.choice = choice;
-                if (choice === "cancel") {
-                    run.reason ??= "Đã huỷ tải lên.";
-                    stopAndReport(run);
-                }
-                return choice;
-            },
-            // not waited for: the rest of the batch uploads meanwhile
-            onTooBig: (files, limit) =>
-                setOversize((now) => ({
-                    files: [...(now?.files ?? []), ...files],
-                    limit,
-                })),
-            onElsewhere: async (found) => {
-                if (run.link) return run.link;
-                const link = await new Promise((resolve) =>
-                    setElsewhere({ found, resolve }),
-                );
-                if (run.stopped) return "cancel";
-                run.link = link;
-                if (link === "cancel") {
-                    run.reason ??= "Đã huỷ tải lên.";
-                    stopAndReport(run);
-                }
-                return link;
-            },
-        });
-        for (const key of Object.keys(run.counts))
-            run.counts[key] += counts[key];
-        if (counts.reason) {
-            trace(() => {
-                run.diagReason ??=
-                    counts.reason ===
-                    "Không thể đưa một số tệp vào hàng tải lên."
-                        ? "enqueueFailed"
-                        : counts.reason ===
-                          "Tài khoản đã thay đổi; không thể bắt đầu tải lên."
-                        ? "scope"
-                        : "cancel";
+        const signal = run.controller.signal;
+        const ownerSignal = uploadScopeSignal(run.scope);
+        const abortOwner = () => stopAndReport(run);
+        ownerSignal.addEventListener("abort", abortOwner, { once: true });
+        if (ownerSignal.aborted) abortOwner();
+        if (signal.aborted) return;
+        try {
+            const index = createHashIndex({
+                getSnapshot: drive.getSnapshot,
+                getScope: uploadScope,
             });
-            run.reason ??= counts.reason;
+            setScanning((now) => ({
+                ...(now ?? {
+                    files: run.found,
+                    bytes: 0,
+                    cancel: () => stopAndReport(run),
+                }),
+                phase: "background",
+                checking: true,
+            }));
+            const results = await checkDuplicates(
+                entries.map((entry) => entry.file),
+                {
+                    index,
+                    signal,
+                    onProgress: (file, fraction) =>
+                        setScanning(
+                            (now) =>
+                                now && {
+                                    ...now,
+                                    hashName: file.name,
+                                    hashProgress: fraction,
+                                },
+                        ),
+                },
+            );
+            if (signal.aborted || ownerSignal.aborted) return;
+            const prepared = prepareDuplicateEntries(entries, results);
+            entries = prepared.entries;
+            const { confirmed, batchOnly } = prepared;
+            const candidates = results.filter(
+                (result) => result.status === "candidate",
+            ).length;
+            if (candidates || batchOnly)
+                setNotice({
+                    kind: "duplicateCandidates",
+                    severity: "info",
+                    text: `${candidates} tệp cùng kích thước với tệp cũ chưa xác minh; ${batchOnly} tệp trùng trong lô vẫn được tải lên để tránh mất bản sao.`,
+                });
+            if (confirmed.length) {
+                const decisions = await new Promise((resolve) => {
+                    let finished = false;
+                    const finish = (answer) => {
+                        if (finished) return;
+                        finished = true;
+                        signal.removeEventListener("abort", cancel);
+                        setDuplicates(null);
+                        resolve(answer);
+                    };
+                    const cancel = () => finish(null);
+                    signal.addEventListener("abort", cancel, { once: true });
+                    if (signal.aborted) cancel();
+                    else setDuplicates({ items: confirmed, resolve: finish });
+                });
+                if (!decisions || signal.aborted || ownerSignal.aborted) {
+                    if (!run.stopped) stopAndReport(run);
+                    return;
+                }
+                const selected = applyDuplicateDecisions(
+                    confirmed.map((item) => item.entry),
+                    decisions,
+                );
+                const replacements = new Map(
+                    confirmed.map((item, i) => [
+                        item.entry,
+                        decisions[i].action === "skip"
+                            ? null
+                            : { ...selected.shift(), duplicateUpload: true },
+                    ]),
+                );
+                run.counts.skipped += decisions.filter(
+                    (decision) => decision.action === "skip",
+                ).length;
+                entries = entries.flatMap((entry) =>
+                    replacements.has(entry)
+                        ? replacements.get(entry)
+                            ? [replacements.get(entry)]
+                            : []
+                        : [entry],
+                );
+            }
+            if (signal.aborted || ownerSignal.aborted || !entries.length)
+                return;
+            setScanning((now) => now && { ...now, checking: false });
+            const counts = await uploadEntries(entries, run.target, {
+                signal,
+                ownerSignal,
+                run,
+                asMedia: run.asMedia ?? false,
+                removeOriginal: run.removeOriginal,
+                group: run.group,
+                onConflict: async (list) => {
+                    if (run.choice) return run.choice;
+                    const choice = await new Promise((resolve) =>
+                        setConflict({ list, resolve }),
+                    );
+                    if (run.stopped) return "cancel";
+                    run.choice = choice;
+                    if (choice === "cancel") {
+                        run.reason ??= "Đã huỷ tải lên.";
+                        stopAndReport(run);
+                    }
+                    return choice;
+                },
+                // not waited for: the rest of the batch uploads meanwhile
+                onTooBig: (files, limit) =>
+                    setOversize((now) => ({
+                        files: [...(now?.files ?? []), ...files],
+                        limit,
+                    })),
+                onElsewhere: async (found) => {
+                    if (run.link) return run.link;
+                    const link = await new Promise((resolve) =>
+                        setElsewhere({ found, resolve }),
+                    );
+                    if (run.stopped) return "cancel";
+                    run.link = link;
+                    if (link === "cancel") {
+                        run.reason ??= "Đã huỷ tải lên.";
+                        stopAndReport(run);
+                    }
+                    return link;
+                },
+            });
+            for (const key of Object.keys(run.counts))
+                run.counts[key] += counts[key];
+            if (counts.reason) {
+                trace(() => {
+                    run.diagReason ??=
+                        counts.reason ===
+                        "Không thể đưa một số tệp vào hàng tải lên."
+                            ? "enqueueFailed"
+                            : counts.reason ===
+                              "Tài khoản đã thay đổi; không thể bắt đầu tải lên."
+                            ? "scope"
+                            : "cancel";
+                });
+                run.reason ??= counts.reason;
+            }
+        } finally {
+            ownerSignal.removeEventListener("abort", abortOwner);
+            setScanning((now) => now && { ...now, checking: false });
         }
     }
 
@@ -1246,7 +1375,8 @@ export default function DriveApp({ mode, onToggleMode }) {
         );
         run.scanned = true;
         activeRun.current = run;
-        addBatch(run, entries);
+        for (let i = 0; i < entries.length; i += 200)
+            addBatch(run, entries.slice(i, i + 200));
         run.chain.then(() => {
             if (!run.stopped) finishRun(run);
         });
@@ -1850,6 +1980,18 @@ export default function DriveApp({ mode, onToggleMode }) {
                                             }
                                             onClick={() => act("download")}
                                         />
+                                        {selectedItems.length === 1 &&
+                                            isZipFile(selectedItems[0]) && (
+                                                <ToolbarButton
+                                                    title="Giải nén ZIP"
+                                                    icon={
+                                                        <FolderZipOutlinedIcon fontSize="small" />
+                                                    }
+                                                    onClick={() =>
+                                                        act("extract")
+                                                    }
+                                                />
+                                            )}
                                         {FILE_ENCRYPTION &&
                                             selectedItems.some(
                                                 (item) =>
@@ -2441,6 +2583,19 @@ export default function DriveApp({ mode, onToggleMode }) {
             />
 
             <ScanDialog scan={scanning} />
+            {extracting && (
+                <ExtractDialog
+                    item={extracting}
+                    onClose={() => setExtracting(null)}
+                />
+            )}
+            {duplicates && (
+                <DuplicateDialog
+                    items={duplicates.items}
+                    onResolve={duplicates.resolve}
+                    onCancel={() => duplicates.resolve(null)}
+                />
+            )}
 
             <UploadConflictDialog
                 conflicts={conflict?.list}

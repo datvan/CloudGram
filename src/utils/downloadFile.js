@@ -9,7 +9,8 @@ import {
 } from "../redux/actions/progressAction";
 import { Store } from "../redux/store";
 import { messagesOf } from "./splitPlan";
-import { downloadParts, encryptedRange } from "./transfer";
+import { downloadParts, encryptedRange, filePart } from "./transfer";
+import { lockArchiveTemp } from "../services/archive/archiveTemp.js";
 import { CHUNK } from "../services/fileCrypto";
 
 /** The full-size copy of a photo: its location type and byte size. */
@@ -80,6 +81,7 @@ async function downloadsFolder() {
 async function clearStale(folder) {
     const now = Date.now();
     for await (const [name, handle] of folder.entries()) {
+        if (name.startsWith("archive-")) continue;
         try {
             const file = await handle.getFile();
             if (now - file.lastModified > STALE) await folder.removeEntry(name);
@@ -93,39 +95,95 @@ async function clearStale(folder) {
  * A file on disk for the download to land in, or null where the browser
  * has no such place (it is then held in memory as before).
  */
-async function diskTarget(id, size) {
+async function diskTarget(id, size, owned = false, check) {
     let folder;
-    const name = `${id}-${Date.now()}`;
-    const remove = () => folder?.removeEntry(name).catch(() => {});
+    const name = owned
+        ? `archive-${crypto.randomUUID()}`
+        : `${id}-${Date.now()}`;
+    let release;
+    const remove = async () => {
+        try {
+            await folder?.removeEntry(name);
+        } catch (error) {
+            if (owned && error.name !== "NotFoundError") throw error;
+        } finally {
+            await release?.();
+        }
+    };
+    let writable;
+    let released = false;
     try {
         folder = await downloadsFolder();
         if (!folder) return null;
-        clearStale(folder).catch(() => {});
+        if (owned) check();
+        if (!owned) clearStale(folder).catch(() => {});
+        if (owned) {
+            release = await lockArchiveTemp(`downloads/${name}`);
+            check();
+        }
         const handle = await folder.getFileHandle(name, { create: true });
-        const writable = await handle.createWritable();
+        if (owned) check();
+        writable = await handle.createWritable();
+        if (owned) check();
         // claims the whole size now, so a full disk shows before any download
-        await writable.truncate(size).catch(async (error) => {
-            await writable.abort().catch(() => {});
-            throw error;
-        });
+        await writable.truncate(size);
         return {
             write: (bytes, position) =>
                 writable.write({ type: "write", position, data: bytes }),
             async finish() {
                 await writable.close();
+                released = true;
                 return handle.getFile();
             },
-            abort: () =>
-                writable
-                    .abort()
-                    .catch(() => {})
-                    .then(remove),
+            dispose: remove,
+            async abort() {
+                if (!released) {
+                    if (owned) await writable.abort();
+                    else await writable.abort().catch(() => {});
+                    released = true;
+                }
+                await remove();
+            },
         };
     } catch (error) {
-        remove();
-        if (error?.name === "QuotaExceededError") throw error;
+        try {
+            if (writable && !released) {
+                if (owned) await writable.abort();
+                else await writable.abort().catch(() => {});
+            }
+            await remove();
+        } catch (cleanupError) {
+            error.cleanupError = cleanupError;
+            throw error;
+        }
+        if (owned || error?.name === "QuotaExceededError") throw error;
         return null;
     }
+}
+
+async function cleanupOnError(disk, error) {
+    try {
+        await disk?.abort();
+    } catch (cleanupError) {
+        error.cleanupError = cleanupError;
+    }
+}
+
+async function ownedPlain(client, file, check, write, report) {
+    const partSize = 512 * 1024;
+    const chunks = [];
+    for (let offset = 0; offset < file.size; offset += partSize) {
+        check();
+        const bytes = await filePart(client, file, offset / partSize, partSize);
+        check();
+        if (bytes.length !== Math.min(partSize, file.size - offset))
+            throw new Error("archive_source_short_read");
+        if (write) await write(bytes, offset);
+        else chunks.push(bytes);
+        check();
+        report(offset + bytes.length);
+    }
+    return new Blob(chunks);
 }
 
 /**
@@ -139,10 +197,21 @@ async function diskTarget(id, size) {
 export async function fetchFile(
     id,
     file_id,
-    { quiet = false, client = getClient(), onProgress, signal } = {},
+    {
+        quiet = false,
+        client = getClient(),
+        onProgress,
+        signal,
+        owned = false,
+        assertCurrent,
+    } = {},
 ) {
-    const dispatch = (action) => {
+    const check = () => {
         signal?.throwIfAborted();
+        assertCurrent?.();
+    };
+    const dispatch = (action) => {
+        check();
         if (action.type === "DOWNLOADING") onProgress?.(action.percentage);
         if (!quiet) Store.dispatch(action);
     };
@@ -161,11 +230,26 @@ export async function fetchFile(
                 dispatch,
                 record.parts,
                 client,
+                owned,
+                check,
             );
-            dispatch(completedProgress(id));
-            return blob;
+            try {
+                dispatch(completedProgress(id));
+                return blob;
+            } catch (error) {
+                if (owned) {
+                    try {
+                        await blob.dispose();
+                    } catch (cleanupError) {
+                        error.cleanupError = cleanupError;
+                    }
+                }
+                throw error;
+            }
         }
         const message = await client.getMessages("me", { ids: file_id });
+        signal?.throwIfAborted();
+        assertCurrent?.();
         const media = message[0]?.media;
 
         if (!media) {
@@ -177,9 +261,18 @@ export async function fetchFile(
         if (record?.file_id === file_id && record.enc) {
             if (!file) throw new Error("Unknown media");
             const size = record.enc.size;
-            const disk = size > TO_DISK ? await diskTarget(id, size) : null;
+            if (owned && (!Number.isSafeInteger(size) || size < 0))
+                throw new Error("archive_source_invalid_size");
+            const disk =
+                size > TO_DISK
+                    ? await diskTarget(id, size, owned, check)
+                    : null;
+            if (owned && size > TO_DISK && !disk)
+                throw new Error("archive_source_opfs_required");
             const chunks = [];
             try {
+                signal?.throwIfAborted();
+                assertCurrent?.();
                 if (!size)
                     await encryptedRange(client, file, record.enc, 0, -1);
                 for (let start = 0; start < size; start += CHUNK) {
@@ -190,6 +283,7 @@ export async function fetchFile(
                         start,
                         Math.min(size - 1, start + CHUNK - 1),
                     );
+                    check();
                     if (disk) await disk.write(bytes, start);
                     else chunks.push(bytes);
                     dispatch(
@@ -199,17 +293,26 @@ export async function fetchFile(
                         ),
                     );
                 }
+                if (owned) check();
                 const blob = new Blob(
                     [disk ? await disk.finish() : new Blob(chunks)],
                     { type: record.mime || "application/octet-stream" },
                 );
                 dispatch(completedProgress(id));
-                return blob;
+                return owned
+                    ? { blob, dispose: disk?.dispose ?? (async () => {}) }
+                    : blob;
             } catch (error) {
-                await disk?.abort();
+                await cleanupOnError(disk, error);
                 throw error;
             }
         }
+        if (
+            owned &&
+            file &&
+            (!Number.isSafeInteger(file.size) || file.size < 0)
+        )
+            throw new Error("archive_source_invalid_size");
         const fileSize = Math.max(1, file?.size ?? 1);
         const report = (downloaded) =>
             dispatch(downloadProgress(id, (downloaded / fileSize) * 100));
@@ -217,12 +320,25 @@ export async function fetchFile(
         const type = file?.mimeType ?? "image/jpeg";
         const disk =
             file && file.size > TO_DISK
-                ? await diskTarget(id, file.size)
+                ? await diskTarget(id, file.size, owned, check)
                 : null;
+        if (owned && file?.size > TO_DISK && !disk)
+            throw new Error("archive_source_opfs_required");
         let data;
         try {
+            signal?.throwIfAborted();
+            assertCurrent?.();
             if (!file) throw new Error("Unknown media");
-            if (disk) {
+            if (owned) {
+                data = await ownedPlain(
+                    client,
+                    file,
+                    check,
+                    disk?.write,
+                    report,
+                );
+                if (disk) data = await disk.finish();
+            } else if (disk) {
                 await downloadParts(client, file, {
                     onProgress: report,
                     write: disk.write,
@@ -234,10 +350,10 @@ export async function fetchFile(
                 });
             }
         } catch (error) {
-            if (disk || signal?.aborted) {
+            if (disk || signal?.aborted || owned) {
                 // GramJS's own download would hold it all in memory, which a
                 // file this large is written to disk to avoid
-                await disk?.abort();
+                await cleanupOnError(disk, error);
                 throw error;
             }
             console.log("Parallel download failed, retrying slowly", error);
@@ -246,10 +362,19 @@ export async function fetchFile(
                     report(Number(downloaded.value ?? downloaded)),
             });
         }
-        dispatch(completedProgress(id));
-        return new Blob([data], { type });
+        try {
+            dispatch(completedProgress(id));
+            const blob = new Blob([data], { type });
+            return owned
+                ? { blob, dispose: disk?.dispose ?? (async () => {}) }
+                : blob;
+        } catch (error) {
+            await cleanupOnError(disk, error);
+            throw error;
+        }
     } catch (e) {
         // without this the spinner would sit at its last percentage forever
+        if (owned) throw e;
         console.log(e);
         dispatch(errorProgress(id, e?.message ?? "Download failed"));
         throw e;
@@ -261,8 +386,18 @@ export async function fetchFile(
  * other into one file on disk. Needs the disk area: a file this big does not
  * fit in memory.
  */
-async function fetchSlices(id, ids, mime, dispatch, records, client) {
+async function fetchSlices(
+    id,
+    ids,
+    mime,
+    dispatch,
+    records,
+    client,
+    owned,
+    check,
+) {
     const messages = await client.getMessages("me", { ids });
+    if (owned) check();
     const files = messages.map((m) => m?.media && locate(m.media));
     if (files.length !== ids.length || files.some((f) => !f))
         throw new Error("File missing on Telegram");
@@ -270,10 +405,26 @@ async function fetchSlices(id, ids, mime, dispatch, records, client) {
         (sum, f, i) => sum + (records[i].enc?.size ?? f.size),
         0,
     );
-    const disk = await diskTarget(id, total);
+    if (owned) {
+        let sum = 0;
+        for (const [i, file] of files.entries()) {
+            const size = records[i].enc?.size ?? file.size;
+            if (
+                !Number.isSafeInteger(size) ||
+                size < 0 ||
+                !Number.isSafeInteger(sum + size)
+            )
+                throw new Error("archive_source_invalid_size");
+            sum += size;
+        }
+    }
+    const disk = await diskTarget(id, total, owned, check);
     if (!disk)
-        throw new Error("Trình duyệt này không tải được tệp lớn như vậy");
+        throw new Error(
+            "TrÃƒÆ’Ã‚Â¬nh duyÃƒÂ¡Ã‚Â»Ã¢â‚¬Â¡t nÃƒÆ’Ã‚Â y khÃƒÆ’Ã‚Â´ng tÃƒÂ¡Ã‚ÂºÃ‚Â£i Ãƒâ€žÃ¢â‚¬ËœÃƒâ€ Ã‚Â°ÃƒÂ¡Ã‚Â»Ã‚Â£c tÃƒÂ¡Ã‚Â»Ã¢â‚¬Â¡p lÃƒÂ¡Ã‚Â»Ã¢â‚¬Âºn nhÃƒâ€ Ã‚Â° vÃƒÂ¡Ã‚ÂºÃ‚Â­y",
+        );
     try {
+        if (owned) dispatch(downloadProgress(id, 0));
         let base = 0;
         for (const [i, file] of files.entries()) {
             const start = base;
@@ -288,6 +439,7 @@ async function fetchSlices(id, ids, mime, dispatch, records, client) {
                         at,
                         Math.min(enc.size - 1, at + CHUNK - 1),
                     );
+                    if (owned) check();
                     await disk.write(bytes, start + at);
                     dispatch(
                         downloadProgress(
@@ -299,6 +451,23 @@ async function fetchSlices(id, ids, mime, dispatch, records, client) {
                 base += enc.size;
                 continue;
             }
+            if (owned) {
+                await ownedPlain(
+                    client,
+                    file,
+                    check,
+                    (bytes, position) => disk.write(bytes, start + position),
+                    (done) =>
+                        dispatch(
+                            downloadProgress(
+                                id,
+                                ((start + done) / total) * 100,
+                            ),
+                        ),
+                );
+                base += file.size;
+                continue;
+            }
             await downloadParts(client, file, {
                 onProgress: (done) =>
                     dispatch(
@@ -308,11 +477,13 @@ async function fetchSlices(id, ids, mime, dispatch, records, client) {
             });
             base += file.size;
         }
-        return new Blob([await disk.finish()], {
+        if (owned) check();
+        const blob = new Blob([await disk.finish()], {
             type: mime || files[0].mimeType,
         });
+        return owned ? { blob, dispose: disk.dispose } : blob;
     } catch (error) {
-        await disk.abort();
+        await cleanupOnError(disk, error);
         throw error;
     }
 }

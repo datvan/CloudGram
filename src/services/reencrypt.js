@@ -162,6 +162,8 @@ export async function replaceRecord(
     let thumbnail;
     let changed = false;
     let saved = false;
+    let beforeUpdate;
+    let replacement;
     const check = () => {
         signal?.throwIfAborted();
         assertCurrent?.();
@@ -219,8 +221,12 @@ export async function replaceRecord(
         if (!changes.parts) changes.parts = undefined;
         if (!changes.enc) changes.enc = undefined;
         changed = true;
-        if (!api.update(record.id, changes, { preserveModifiedAt: true }))
-            throw new Error("File no longer exists");
+        beforeUpdate = current;
+        replacement = api.update(record.id, changes, {
+            preserveModifiedAt: true,
+            preserveContentHash: !transform,
+        });
+        if (!replacement) throw new Error("File no longer exists");
         await api.flush();
         saved = true;
     } catch (error) {
@@ -243,7 +249,23 @@ export async function replaceRecord(
                 ...(thumbnail && { thumbnailBlob: null }),
             }))
                 changes[key] = record[key];
-            api.update(record.id, changes, { preserveModifiedAt: true });
+            delete changes.sha256;
+            delete changes.hashedSize;
+            if (transform) {
+                const current = api
+                    .getSnapshot()
+                    .records.find((item) => item.id === record.id);
+                changes.sha256 =
+                    current === replacement ? beforeUpdate.sha256 : undefined;
+                changes.hashedSize =
+                    current === replacement
+                        ? beforeUpdate.hashedSize
+                        : undefined;
+            }
+            api.update(record.id, changes, {
+                preserveModifiedAt: true,
+                preserveContentHash: !transform,
+            });
             try {
                 await api.flush();
                 safeToDelete = true;

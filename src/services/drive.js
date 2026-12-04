@@ -567,6 +567,19 @@ export function createFolder(name, parent, { id, createdAt } = {}) {
     return record;
 }
 
+function hashMetadata(value) {
+    const { sha256, hashedSize } = value;
+    if (sha256 === undefined && hashedSize === undefined) return {};
+    if (
+        typeof sha256 !== "string" ||
+        !/^[0-9a-f]{64}$/.test(sha256) ||
+        !Number.isSafeInteger(hashedSize) ||
+        hashedSize < 0
+    )
+        throw new TypeError("Invalid file hash metadata");
+    return { sha256, hashedSize };
+}
+
 /**
  * A file whose bytes are not on Telegram yet; uploadQueue fills in file_id.
  *
@@ -574,7 +587,16 @@ export function createFolder(name, parent, { id, createdAt } = {}) {
  * record the vault never received (the tab closed before the tree was
  * pushed), so the upload log and the tree keep agreeing on the id.
  */
-export function createFile({ id, name, parent, size, mime, createdAt }) {
+export function createFile({
+    id,
+    name,
+    parent,
+    size,
+    mime,
+    createdAt,
+    sha256,
+    hashedSize,
+}) {
     const now = Date.now();
     const record = {
         id: id ?? uuid4(),
@@ -583,6 +605,7 @@ export function createFile({ id, name, parent, size, mime, createdAt }) {
         parent: parent ?? null,
         size,
         mime,
+        ...hashMetadata({ sha256, hashedSize }),
         createdAt: createdAt ?? now,
         updatedAt: now,
     };
@@ -598,6 +621,7 @@ export function createFile({ id, name, parent, size, mime, createdAt }) {
  * either is left.
  */
 export function linkFile(source, parent, name) {
+    hashMetadata(source);
     const now = Date.now();
     const record = {
         ...source,
@@ -626,12 +650,25 @@ export function update(
         immediate = false,
         preserveModifiedAt = false,
         deferThumbCleanup = false,
+        preserveContentHash = false,
     } = {},
 ) {
     const record = getRecord(id);
     if (!record) return undefined;
     const currentKey = dek;
-    put({ ...record, ...changes }, { preserveModifiedAt });
+    const hasHash =
+        Object.hasOwn(changes, "sha256") ||
+        Object.hasOwn(changes, "hashedSize");
+    const contentChanged = ["file_id", "parts", "size"].some((key) =>
+        Object.hasOwn(changes, key),
+    );
+    const next = { ...record, ...changes };
+    if (hasHash || (contentChanged && !preserveContentHash)) {
+        delete next.sha256;
+        delete next.hashedSize;
+        if (hasHash) Object.assign(next, hashMetadata(changes));
+    }
+    put(next, { preserveModifiedAt });
     markDirty(immediate);
     if (
         !deferThumbCleanup &&

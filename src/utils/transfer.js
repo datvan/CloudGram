@@ -222,19 +222,30 @@ export async function uploadParts(client, file, options = {}) {
     let next = 0;
     let sent = [...done].reduce((sum, index) => sum + partBytes(index), 0);
     let failed = false;
+    let failure;
 
-    await lanes(inflight, async () => {
-        while (next < parts && !failed) {
-            const index = next++;
-            if (done.has(index)) continue;
-            await uploadTurns.take();
+    await Promise.allSettled(
+        Array.from({ length: inflight }, async () => {
             try {
-                await sendPart(index);
-            } finally {
-                uploadTurns.give();
+                while (next < parts && !failed) {
+                    const index = next++;
+                    if (done.has(index)) continue;
+                    await uploadTurns.take();
+                    try {
+                        await sendPart(index);
+                    } finally {
+                        uploadTurns.give();
+                    }
+                }
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    failure = error;
+                }
             }
-        }
-    });
+        }),
+    );
+    if (failed) throw failure;
 
     async function sendPart(index) {
         // another lane failed while this one waited for its turn
@@ -254,12 +265,7 @@ export async function uploadParts(client, file, options = {}) {
                   filePart: index,
                   bytes,
               });
-        try {
-            await call(client, request, dcId, stats, onRetry);
-        } catch (error) {
-            failed = true;
-            throw error;
-        }
+        await call(client, request, dcId, stats, onRetry);
         done.add(index);
         sentMeter.add(bytes.length);
         // This attempt already gave up and the queue sends the file again.

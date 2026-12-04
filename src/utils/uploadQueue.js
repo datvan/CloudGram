@@ -22,7 +22,9 @@ import {
     saveHandle,
     settleWrites,
     uploadScope,
+    uploadScopeSignal,
 } from "../services/uploadLog";
+import { hashBlob } from "../services/fileHash.js";
 import { UPLOAD_OWNER } from "../config/security";
 import { FILE_ENCRYPTION } from "../config/features";
 import { Store } from "../redux/store";
@@ -105,13 +107,15 @@ const failed = new Map();
 /** Every job not finished yet, by record id, so none is queued twice. */
 const jobs = new Map();
 const owns = (job) =>
-    !UPLOAD_OWNER || (job.scope !== null && job.scope === uploadScope());
-function forget(job) {
+    (!UPLOAD_OWNER && !job.tracked) ||
+    (job.scope !== null && job.scope === uploadScope());
+function forget(job, completed = true) {
     if (jobs.get(job.id) !== job) return;
     jobs.delete(job.id);
     failed.delete(job.id);
     cancelled.delete(job.id);
-    Store.dispatch(completedProgress(job.id));
+    if (completed && job.scope === uploadScope())
+        Store.dispatch(completedProgress(job.id));
 }
 let running = 0;
 const queueWaiters = new Set();
@@ -157,6 +161,7 @@ const saveResume = (resume) => {
     if (!resume) return undefined;
     return {
         encrypted: resume.encrypted,
+        sourceSha256: resume.sourceSha256,
         enc: resume.enc,
         name: resume.name,
         thumbData: resume.thumbData,
@@ -215,22 +220,29 @@ function foldersAbove(record) {
     return chain;
 }
 
-export function enqueueUpload({
-    file,
-    parentID,
-    name,
-    asMedia = false,
-    recordId,
-    resume,
-    source,
-    handle,
-    path,
-    replaces,
-    removeOriginal = false,
-    group,
-    run,
-    diagKind,
-}) {
+export function enqueueUpload(options) {
+    return enqueue(options);
+}
+
+function enqueue(
+    {
+        file,
+        parentID,
+        name,
+        asMedia = false,
+        recordId,
+        resume,
+        source,
+        handle,
+        path,
+        replaces,
+        removeOriginal = false,
+        group,
+        run,
+        diagKind,
+    },
+    tracked,
+) {
     checkMigration();
     let diagFile;
     trace(() => {
@@ -246,10 +258,11 @@ export function enqueueUpload({
                 kind: diagKind ?? (recordId ? "resume" : "new"),
             }),
         );
-    if (UPLOAD_OWNER && !uploadScope()) {
+    if ((UPLOAD_OWNER || tracked) && !uploadScope()) {
         report(false);
         return undefined;
     }
+    if (tracked && recordId && jobs.has(recordId)) return undefined;
     if (recordId && jobs.has(recordId)) {
         // only a job waiting for Retry takes new bytes; a live one is left be
         if (!failed.has(recordId)) {
@@ -282,6 +295,8 @@ export function enqueueUpload({
     announce.push(queuedProgress(record.id, record.name));
     const job = {
         scope: uploadScope(),
+        tracked,
+        controller: new AbortController(),
         id: record.id,
         file,
         asMedia,
@@ -294,6 +309,7 @@ export function enqueueUpload({
         diagFile,
         resume: loadResume(resume),
     };
+    if (tracked) tracked.job = job;
     jobs.set(record.id, job);
     logEntry(record.id, {
         kind: "file",
@@ -323,6 +339,47 @@ export function enqueueUpload({
     return record;
 }
 
+export function enqueueTrackedUpload(options) {
+    let resolve;
+    const completion = new Promise((done) => {
+        resolve = done;
+    });
+    const tracked = { resolve, outcome: "failed" };
+    let record;
+    try {
+        if (
+            options.replaces ||
+            options.removeOriginal ||
+            options.group ||
+            options.handle
+        )
+            throw new Error(
+                "Tracked uploads cannot replace or remove originals",
+            );
+        record = enqueue(options, tracked);
+        if (!record) resolve("failed");
+    } catch (error) {
+        if (tracked.job) forget(tracked.job);
+        resolve("failed");
+    }
+    return {
+        record,
+        completion,
+        cancel() {
+            if (tracked.job && jobs.get(tracked.job.id) === tracked.job)
+                cancelUploads([tracked.job.id]);
+            return completion;
+        },
+    };
+}
+
+function finishTracked(job, outcome) {
+    if (!job.tracked) return;
+    job.tracked.job = null;
+    job.tracked.resolve(outcome);
+    job.tracked = null;
+}
+
 /** Delete the slices a cut file got out before its upload was given up on. */
 function dropPieces(job) {
     const ids = job?.resume?.pieces?.map((piece) => piece.id);
@@ -342,9 +399,17 @@ function dropPieces(job) {
  */
 export function cancelUploads(ids) {
     for (const id of ids) {
+        const job = jobs.get(id);
+        job?.controller.abort();
+        if (job?.tracked && !job.active) {
+            const index = waiting.indexOf(job);
+            if (index >= 0) waiting.splice(index, 1);
+            forget(job);
+            finishTracked(job, "cancelled");
+        }
         // a cut file that failed midway already has messages out
         if (failed.has(id)) dropPieces(failed.get(id));
-        cancelled.add(id);
+        if (!job || jobs.has(id)) cancelled.add(id);
         failed.delete(id);
         dropEntry(id);
     }
@@ -377,11 +442,23 @@ let offlineCheck = null;
 
 // back to work as soon as the session is live here again
 onClientChange((client) => {
-    if (UPLOAD_OWNER) {
-        for (const job of jobs.values()) if (!owns(job)) forget(job);
-        for (const [id, kept] of keptJobs) {
-            if (kept.scope !== uploadScope()) keptJobs.delete(id);
+    {
+        for (const job of jobs.values()) {
+            if (owns(job)) continue;
+            if (job.tracked) {
+                job.controller.abort();
+                if (!job.active) {
+                    const index = waiting.indexOf(job);
+                    if (index >= 0) waiting.splice(index, 1);
+                    forget(job);
+                    finishTracked(job, "scope-changed");
+                }
+            } else if (UPLOAD_OWNER) forget(job);
         }
+        if (UPLOAD_OWNER)
+            for (const [id, kept] of keptJobs) {
+                if (kept.scope !== uploadScope()) keptJobs.delete(id);
+            }
     }
     if (client) pump();
 });
@@ -418,6 +495,7 @@ function pump() {
         if (!owns(job)) {
             pumpState("scopeMismatch");
             forget(job);
+            finishTracked(job, "scope-changed");
             continue;
         }
         if (cancelled.delete(job.id)) {
@@ -427,6 +505,7 @@ function pump() {
             continue;
         }
         running += 1;
+        job.active = true;
         pumpState("slot");
         let released = false;
         const release = () => {
@@ -435,7 +514,28 @@ function pump() {
             running -= 1;
             pump();
         };
-        run(job, release).finally(release);
+        run(job, release)
+            .then(
+                () => {},
+                (error) => {
+                    console.log(error);
+                    if (job.tracked) forget(job, false);
+                },
+            )
+            .finally(() => {
+                job.active = false;
+                if (job.tracked) {
+                    const outcome =
+                        job.scope !== uploadScope()
+                            ? "scope-changed"
+                            : job.controller.signal.aborted
+                            ? "cancelled"
+                            : job.tracked.outcome;
+                    forget(job, false);
+                    finishTracked(job, outcome);
+                }
+                release();
+            });
     }
     if (!waiting.length) pumpState("idle");
     notifyQueueWaiters();
@@ -479,12 +579,17 @@ async function run(job, release) {
     // pump() only starts a job while Telegram is connected
     const client = getClient();
     const assertCurrent = () => {
-        if (!owns(job)) throw new Error("Upload account changed");
+        if (!owns(job) || (job.tracked && job.controller.signal.aborted))
+            throw new Error("Upload account changed or cancelled");
+    };
+    const assertScope = () => {
+        if (job.scope === null || job.scope !== uploadScope())
+            throw new Error("Upload account changed");
     };
 
     let saved = job.resume.done?.size ?? 0;
     const saver = setInterval(() => {
-        if (!owns(job)) return;
+        if (job.scope !== uploadScope() || !owns(job)) return;
         const done = job.resume.done?.size ?? 0;
         if (done === saved) return;
         saved = done;
@@ -492,19 +597,44 @@ async function run(job, release) {
     }, RESUME_SAVE);
 
     let result;
+    let sha256;
     try {
+        const signal = AbortSignal.any([
+            job.controller.signal,
+            uploadScopeSignal(job.scope),
+        ]);
+        sha256 = await hashBlob(file, job.tracked ? {} : { signal });
+        if (signal.aborted || job.scope !== uploadScope())
+            throw new DOMException("Aborted", "AbortError");
+        // Sampled fingerprints cannot prove that persisted parts belong to
+        // this source. Legacy logs without a full digest must start over too.
+        if (job.resume.sourceSha256 !== sha256) {
+            dropPieces(job);
+            job.resume = { encrypted: job.resume.encrypted };
+        }
+        job.resume.sourceSha256 = sha256;
+        patchEntry(id, {
+            resume: saveResume(job.resume),
+            sending: undefined,
+            sentAs: undefined,
+        });
+        await settleWrites(true);
+        assertScope();
+        assertCurrent();
         // the file is read here, inside the worker, not when it was queued
         result = await uploadFile(id, file, {
-            ...(UPLOAD_OWNER ? { client, assertCurrent } : {}),
+            ...(UPLOAD_OWNER || job.tracked ? { client, assertCurrent } : {}),
             asMedia,
             resume: job.resume,
             onEncryption: async () => {
+                assertScope();
                 assertCurrent();
                 patchEntry(id, { resume: saveResume(job.resume) });
                 await settleWrites(true);
             },
             onRetry: (error) =>
                 trace(() => {
+                    assertScope();
                     job.diagRetries = (job.diagRetries ?? 0) + 1;
                     emit("file.part.retry", {
                         run: job.run?.diagId,
@@ -516,7 +646,7 @@ async function run(job, release) {
             // a slice of a cut file is out: on disk before the next one starts,
             // so a reopened tab goes on from there
             onPiece: async () => {
-                if (owns(job)) {
+                if (job.scope === uploadScope() && owns(job)) {
                     patchEntry(id, { resume: saveResume(job.resume) });
                     await settleWrites(job.resume.encrypted);
                 }
@@ -524,6 +654,7 @@ async function run(job, release) {
             // on disk before the message goes, so a reopened tab knows to
             // look for it in Saved Messages before sending another copy
             onSend: (kind, final = true) => {
+                assertScope();
                 trace(() => {
                     job.diagStage = "send";
                 });
@@ -542,14 +673,27 @@ async function run(job, release) {
                 });
                 return settleWrites();
             },
+            onProgress: assertScope,
         });
     } catch (error) {
+        if (job.controller.signal.aborted || job.scope !== uploadScope()) {
+            if (job.controller.signal.aborted) dropPieces(job);
+            return forget(job);
+        }
         if (!owns(job)) return forget(job);
         console.log(error);
+        if (job.tracked) {
+            dropEntry(id);
+            Store.dispatch(
+                errorProgress(id, error?.message ?? "Upload failed"),
+            );
+            return;
+        }
         // slices already sent stay sent
         if (partsLost(error))
             job.resume = {
                 encrypted: job.resume.encrypted,
+                sourceSha256: job.resume.sourceSha256,
                 pieces: job.resume.pieces,
                 enc: job.resume.enc,
                 name: job.resume.name,
@@ -602,7 +746,7 @@ async function run(job, release) {
             ),
         );
         setTimeout(() => {
-            if (!owns(job)) return forget(job);
+            if (job.scope !== uploadScope() || !owns(job)) return forget(job);
             waiting.push(job);
             pump();
         }, seconds * 1000);
@@ -611,7 +755,9 @@ async function run(job, release) {
         clearInterval(saver);
     }
 
-    if (!owns(job)) return forget(job);
+    if (job.scope !== uploadScope() || !owns(job)) return forget(job);
+    if (result.changes?.sentAs !== "photo")
+        result.changes = { ...result.changes, sha256, hashedSize: file.size };
     // the message exists now; if the tab closes before the vault has its id,
     // the reopened tab attaches this message instead of sending again
     if (!result.messages) patchEntry(id, { messageId: result.message.id });
@@ -620,11 +766,14 @@ async function run(job, release) {
     // retrying from here would send a second copy and orphan the first. A
     // failure here is also not offered as a retry, for the same reason.
     try {
-        await settle(id, result, job.replaces, job);
-        if (!owns(job)) return forget(job);
+        const outcome = await settle(id, result, job.replaces, job);
+        if (job.tracked) job.tracked.outcome = outcome ?? "save-failed";
+        if (job.scope !== uploadScope() || !owns(job)) return forget(job);
         // while the file is still at hand, for the player's seek bar
-        if (!job.removeOriginal && !job.resume.encrypted) fromUpload(id, file);
+        if (!job.tracked && !job.removeOriginal && !job.resume.encrypted)
+            fromUpload(id, file);
     } catch (error) {
+        if (job.scope !== uploadScope()) return forget(job);
         trace(() =>
             emit("file.fail", {
                 run: job.run?.diagId,
@@ -653,8 +802,8 @@ async function run(job, release) {
 async function settle(id, result, replaces, job) {
     const scope = uploadScope();
     const current = () =>
-        !UPLOAD_OWNER ||
-        (scope !== null && scope === uploadScope() && (!job || owns(job)));
+        (!job || (job.scope !== null && job.scope === uploadScope())) &&
+        (!UPLOAD_OWNER || (scope !== null && scope === uploadScope()));
     if (!current()) return;
     const record = cancelled.delete(id) ? undefined : await fileOps.getByID(id);
     if (!current()) return;
@@ -748,6 +897,7 @@ async function settle(id, result, replaces, job) {
     if (stored) dropEntry(id);
     Store.dispatch(completedProgress(id, kept, Boolean(record) && !stored));
     if (record && stored && job?.group) notePiece(job.group, id);
+    return record ? (stored ? "stored" : "save-failed") : "cancelled";
 }
 
 /**

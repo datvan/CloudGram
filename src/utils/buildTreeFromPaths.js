@@ -41,6 +41,8 @@ export function buildTreeFromPaths(files) {
             name,
             parentTempId,
             handle: item.handle,
+            duplicateUpload: item.duplicateUpload,
+            candidateOnly: item.candidateOnly,
             path: relativePath,
         });
     }
