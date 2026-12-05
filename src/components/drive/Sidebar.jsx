@@ -33,6 +33,7 @@ import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import BackupOutlinedIcon from "@mui/icons-material/BackupOutlined";
+import FileCopyOutlinedIcon from "@mui/icons-material/FileCopyOutlined";
 
 import LabelsDialog from "./LabelsDialog";
 import { describeError } from "../../services/api";
@@ -282,6 +283,7 @@ export default function Sidebar({
     onUploadFiles,
     onUploadFolder,
     onImportDropbox,
+    onFindDuplicates,
     onNavigate,
     onDropOn,
 }) {
@@ -418,6 +420,12 @@ export default function Sidebar({
                         </ListItemButton>
                     );
                 })}
+                <ListItemButton onClick={onFindDuplicates} sx={rowSx}>
+                    <ListItemIcon sx={{ minWidth: 40 }}>
+                        <FileCopyOutlinedIcon fontSize="small" />
+                    </ListItemIcon>
+                    <ListItemText primary="Tìm file trùng" />
+                </ListItemButton>
             </List>
             <Divider sx={{ my: 1.5 }} />
             <Box sx={{ px: 2 }}>
@@ -451,6 +459,7 @@ Sidebar.propTypes = {
     onUploadFiles: PropTypes.func,
     onUploadFolder: PropTypes.func,
     onImportDropbox: PropTypes.func,
+    onFindDuplicates: PropTypes.func,
     onNavigate: PropTypes.func,
     onDropOn: PropTypes.func,
 };

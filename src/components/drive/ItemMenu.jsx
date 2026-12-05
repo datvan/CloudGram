@@ -25,11 +25,12 @@ import BuildIcon from "@mui/icons-material/Build";
 import FolderOpenOutlinedIcon from "@mui/icons-material/FolderOpenOutlined";
 import LinkIcon from "@mui/icons-material/Link";
 import LaunchIcon from "@mui/icons-material/Launch";
+import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
 
 import { EXTERNAL_PLAYER, FILE_ENCRYPTION } from "../../config/features";
 import { isEncrypted } from "../../services/fileCrypto";
 import { canRepair } from "../../services/convert";
-import { kindOf, previewKind } from "./fileTypes";
+import { isZipFile, kindOf, previewKind } from "./fileTypes";
 
 function Item({ icon, label, hint, onClick, disabled }) {
     return (
@@ -141,6 +142,14 @@ export default function ItemMenu({
                               }
                               disabled={!downloadable.length}
                               onClick={act("download")}
+                          />
+                      ),
+                      single && isZipFile(single) && (
+                          <Item
+                              key="extract"
+                              icon={icon(FolderZipOutlinedIcon)}
+                              label="Giải nén ZIP"
+                              onClick={act("extract")}
                           />
                       ),
                       FILE_ENCRYPTION &&

@@ -167,5 +167,14 @@ export function previewKind(record) {
     return null;
 }
 
+export function isZipFile(item) {
+    return (
+        item?.type === "file" &&
+        item.file_id != null &&
+        !item.trashedAt &&
+        /\.zip$/i.test(item.name)
+    );
+}
+
 /** dataTransfer type for items dragged inside the app, as opposed to OS files. */
 export const DRAG_TYPE = "application/x-cloudgram";

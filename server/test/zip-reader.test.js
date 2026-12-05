@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Worker as NodeWorker } from "node:worker_threads";
 import { BlobWriter, TextReader, ZipWriter } from "@zip.js/zip.js";
 import { openZip } from "../../src/services/archive/zipCore.js";
 import { createZipReader } from "../../src/services/archive/zipReader.js";
@@ -328,46 +329,210 @@ test("rejects forged advertised size during extraction", async () => {
     await zip.close();
 });
 
-test("deadline and abort terminate worker", async () => {
-    let worker;
-    const reader = createZipReader(new Blob(), {
-        limits: { deadlineMs: 5 },
-        workerFactory: () =>
-            (worker = {
-                postMessage() {},
-                terminate() {
-                    this.terminated = true;
-                },
-            }),
+function fakeWorkerFactory(workers) {
+    return () => {
+        const worker = {
+            messages: [],
+            terminations: 0,
+            postMessage(message) {
+                this.messages.push(message);
+            },
+            terminate() {
+                this.terminations++;
+            },
+            emit(
+                data,
+                requestId = this.messages.findLast((m) => m.type === "start")
+                    .requestId,
+            ) {
+                this.onmessage?.({ data: { ...data, requestId } });
+            },
+        };
+        workers.push(worker);
+        return worker;
+    };
+}
+
+function realWorkerFactory(workers) {
+    return () => {
+        const moduleUrl = new URL(
+            "../../src/workers/zipWorker.js",
+            import.meta.url,
+        ).href;
+        const thread = new NodeWorker(
+            `const { parentPort } = require("node:worker_threads");
+             globalThis.self = {
+                 postMessage: (data, transfers) => parentPort.postMessage(data, transfers),
+             };
+             import(${JSON.stringify(moduleUrl)}).then(() => {
+                 parentPort.on("message", data => self.onmessage({ data }));
+             });`,
+            { eval: true },
+        );
+        const worker = {
+            terminations: 0,
+            postMessage: (message) => thread.postMessage(message),
+            terminate() {
+                this.terminations++;
+                void thread.terminate();
+            },
+        };
+        thread.on("message", (data) => worker.onmessage?.({ data }));
+        thread.on("error", (error) => worker.onerror?.(error));
+        thread.on("messageerror", (error) => worker.onmessageerror?.(error));
+        workers.push(worker);
+        return worker;
+    };
+}
+
+async function streamBytes(stream) {
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+test("one real worker lists and extracts multiple entries byte accurately", async (t) => {
+    const values = [
+        "stored\u0000bytes",
+        "deflated data ".repeat(20000),
+        "last entry",
+    ];
+    const blob = await fixture(
+        values.map((value, index) => [
+            `${index}.txt`,
+            value,
+            { level: index === 0 ? 0 : 6 },
+        ]),
+    );
+    const workers = [];
+    const reader = createZipReader(blob, {
+        limits: { maxRatio: 1000 },
+        workerFactory: realWorkerFactory(workers),
     });
-    await assert.rejects(reader.list(), { code: "zip_deadline" });
-    assert.equal(worker.terminated, true);
-    const abort = new AbortController();
-    const pending = reader.list({ signal: abort.signal });
-    abort.abort();
-    await assert.rejects(pending, { code: "zip_cancelled" });
-    assert.equal(worker.terminated, true);
+    t.after(() => reader.close());
+    const entries = await reader.list();
+    for (const entry of entries)
+        assert.deepEqual(
+            await streamBytes(reader.extract(entry.id)),
+            new TextEncoder().encode(values[entry.id]),
+        );
+    // Repeat an entry after subsequent extractions: cached readers must remain reusable.
+    assert.deepEqual(
+        await streamBytes(reader.extract(0)),
+        new TextEncoder().encode(values[0]),
+    );
+    assert.equal(workers.length, 1);
+    assert.equal(workers[0].terminations, 0);
+    reader.close();
+    reader.close();
+    assert.equal(workers[0].terminations, 1);
+    await assert.rejects(reader.list(), { code: "zip_closed" });
+    await assert.rejects(streamBytes(reader.extract(0)), {
+        code: "zip_closed",
+    });
+    assert.equal(workers.length, 1);
 });
 
-test("worker stream requests one chunk per pull and terminates on cancellation", async () => {
-    let worker;
+test("real worker preserves password preflight and terminal errors", async (t) => {
+    const blob = await fixture([
+        ["first", "secret one", { password: "first" }],
+        ["second", "secret two", { password: "second" }],
+    ]);
+    const workers = [];
+    const reader = createZipReader(blob, {
+        workerFactory: realWorkerFactory(workers),
+    });
+    t.after(() => reader.close());
+    await assert.rejects(reader.list({ password: "first" }), {
+        code: "zip_password",
+    });
+    assert.equal(workers[0].terminations, 1);
+    await assert.rejects(reader.list({ password: "second" }), {
+        code: "zip_closed",
+    });
+    assert.equal(workers.length, 1);
+
+    const validBlob = await fixture([
+        ["secret", "correct bytes", { password: "correct" }],
+    ]);
+    const valid = createZipReader(validBlob, {
+        workerFactory: realWorkerFactory(workers),
+    });
+    t.after(() => valid.close());
+    await valid.list({ password: "correct" });
+    assert.equal(
+        new TextDecoder().decode(
+            await streamBytes(valid.extract(0, { password: "correct" })),
+        ),
+        "correct bytes",
+    );
+    await assert.rejects(streamBytes(valid.extract(0, { password: "wrong" })), {
+        code: "zip_password",
+    });
+    assert.equal(workers[1].terminations, 1);
+});
+
+test("deadline and abort terminate the session without worker recreation", async () => {
+    for (const kind of ["deadline", "abort", "pre-abort"]) {
+        const workers = [];
+        const reader = createZipReader(new Blob(), {
+            limits: { deadlineMs: 5 },
+            workerFactory: fakeWorkerFactory(workers),
+        });
+        const abort = new AbortController();
+        if (kind === "pre-abort") abort.abort();
+        const pending = reader.list({ signal: abort.signal });
+        if (kind === "abort") abort.abort();
+        await assert.rejects(pending, {
+            code: kind === "deadline" ? "zip_deadline" : "zip_cancelled",
+        });
+        assert.equal(workers.length, kind === "pre-abort" ? 0 : 1);
+        if (workers.length) assert.equal(workers[0].terminations, 1);
+        await assert.rejects(reader.list(), { code: "zip_closed" });
+        reader.close();
+    }
+});
+
+test("busy rejection and stale replies cannot complete a later operation", async () => {
+    const workers = [];
     const reader = createZipReader(new Blob(), {
-        workerFactory: () =>
-            (worker = {
-                messages: [],
-                terminated: false,
-                postMessage(message) {
-                    this.messages.push(message);
-                },
-                terminate() {
-                    this.terminated = true;
-                },
-                emit(data) {
-                    this.onmessage({ data });
-                },
-            }),
+        workerFactory: fakeWorkerFactory(workers),
+    });
+    const listing = reader.list();
+    const worker = workers[0];
+    const firstId = worker.messages[0].requestId;
+    await assert.rejects(reader.list(), { code: "zip_busy" });
+    await assert.rejects(streamBytes(reader.extract(0)), { code: "zip_busy" });
+    worker.emit({ type: "entries", entries: [{ id: 0 }] });
+    assert.deepEqual(await listing, [{ id: 0 }]);
+    const consumer = reader.extract(0).getReader();
+    const pending = consumer.read();
+    worker.emit({ type: "done" }, firstId);
+    worker.emit(
+        { type: "error", code: "zip_invalid", message: "stale" },
+        firstId,
+    );
+    worker.emit({ type: "ready" });
+    await Promise.resolve();
+    assert.equal(worker.messages.at(-1).type, "pull");
+    worker.emit({ type: "chunk", chunk: new Uint8Array([1, 2]) });
+    assert.deepEqual((await pending).value, new Uint8Array([1, 2]));
+    worker.emit({ type: "done" });
+    assert.equal((await consumer.read()).done, true);
+    assert.equal(workers.length, 1);
+    assert.equal(
+        worker.messages.filter((m) => m.type === "start" && "blob" in m).length,
+        1,
+    );
+    reader.close();
+    assert.equal(worker.terminations, 1);
+});
+
+test("worker stream waits for demand and cancellation closes the session", async () => {
+    const workers = [];
+    const reader = createZipReader(new Blob(), {
+        workerFactory: fakeWorkerFactory(workers),
     });
     const stream = reader.extract(0);
+    const worker = workers[0];
     worker.emit({ type: "ready" });
     assert.equal(worker.messages.length, 1);
     const consumer = stream.getReader();
@@ -376,6 +541,112 @@ test("worker stream requests one chunk per pull and terminates on cancellation",
     assert.equal(worker.messages.at(-1).type, "pull");
     worker.emit({ type: "chunk", chunk: new Uint8Array([1]) });
     assert.deepEqual((await pending).value, new Uint8Array([1]));
+    worker.emit({ type: "ready" });
+    assert.equal(worker.messages.length, 2);
     await consumer.cancel();
-    assert.equal(worker.terminated, true);
+    assert.equal(worker.terminations, 1);
+    await assert.rejects(reader.list(), { code: "zip_closed" });
+});
+
+test("close and worker failures reject pending lists and stream reads", async () => {
+    for (const operation of ["list", "extract"])
+        for (const failure of [
+            "close",
+            "onerror",
+            "onmessageerror",
+            "abort",
+            "deadline",
+        ]) {
+            const workers = [];
+            const reader = createZipReader(new Blob(), {
+                limits: { deadlineMs: failure === "deadline" ? 5 : 120000 },
+                workerFactory: fakeWorkerFactory(workers),
+            });
+            const abort = new AbortController();
+            const pending =
+                operation === "list"
+                    ? reader.list({ signal: abort.signal })
+                    : reader
+                          .extract(0, { signal: abort.signal })
+                          .getReader()
+                          .read();
+            const worker = workers[0];
+            if (failure === "close") reader.close();
+            else if (failure === "abort") abort.abort();
+            else if (failure !== "deadline") worker[failure]();
+            await assert.rejects(pending, {
+                code:
+                    failure === "close"
+                        ? "zip_closed"
+                        : failure === "abort"
+                        ? "zip_cancelled"
+                        : failure === "deadline"
+                        ? "zip_deadline"
+                        : "zip_worker",
+            });
+            assert.equal(worker.terminations, 1);
+            assert.equal(worker.onmessage, null);
+            await assert.rejects(reader.list(), { code: "zip_closed" });
+            reader.close();
+            assert.equal(workers.length, 1);
+            assert.equal(worker.terminations, 1);
+        }
+});
+
+test("real worker preserves CRC and advertised size limits", async (t) => {
+    const blob = await fixture([["data", "hello", { level: 0 }]]);
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const index = bytes.findIndex(
+        (_, i) =>
+            new TextDecoder().decode(bytes.subarray(i, i + 5)) === "hello",
+    );
+    assert.ok(index > 0);
+    bytes[index] ^= 1;
+    const workers = [];
+    const damaged = createZipReader(new Blob([bytes]), {
+        workerFactory: realWorkerFactory(workers),
+    });
+    t.after(() => damaged.close());
+    await damaged.list();
+    await assert.rejects(streamBytes(damaged.extract(0)), { code: "zip_crc" });
+    assert.equal(workers[0].terminations, 1);
+    const limited = createZipReader(blob, {
+        limits: { maxBytes: 4 },
+        workerFactory: realWorkerFactory(workers),
+    });
+    t.after(() => limited.close());
+    await assert.rejects(limited.list(), { code: "zip_size_limit" });
+    assert.equal(workers[1].terminations, 1);
+});
+
+test("close before use and startup failures never recreate a worker", async () => {
+    const workers = [];
+    const unused = createZipReader(new Blob(), {
+        workerFactory: fakeWorkerFactory(workers),
+    });
+    unused.close();
+    await assert.rejects(unused.list(), { code: "zip_closed" });
+    assert.equal(workers.length, 0);
+    for (const failure of ["factory", "postMessage"]) {
+        let attempts = 0;
+        let terminations = 0;
+        const reader = createZipReader(new Blob(), {
+            workerFactory() {
+                attempts++;
+                if (failure === "factory") throw new Error("unavailable");
+                return {
+                    postMessage() {
+                        throw new Error("cannot clone");
+                    },
+                    terminate() {
+                        terminations++;
+                    },
+                };
+            },
+        });
+        await assert.rejects(reader.list(), { code: "zip_worker" });
+        await assert.rejects(reader.list(), { code: "zip_closed" });
+        assert.equal(attempts, 1);
+        assert.equal(terminations, failure === "factory" ? 0 : 1);
+    }
 });

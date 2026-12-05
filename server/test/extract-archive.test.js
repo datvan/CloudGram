@@ -10,6 +10,8 @@ const load = (path) =>
 
 const plan = load("../../src/services/archive/extractPlan.js");
 const code = load("../../src/services/archive/extractArchive.js");
+const hashIndex = load("../../src/services/hashIndex.js");
+const dedupe = load("../../src/services/dedupe.js");
 
 function setup({ entries, outcomes = [], scopes, dup } = {}) {
     const log = [];
@@ -17,7 +19,28 @@ function setup({ entries, outcomes = [], scopes, dup } = {}) {
     const staged = new Set();
     let scopeCalls = 0;
     const scopeA = {};
+    const records = new Map([
+        ["r", { id: "r", name: "pack.zip", parent: "p" }],
+    ]);
     const deps = {
+        markTrashPending: () => {
+            log.push("pending");
+            return () => log.push("pending-clear");
+        },
+        getRecord: (id) => records.get(id),
+        records: () => [...records.values()],
+        trash: (ids) => {
+            log.push("trash");
+            for (const id of ids)
+                records.set(id, { ...records.get(id), trashedAt: 123 });
+        },
+        update: (id, changes) => {
+            log.push("rollback");
+            records.set(id, { ...records.get(id), ...changes });
+        },
+        flush: async () => {
+            log.push("flush");
+        },
         fetchSource: async () => ({
             blob: new Blob(["zip"]),
             dispose: async () => log.push("source-dispose"),
@@ -25,6 +48,7 @@ function setup({ entries, outcomes = [], scopes, dup } = {}) {
         createReader: () => ({
             list: async () => entries,
             extract: (id) => `stream:${id}`,
+            close: () => log.push("reader-close"),
         }),
         createStaging: async () => ({
             write: async (id) => {
@@ -55,11 +79,24 @@ function setup({ entries, outcomes = [], scopes, dup } = {}) {
         },
         scope: () => (scopes ? scopes(++scopeCalls) : scopeA),
         siblings: () => [{ name: "pack" }],
-        findDuplicates: async (file) => ({
-            status: dup?.(file) ? "confirmed" : "unique",
-            sha256: await file.text(),
-            matches: dup?.(file) ? [{ name: "old.txt" }] : [],
-        }),
+        findDuplicates: async (file) => {
+            const sha256 = await file.text();
+            const match = {
+                id: `duplicate:${sha256}`,
+                name: "old.txt",
+                type: "file",
+                file_id: `message:${sha256}`,
+                size: 1,
+                hashedSize: 1,
+                sha256,
+            };
+            if (dup?.(file)) records.set(match.id, match);
+            return {
+                status: dup?.(file) ? "confirmed" : "unique",
+                sha256,
+                matches: dup?.(file) ? [match] : [],
+            };
+        },
     };
     return { deps, log, folders, staged };
 }
@@ -74,8 +111,18 @@ const run = (s, args = {}) => {
         Set,
         Map,
         Math,
-        getSnapshot: () => ({ records: [] }),
+        getSnapshot: s.getSnapshot ?? (() => ({ records: [] })),
+        hashBlob:
+            s.hashBlob ??
+            (async (file) =>
+                (await file.text()).endsWith("0")
+                    ? "a".repeat(64)
+                    : "b".repeat(64)),
         createFolder() {},
+        getRecord() {},
+        trash() {},
+        update() {},
+        flush() {},
         uploadScope() {},
         enqueueTrackedUpload() {},
         fetchArchiveSource() {},
@@ -83,7 +130,7 @@ const run = (s, args = {}) => {
         createZipReader() {},
     });
     const api = vm.runInContext(
-        `${plan}\n${code}\n;({extractArchive, archiveFolderName})`,
+        `${hashIndex}\n${dedupe}\n${plan}\n${code}\n;({extractArchive, archiveFolderName})`,
         context,
     );
     return api.extractArchive(
@@ -117,7 +164,11 @@ test("uploads each file before removing its staging and builds the tree", async 
         "up:b.txt:f0",
         "remove:1",
     ]);
-    assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
+    assert.deepEqual(s.log.slice(-3), [
+        "reader-close",
+        "staging-dispose",
+        "source-dispose",
+    ]);
 });
 
 test("a failed upload is counted and the rest continue", async () => {
@@ -132,7 +183,11 @@ test("cancelled upload stops extraction and still disposes", async () => {
     const result = await run(s);
     assert.equal(result.cancelled, true);
     assert.equal(s.log.filter((l) => l.startsWith("write")).length, 1);
-    assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
+    assert.deepEqual(s.log.slice(-3), [
+        "reader-close",
+        "staging-dispose",
+        "source-dispose",
+    ]);
 });
 
 test("account change between files stops before the next write", async () => {
@@ -161,7 +216,7 @@ test("unsafe entries are rejected and counted, an empty result errors", async ()
         entries: [{ id: 0, name: "../x", size: 1, directory: false }],
     });
     await assert.rejects(run(empty), { code: "archive_empty" });
-    assert.deepEqual(empty.log.slice(-1), ["source-dispose"]);
+    assert.deepEqual(empty.log.slice(-2), ["reader-close", "source-dispose"]);
 });
 
 test("no account scope refuses to start", async () => {
@@ -236,7 +291,11 @@ test("cancel in duplicate prompt never uploads and disposes staging", async () =
         s.log.some((line) => line.startsWith("up:")),
         false,
     );
-    assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
+    assert.deepEqual(s.log.slice(-3), [
+        "reader-close",
+        "staging-dispose",
+        "source-dispose",
+    ]);
 });
 
 test("unsafe renamed duplicate rejects without uploading", async () => {
@@ -261,6 +320,7 @@ test("mixed encrypted ZIP asks for password before staging or uploading", async 
         false,
     );
     assert.equal(s.folders.length, 0);
+    assert.deepEqual(s.log, ["reader-close", "source-dispose"]);
 });
 
 test("internal duplicate is detected even when its earlier upload failed", async () => {
@@ -295,4 +355,494 @@ test("scope change while allocating staging cannot create empty folders", async 
     };
     await assert.rejects(run(s), { code: "archive_scope_changed" });
     assert.equal(s.folders.length, 0);
+});
+
+test("trash defaults off and never flushes or trashes the original", async () => {
+    const s = setup({ entries: files });
+    const result = await run(s);
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(result.sourceRetainedReason, "not-requested");
+    assert.equal(s.log.includes("trash"), false);
+    assert.equal(s.log.includes("flush"), false);
+});
+
+test("opt-in trash waits for all outputs, cleanup and persistence", async () => {
+    const s = setup({ entries: files });
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.stored, 2);
+    assert.equal(result.sourceTrashed, true);
+    assert.equal(result.sourceRetainedReason, null);
+    assert.deepEqual(s.log.slice(-8), [
+        "reader-close",
+        "staging-dispose",
+        "source-dispose",
+        "flush",
+        "pending",
+        "trash",
+        "flush",
+        "pending-clear",
+    ]);
+    assert.equal(s.deps.getRecord("r").trashedAt, 123);
+});
+
+test("confirmed duplicate skips permit opt-in trash after persistence", async () => {
+    const s = setup({ entries: files, dup: () => true });
+    const result = await run(s, {
+        trashOriginal: true,
+        onDuplicate: async () => "skip",
+    });
+    assert.equal(result.skippedDuplicates, 2);
+    assert.equal(result.stored, 0);
+    assert.equal(result.sourceTrashed, true);
+});
+
+for (const outcome of ["failed", "cancelled", "scope-changed"])
+    test(`${outcome} upload retains the opted-in source`, async () => {
+        const s = setup({ entries: files, outcomes: [outcome] });
+        const result = await run(s, { trashOriginal: true });
+        assert.equal(result.sourceTrashed, false);
+        assert.equal(s.log.includes("trash"), false);
+    });
+
+test("rejected entries retain the opted-in source", async () => {
+    const s = setup({
+        entries: [...files, { id: 2, name: "../bad", size: 1 }],
+    });
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.rejected, 1);
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(s.log.includes("trash"), false);
+});
+
+for (const phase of ["staging", "source"])
+    test(`${phase} cleanup failure retains the source and finishes other cleanup`, async () => {
+        const s = setup({ entries: files });
+        const key = phase === "staging" ? "createStaging" : "fetchSource";
+        const create = s.deps[key];
+        s.deps[key] = async (...args) => ({
+            ...(await create(...args)),
+            dispose: async () => {
+                throw new Error(`${phase}_cleanup_failed`);
+            },
+        });
+        const result = await run(s, { trashOriginal: true });
+        assert.equal(result.cleanupError.message, `${phase}_cleanup_failed`);
+        assert.equal(result.sourceTrashed, false);
+        assert.equal(s.log.includes("trash"), false);
+        assert.ok(
+            s.log.includes(
+                `${phase === "staging" ? "source" : "staging"}-dispose`,
+            ),
+        );
+    });
+
+test("output persistence failure retains source without trash", async () => {
+    const s = setup({ entries: files });
+    s.deps.flush = async () => {
+        throw new Error("save_failed");
+    };
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.sourceTrashError.message, "save_failed");
+    assert.equal(s.log.includes("trash"), false);
+});
+
+test("trash persistence failure rolls back only trash, preserving concurrent edits", async () => {
+    const s = setup({ entries: files });
+    let calls = 0;
+    s.deps.flush = async () => {
+        if (++calls === 2) {
+            s.deps.update("r", { name: "renamed.zip" });
+            throw new Error("trash_save_failed");
+        }
+    };
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(result.sourceTrashError.message, "trash_save_failed");
+    assert.equal(s.deps.getRecord("r").trashedAt, undefined);
+    assert.equal(s.deps.getRecord("r").name, "renamed.zip");
+    assert.equal(calls, 3);
+});
+
+test("rollback never overwrites a concurrent trash operation", async () => {
+    const s = setup({ entries: files });
+    let calls = 0;
+    s.deps.flush = async () => {
+        if (++calls === 2) {
+            s.deps.update("r", { trashedAt: 456 });
+            throw new Error("trash_save_failed");
+        }
+    };
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(s.deps.getRecord("r").trashedAt, 456);
+});
+
+test("rollback persistence failure is reported explicitly", async () => {
+    const s = setup({ entries: files });
+    let calls = 0;
+    s.deps.flush = async () => {
+        if (++calls > 1) throw new Error("save_failed");
+    };
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(result.sourceTrashRollbackError.message, "save_failed");
+    assert.equal(s.deps.getRecord("r").trashedAt, undefined);
+});
+
+for (const event of ["logout", "cancel", "mutation"])
+    test(`${event} during final output persistence retains original`, async () => {
+        const s = setup({ entries: files });
+        let scope = {};
+        s.deps.scope = () => scope;
+        const abort = new AbortController();
+        s.deps.flush = async () => {
+            if (event === "logout") scope = null;
+            if (event === "cancel") abort.abort();
+            if (event === "mutation") s.deps.update("r", { name: "new.zip" });
+        };
+        const result = await run(s, {
+            trashOriginal: true,
+            signal: abort.signal,
+        });
+        assert.equal(result.sourceTrashed, false);
+        assert.ok(result.sourceTrashError);
+        assert.equal(s.log.includes("trash"), false);
+    });
+
+test("mutation during trash flush is retained without losing the concurrent edit", async () => {
+    const s = setup({ entries: files });
+    let calls = 0;
+    s.deps.flush = async () => {
+        if (++calls === 2) s.deps.update("r", { name: "new.zip" });
+    };
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(result.sourceTrashError.message, "archive_source_changed");
+    assert.equal(s.deps.getRecord("r").name, "new.zip");
+    assert.equal(s.deps.getRecord("r").trashedAt, undefined);
+});
+
+test("duplicate prompt cancellation retains opted-in source", async () => {
+    const s = setup({ entries: files, dup: () => true });
+    const result = await run(s, {
+        trashOriginal: true,
+        onDuplicate: async () => "cancel",
+    });
+    assert.equal(result.cancelled, true);
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(s.log.includes("trash"), false);
+});
+
+test("abort during cleanup retains opted-in source", async () => {
+    const s = setup({ entries: files });
+    const abort = new AbortController();
+    const fetch = s.deps.fetchSource;
+    s.deps.fetchSource = async (...args) => ({
+        ...(await fetch(...args)),
+        dispose: async () => abort.abort(),
+    });
+    const result = await run(s, { trashOriginal: true, signal: abort.signal });
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(s.log.includes("trash"), false);
+});
+
+test("logout during dispatched trash flush never rolls back into a later account", async () => {
+    const s = setup({ entries: files });
+    let calls = 0;
+    let scope = {};
+    s.deps.scope = () => scope;
+    s.deps.flush = async () => {
+        if (++calls === 2) scope = null;
+    };
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(result.sourceTrashUncertain, true);
+    assert.equal(result.sourceTrashError.code, "archive_scope_changed");
+    assert.equal(s.log.includes("rollback"), false);
+    assert.equal(calls, 2);
+});
+
+test("staging removal failure retains original and still disposes both sources", async () => {
+    const s = setup({ entries: files });
+    const create = s.deps.createStaging;
+    s.deps.createStaging = async (...args) => ({
+        ...(await create(...args)),
+        remove: async () => {
+            throw new Error("staging_remove_failed");
+        },
+    });
+    await assert.rejects(
+        run(s, { trashOriginal: true }),
+        /staging_remove_failed/,
+    );
+    assert.equal(s.log.includes("trash"), false);
+    assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
+});
+
+for (const mutation of [
+    "trashed",
+    "deleted",
+    "ancestor",
+    "size",
+    "hash",
+    "content",
+])
+    test(`skipped duplicate ${mutation} before trash retains source`, async () => {
+        const s = setup({ entries: [files[1]], dup: () => true });
+        s.deps.flush = async () => {
+            const id = "duplicate:bytes-1";
+            const changes = {
+                trashed: { trashedAt: 1 },
+                deleted: { deleted: true },
+                ancestor: { parent: "hidden" },
+                size: { size: 2 },
+                hash: { sha256: "changed" },
+                content: { file_id: "replaced" },
+            };
+            s.deps.update(id, changes[mutation]);
+            if (mutation === "ancestor")
+                s.deps.update(id, { parent: "missing-parent" });
+        };
+        const result = await run(s, {
+            trashOriginal: true,
+            onDuplicate: async () => "skip",
+        });
+        assert.equal(result.sourceTrashed, false);
+        assert.equal(
+            result.sourceTrashError.message,
+            "archive_duplicate_changed",
+        );
+        assert.equal(s.log.includes("trash"), false);
+    });
+
+test("pending marker failure retains source without dispatch", async () => {
+    const s = setup({ entries: files });
+    s.deps.markTrashPending = () => {
+        throw new Error("storage_denied");
+    };
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.sourceTrashError.message, "storage_denied");
+    assert.equal(s.log.includes("trash"), false);
+});
+
+test("finalizing is emitted before trash and pending warning clears after settlement", async () => {
+    const s = setup({ entries: files });
+    const result = await run(s, {
+        trashOriginal: true,
+        onProgress: ({ phase }) => {
+            if (phase === "finalizing") s.log.push("finalizing");
+        },
+    });
+    assert.equal(result.sourceTrashed, true);
+    assert.ok(s.log.indexOf("pending") < s.log.indexOf("finalizing"));
+    assert.ok(s.log.indexOf("finalizing") < s.log.indexOf("trash"));
+    assert.equal(s.log.at(-1), "pending-clear");
+});
+
+test("cancellation immediately before trash dispatch retains source", async () => {
+    const s = setup({ entries: files });
+    const abort = new AbortController();
+    const result = await run(s, {
+        trashOriginal: true,
+        signal: abort.signal,
+        onProgress: ({ phase }) => {
+            if (phase === "finalizing") abort.abort();
+        },
+    });
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(s.log.includes("trash"), false);
+    assert.equal(s.log.at(-1), "pending-clear");
+});
+
+test("duplicate disappearing during trash persistence rolls source back", async () => {
+    const s = setup({ entries: [files[1]], dup: () => true });
+    let calls = 0;
+    s.deps.flush = async () => {
+        if (++calls === 2)
+            s.deps.update("duplicate:bytes-1", { deleted: true });
+    };
+    const result = await run(s, {
+        trashOriginal: true,
+        onDuplicate: async () => "skip",
+    });
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(result.sourceTrashError.message, "archive_duplicate_changed");
+    assert.equal(s.deps.getRecord("r").trashedAt, undefined);
+});
+
+test("logout during rollback flush preserves the pending warning", async () => {
+    const s = setup({ entries: files });
+    let scope = {};
+    let calls = 0;
+    s.deps.scope = () => scope;
+    s.deps.flush = async () => {
+        calls++;
+        if (calls === 2) throw new Error("trash_save_failed");
+        if (calls === 3) scope = null;
+    };
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(result.sourceTrashError.message, "trash_save_failed");
+    assert.equal(result.sourceTrashUncertain, true);
+    assert.equal(calls, 3);
+    assert.ok(s.log.includes("pending"));
+    assert.equal(s.log.includes("pending-clear"), false);
+});
+
+for (const phase of ["list", "staging", "extract", "upload", "abort"])
+    test(`${phase} failure closes reader before disposing source`, async () => {
+        const s = setup({ entries: files });
+        const failure = new Error(`${phase}_failed`);
+        const abort = new AbortController();
+        const createReader = s.deps.createReader;
+        s.deps.createReader = (...args) => {
+            const reader = createReader(...args);
+            if (phase === "list")
+                reader.list = async () => {
+                    throw failure;
+                };
+            if (phase === "extract")
+                reader.extract = () => {
+                    throw failure;
+                };
+            if (phase === "abort") {
+                reader.list = async () => {
+                    abort.abort(failure);
+                    return files;
+                };
+            }
+            return reader;
+        };
+        if (phase === "staging")
+            s.deps.createStaging = async () => {
+                throw failure;
+            };
+        if (phase === "upload")
+            s.deps.enqueueTracked = () => ({
+                completion: Promise.reject(failure),
+                cancel() {},
+            });
+        await assert.rejects(
+            run(s, { signal: abort.signal, trashOriginal: true }),
+            (error) => error === failure,
+        );
+        assert.equal(s.log.filter((item) => item === "reader-close").length, 1);
+        assert.ok(
+            s.log.indexOf("reader-close") < s.log.indexOf("source-dispose"),
+        );
+        assert.equal(s.log.includes("trash"), false);
+    });
+
+test("reader close failure retains original and still cleans staging and source", async () => {
+    const s = setup({ entries: files });
+    const createReader = s.deps.createReader;
+    s.deps.createReader = (...args) => ({
+        ...createReader(...args),
+        close: () => {
+            s.log.push("reader-close");
+            throw new Error("reader_cleanup_failed");
+        },
+    });
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.cleanupError.message, "reader_cleanup_failed");
+    assert.equal(result.sourceRetainedReason, "cleanup-error");
+    assert.equal(result.sourceTrashed, false);
+    assert.equal(s.log.includes("trash"), false);
+    assert.deepEqual(s.log.slice(-3), [
+        "reader-close",
+        "staging-dispose",
+        "source-dispose",
+    ]);
+});
+
+test("readers without close remain compatible", async () => {
+    const s = setup({ entries: files });
+    const createReader = s.deps.createReader;
+    s.deps.createReader = (...args) => {
+        const reader = createReader(...args);
+        delete reader.close;
+        return reader;
+    };
+    const result = await run(s, { trashOriginal: true });
+    assert.equal(result.stored, 2);
+    assert.equal(result.sourceTrashed, true);
+});
+
+test("duplicate checks reuse unchanged snapshot scans across extracted files", async () => {
+    const s = setup({ entries: files });
+    delete s.deps.findDuplicates;
+    let scans = 0;
+    const snapshot = {
+        get records() {
+            scans++;
+            return [];
+        },
+    };
+    s.getSnapshot = () => snapshot;
+    const result = await run(s, {
+        onDuplicate: () => assert.fail("distinct files must not prompt"),
+    });
+    assert.equal(result.stored, 2);
+    assert.equal(scans, 2, "only the index's two record passes are needed");
+});
+
+test("reused duplicate index observes a snapshot changed after the first upload", async () => {
+    const s = setup({ entries: files });
+    delete s.deps.findDuplicates;
+    let snapshot = { records: [] };
+    s.getSnapshot = () => snapshot;
+    const enqueue = s.deps.enqueueTracked;
+    s.deps.enqueueTracked = (options) => {
+        snapshot = {
+            records: [
+                {
+                    id: "new-duplicate",
+                    name: "new.txt",
+                    type: "file",
+                    file_id: "message",
+                    size: 7,
+                    hashedSize: 7,
+                    sha256: "b".repeat(64),
+                },
+            ],
+        };
+        return enqueue(options);
+    };
+    const asked = [];
+    const result = await run(s, {
+        onDuplicate: ({ matches }) => {
+            asked.push(matches[0].id);
+            return "skip";
+        },
+    });
+    assert.deepEqual(asked, ["new-duplicate"]);
+    assert.equal(result.stored, 1);
+    assert.equal(result.skippedDuplicates, 1);
+});
+
+test("scope change during duplicate hashing never prompts or uploads into the new scope", async () => {
+    const s = setup({ entries: files });
+    delete s.deps.findDuplicates;
+    let scope = {};
+    s.deps.scope = () => scope;
+    s.getSnapshot = () => ({ records: [] });
+    s.hashBlob = async () => {
+        scope = null;
+        return "a".repeat(64);
+    };
+    await assert.rejects(
+        run(s, {
+            onDuplicate: () => assert.fail("stale scope must not prompt"),
+        }),
+        { code: "archive_scope_changed" },
+    );
+    assert.equal(
+        s.log.some((item) => item.startsWith("up:")),
+        false,
+    );
+    assert.deepEqual(s.log.slice(-3), [
+        "reader-close",
+        "staging-dispose",
+        "source-dispose",
+    ]);
 });

@@ -3,10 +3,12 @@ import PropTypes from "prop-types";
 import {
     Alert,
     Button,
+    Checkbox,
     Dialog,
     DialogActions,
     DialogContent,
     DialogTitle,
+    FormControlLabel,
     LinearProgress,
     TextField,
     Typography,
@@ -43,20 +45,27 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
     const [error, setError] = useState(null);
     const [result, setResult] = useState(null);
     const [duplicate, setDuplicate] = useState(null);
+    const [trashOriginal, setTrashOriginal] = useState(false);
     const controller = useRef(null);
-    const started = useRef(false);
+    const finalizing = useRef(false);
 
     async function start(pw) {
         const abort = new AbortController();
         controller.current = abort;
+        finalizing.current = false;
+        setProgress(null);
         setRunning(true);
         setError(null);
         setResult(null);
         try {
             const done = await run(item, {
                 password: pw || undefined,
+                trashOriginal,
                 signal: abort.signal,
-                onProgress: setProgress,
+                onProgress: (next) => {
+                    if (next.phase === "finalizing") finalizing.current = true;
+                    setProgress(next);
+                },
                 onDuplicate: (found) =>
                     new Promise((resolve) => {
                         const finish = (answer) => {
@@ -79,21 +88,14 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
         } finally {
             if (controller.current === abort) controller.current = null;
             setRunning(false);
+            finalizing.current = false;
         }
     }
-
-    useEffect(() => {
-        if (started.current) return undefined;
-        started.current = true;
-        start();
-        return undefined;
-        // runs once on open; start only reads props and state setters
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
 
     useEffect(() => () => controller.current?.abort(), []);
 
     function close() {
+        if (running && finalizing.current) return;
         controller.current?.abort();
         onClose();
     }
@@ -110,6 +112,19 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
         >
             <DialogTitle>Giải nén {item.name}</DialogTitle>
             <DialogContent>
+                {!running && !result && (
+                    <FormControlLabel
+                        control={
+                            <Checkbox
+                                checked={trashOriginal}
+                                onChange={(e) =>
+                                    setTrashOriginal(e.target.checked)
+                                }
+                            />
+                        }
+                        label="Chuyển ZIP gốc vào thùng rác sau khi giải nén thành công"
+                    />
+                )}
                 {needPassword && !running && !result && (
                     <TextField
                         autoFocus
@@ -127,8 +142,10 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
                 {running && (
                     <>
                         <Typography variant="body2" sx={{ mb: 1 }}>
-                            {progress?.phase === "extract" ||
-                            progress?.phase === "stored"
+                            {progress?.phase === "finalizing"
+                                ? "Đang lưu trạng thái ZIP gốc; vui lòng chờ…"
+                                : progress?.phase === "extract" ||
+                                  progress?.phase === "stored"
                                 ? `Đang giải nén và tải lên ${Math.min(
                                       (progress.index ?? 0) + 1,
                                       progress.total,
@@ -150,8 +167,11 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
                             color="text.secondary"
                             sx={{ display: "block", mt: 1 }}
                         >
-                            File ZIP gốc được giữ nguyên. Mỗi file được tải lên
-                            xong mới giải nén file kế tiếp.
+                            Mỗi file được tải lên xong mới giải nén file kế
+                            tiếp.
+                            {trashOriginal
+                                ? " ZIP gốc chỉ vào thùng rác khi hoàn tất an toàn."
+                                : " File ZIP gốc được giữ nguyên."}
                         </Typography>
                     </>
                 )}
@@ -180,7 +200,11 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
                 {result && (
                     <Alert
                         severity={
-                            result.failed || result.cancelled || result.rejected
+                            result.failed ||
+                            result.cancelled ||
+                            result.rejected ||
+                            result.cleanupError ||
+                            result.sourceTrashError
                                 ? "warning"
                                 : "success"
                         }
@@ -196,19 +220,30 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
                             ` ${result.rejected} mục bị bỏ qua vì đường dẫn hoặc loại không an toàn.`}
                         {result.cleanupError &&
                             " Chưa dọn hết file tạm; sẽ thử lại khi mở lại."}
+                        {result.sourceTrashed
+                            ? " Đã chuyển ZIP gốc vào thùng rác."
+                            : result.sourceTrashUncertain ||
+                              result.sourceTrashRollbackError
+                            ? " Chưa xác nhận được trạng thái ZIP gốc; hãy kiểm tra thùng rác khi đăng nhập lại."
+                            : " ZIP gốc được giữ lại."}
+                        {result.sourceTrashError &&
+                            " Không thể chuyển ZIP gốc vào thùng rác an toàn."}
                     </Alert>
                 )}
             </DialogContent>
             <DialogActions>
-                {needPassword && !running && !result ? (
+                {!running && !result ? (
                     <Button
-                        disabled={!password}
+                        disabled={needPassword && !password}
                         onClick={() => start(password)}
                     >
                         Giải nén
                     </Button>
                 ) : null}
-                <Button onClick={close}>
+                <Button
+                    disabled={running && progress?.phase === "finalizing"}
+                    onClick={close}
+                >
                     {running ? "Dừng" : result ? "Đóng" : "Huỷ"}
                 </Button>
             </DialogActions>

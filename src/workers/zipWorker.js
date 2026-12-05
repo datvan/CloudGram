@@ -1,9 +1,11 @@
 import { openZip, mapZipError } from "../services/archive/zipCore.js";
 
+let zip;
+let activeRequestId;
 let release;
 self.onmessage = async ({ data }) => {
     if (data.type === "pull") {
-        if (release) {
+        if (release && data.requestId === activeRequestId) {
             const resolve = release;
             release = null;
             resolve();
@@ -11,37 +13,50 @@ self.onmessage = async ({ data }) => {
         return;
     }
     if (data.type !== "start") return;
-    let zip;
+    const { requestId } = data;
+    if (activeRequestId !== undefined) {
+        self.postMessage({
+            type: "error",
+            requestId,
+            code: "zip_busy",
+            message: "ZIP reader is busy",
+        });
+        return;
+    }
+    activeRequestId = requestId;
+    let result;
     try {
-        zip = await openZip(data.blob, data.limits);
+        if (!zip) zip = await openZip(data.blob, data.limits);
         if (data.operation === "list") {
             if (data.password) await zip.checkPassword(data.password);
-            self.postMessage({ type: "entries", entries: zip.entries });
+            result = { type: "entries", entries: zip.entries };
         } else {
             await zip.extract(
                 data.id,
                 async (chunk) => {
                     await new Promise((resolve) => {
                         release = resolve;
-                        self.postMessage({ type: "ready" });
+                        self.postMessage({ type: "ready", requestId });
                     });
                     const output = chunk.slice();
-                    self.postMessage({ type: "chunk", chunk: output }, [
-                        output.buffer,
-                    ]);
+                    self.postMessage(
+                        { type: "chunk", requestId, chunk: output },
+                        [output.buffer],
+                    );
                 },
                 { password: data.password },
             );
-            self.postMessage({ type: "done" });
+            result = { type: "done" };
         }
     } catch (error) {
         const mapped = mapZipError(error);
-        self.postMessage({
+        result = {
             type: "error",
             code: mapped.code,
             message: mapped.message,
-        });
-    } finally {
-        if (zip) await zip.close();
+        };
     }
+    release = null;
+    activeRequestId = undefined;
+    self.postMessage({ ...result, requestId });
 };

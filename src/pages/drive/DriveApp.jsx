@@ -85,6 +85,8 @@ import OversizeDialog from "../../components/drive/OversizeDialog";
 import DuplicateDialog from "../../components/drive/DuplicateDialog";
 import ExtractDialog from "../../components/drive/ExtractDialog";
 import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
+import DuplicateScanDialog from "../../components/drive/DuplicateScanDialog";
+import { isZipFile } from "../../components/drive/fileTypes";
 import {
     checkDuplicates,
     prepareDuplicateEntries,
@@ -246,17 +248,9 @@ const byName = new Intl.Collator("vi", { numeric: true });
 // scroll position of each view, by its viewKey
 const scrollMemo = new Map();
 
-function isZipFile(item) {
-    return (
-        item?.type === "file" &&
-        item.file_id != null &&
-        !item.trashedAt &&
-        /\.zip$/i.test(item.name)
-    );
-}
-
 export default function DriveApp({ mode, onToggleMode }) {
     const navigate = useNavigate();
+    const { pathname } = useLocation();
     const theme = useTheme();
     const desktop = useMediaQuery(theme.breakpoints.up("md"));
     const view = useView();
@@ -269,10 +263,12 @@ export default function DriveApp({ mode, onToggleMode }) {
     const [resumeScan, setResumeScan] = useState(0);
     // the upload of picked or dropped files still scanning or asking
     const activeRun = useRef(null);
+    const pendingLocate = useRef(null);
     // files whose names are taken where they go, waiting for an answer
     const [conflict, setConflict] = useState(null);
     const [duplicates, setDuplicates] = useState(null);
     const [extracting, setExtracting] = useState(null);
+    const [duplicateScanOpen, setDuplicateScanOpen] = useState(false);
     const [elsewhere, setElsewhere] = useState(null);
     const [oversize, setOversize] = useState(null);
     // picked or dropped files still being read or checked (ScanDialog)
@@ -315,6 +311,16 @@ export default function DriveApp({ mode, onToggleMode }) {
     const [busy, setBusy] = useState(false);
     const [thumbnailJobs, setThumbnailJobs] = useState(new Map());
     const [notice, setNotice] = useState(null);
+    const [archiveTrashWarning, setArchiveTrashWarning] = useState(() => {
+        const name = accountName();
+        if (!name) return null;
+        const key = `cloudgram:archive-trash-pending:${name}`;
+        try {
+            return sessionStorage.getItem(key) ? key : null;
+        } catch {
+            return null;
+        }
+    });
     useEffect(() => {
         if (notice)
             trace(() =>
@@ -470,10 +476,12 @@ export default function DriveApp({ mode, onToggleMode }) {
 
     // a different place starts with nothing selected
     useEffect(() => {
-        setSelected(new Set());
+        const located = pendingLocate.current;
+        setSelected(new Set(located?.path === pathname ? [located.id] : []));
+        pendingLocate.current = null;
         setAnchorIndex(null);
         setKindFilter(null);
-    }, [view.kind, folderId, view.query, view.labelKey]);
+    }, [view.kind, folderId, view.query, view.labelKey, pathname]);
 
     // records can vanish under the selection (another delete, a sync)
     useEffect(() => {
@@ -1614,6 +1622,10 @@ export default function DriveApp({ mode, onToggleMode }) {
             onUploadFiles={() => openPicker(false)}
             onUploadFolder={() => openPicker(true)}
             onImportDropbox={openDropbox}
+            onFindDuplicates={() => {
+                setNavOpen(false);
+                setDuplicateScanOpen(true);
+            }}
             onNavigate={() => setNavOpen(false)}
             onDropOn={onDropOnFolder}
         />
@@ -2140,6 +2152,32 @@ export default function DriveApp({ mode, onToggleMode }) {
                             </Stack>
                         )}
                     </Box>
+                    {archiveTrashWarning && (
+                        <Alert
+                            severity="warning"
+                            action={
+                                <Button
+                                    color="inherit"
+                                    onClick={() => {
+                                        try {
+                                            sessionStorage.removeItem(
+                                                archiveTrashWarning,
+                                            );
+                                            setArchiveTrashWarning(null);
+                                        } catch {
+                                            // Keep the warning until acknowledgement can be saved.
+                                        }
+                                    }}
+                                >
+                                    Đã hiểu
+                                </Button>
+                            }
+                        >
+                            Lần giải nén trước bị ngắt khi đang chuyển ZIP gốc
+                            vào thùng rác. Hãy kiểm tra thư mục và thùng rác để
+                            biết ZIP hiện ở đâu; file chưa bị xoá vĩnh viễn.
+                        </Alert>
+                    )}
 
                     <ResumeBanner
                         key={resumeScan}
@@ -2587,6 +2625,24 @@ export default function DriveApp({ mode, onToggleMode }) {
                 <ExtractDialog
                     item={extracting}
                     onClose={() => setExtracting(null)}
+                />
+            )}
+            {duplicateScanOpen && (
+                <DuplicateScanDialog
+                    onClose={() => setDuplicateScanOpen(false)}
+                    onOpen={(record) => {
+                        setDuplicateScanOpen(false);
+                        const path = record.parent
+                            ? `/folder/${record.parent}`
+                            : "/";
+                        if (path !== pathname) {
+                            pendingLocate.current = { path, id: record.id };
+                            navigate(path);
+                        } else {
+                            setKindFilter(null);
+                            setSelected(new Set([record.id]));
+                        }
+                    }}
                 />
             )}
             {duplicates && (
