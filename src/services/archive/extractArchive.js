@@ -1,7 +1,7 @@
 import { createFolder, getSnapshot, getRecord, update, flush } from "../drive";
 import { checkDuplicates } from "../dedupe";
 import { createHashIndex } from "../hashIndex";
-import { uploadScope } from "../uploadLog";
+import { uploadScope, uploadScopeSignal } from "../uploadLog";
 import { accountName } from "../account";
 import { enqueueTrackedUpload } from "../../utils/uploadQueue";
 import { fetchArchiveSource } from "./archiveSource";
@@ -22,6 +22,7 @@ const defaults = {
     createFolder,
     enqueueTracked: enqueueTrackedUpload,
     scope: uploadScope,
+    scopeSignal: uploadScopeSignal,
     getRecord,
     // Unlike bulk drive.trash, do not cascade to converted copies of this ZIP.
     trash: ([id]) => update(id, { trashedAt: Date.now() }),
@@ -91,14 +92,58 @@ export async function extractArchive(
             JSON.stringify(current) === original
         );
     };
+    onProgress?.({ phase: "download" });
     const source = await d.fetchSource(record, { signal, assertCurrent });
     let reader;
     const duplicateIndex = onDuplicate
         ? createHashIndex({ getSnapshot, getScope: d.scope })
         : null;
     let staging;
+    const active = new Set();
+    let stopped;
+    let stop;
+    const stopPromise = new Promise((resolve) => {
+        stop = resolve;
+    });
+    const halt = (error) => {
+        if (!stopped) {
+            stopped = error;
+            stop(error);
+        }
+    };
+    const cancelled = new Error("archive_cancelled");
+    const check = () => {
+        assertCurrent();
+        if (stopped) throw stopped;
+    };
+    const wait = (work) =>
+        Promise.race([
+            work,
+            stopPromise.then((error) => {
+                throw error;
+            }),
+        ]);
+    const abort = () =>
+        halt(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal?.addEventListener("abort", abort, { once: true });
+    const scopeSignal = d.scopeSignal(scope);
+    const scopeAbort = () =>
+        halt(
+            Object.assign(new Error("archive_scope_changed"), {
+                code: "archive_scope_changed",
+            }),
+        );
+    scopeSignal?.addEventListener("abort", scopeAbort, { once: true });
+    if (scopeSignal?.aborted) scopeAbort();
+    const closeReader = async () => {
+        const current = reader;
+        reader = null;
+        await current?.close?.();
+    };
     const skipped = [];
-    const liveMatch = ({ id, size, sha256, file_id, parts }) => {
+    const liveMatch = (match) => {
+        if (match.batch) return !!match.saved && liveMatch(match.saved);
+        const { id, size, sha256, file_id, parts } = match;
         const current = d.getRecord(id);
         if (
             !current ||
@@ -133,6 +178,7 @@ export async function extractArchive(
         sourceRetainedReason: trashOriginal ? "incomplete" : "not-requested",
     };
     try {
+        check();
         onProgress?.({ phase: "read" });
         reader = d.createReader(source.blob);
         const entries = await reader.list({ password, signal });
@@ -150,11 +196,45 @@ export async function extractArchive(
                 code: "archive_empty",
             });
         const totalFiles = plan.files.length;
-        const largest = plan.files.reduce((m, f) => Math.max(m, f.size), 0);
+        const requiredBytes = plan.files.reduce((sum, file) => {
+            if (file.size > Number.MAX_SAFE_INTEGER - sum)
+                throw new RangeError("archive_size_overflow");
+            return sum + file.size;
+        }, 0);
         staging = await d.createStaging({
-            requiredBytes: largest,
+            requiredBytes,
             signal,
         });
+        let extracted = 0;
+        for (const file of plan.files) {
+            check();
+            onProgress?.({
+                phase: "extract",
+                index: extracted,
+                total: totalFiles,
+                name: file.name,
+            });
+            await staging.write(
+                file.entryId,
+                reader.extract(file.entryId, { password, signal }),
+                { expectedBytes: file.size },
+            );
+            check();
+            extracted++;
+            onProgress?.({
+                phase: "extract",
+                index: extracted,
+                total: totalFiles,
+                name: file.name,
+            });
+        }
+        if (!totalFiles) onProgress?.({ phase: "extract", index: 0, total: 0 });
+        try {
+            await closeReader();
+        } catch (error) {
+            result.cleanupError = error;
+        }
+        check();
 
         const rootName = archiveFolderName(
             record.name,
@@ -189,47 +269,55 @@ export async function extractArchive(
         let duplicateAction;
         const batchHashes = new Map();
         for (const file of plan.files) {
-            assertCurrent();
+            check();
             onProgress?.({
-                phase: "extract",
-                name: file.name,
+                phase: "upload",
                 index,
                 total: totalFiles,
+                name: file.name,
             });
-            await staging.write(
-                file.entryId,
-                reader.extract(file.entryId, { password, signal }),
-                { expectedBytes: file.size },
-            );
-            assertCurrent();
-            const staged = await staging.getFile(file.entryId);
+            const staged = await wait(staging.getFile(file.entryId));
             const checked = onDuplicate
-                ? await d.findDuplicates(staged, {
-                      signal,
-                      index: duplicateIndex,
-                  })
+                ? await wait(
+                      d.findDuplicates(staged, {
+                          signal,
+                          index: duplicateIndex,
+                      }),
+                  )
                 : null;
             const matches =
                 checked?.status === "confirmed" ? [...checked.matches] : [];
+            let batchCandidate;
             if (checked) {
                 const key = `${file.size}:${checked.sha256}`;
                 const previous = batchHashes.get(key);
                 if (previous) matches.push(previous);
-                else batchHashes.set(key, { name: file.name });
+                else {
+                    batchCandidate = {
+                        batch: true,
+                        name: file.name,
+                        size: file.size,
+                        sha256: checked.sha256,
+                    };
+                    batchHashes.set(key, batchCandidate);
+                }
             }
-            assertCurrent();
+            check();
             let name = file.name;
             if (matches.length) {
                 const answer = duplicateAction
                     ? { action: duplicateAction }
-                    : await onDuplicate({ name, size: file.size, matches });
-                assertCurrent();
+                    : await wait(
+                          onDuplicate({ name, size: file.size, matches }),
+                      );
+                check();
                 const action =
                     typeof answer === "string" ? answer : answer?.action;
                 if (answer?.applyAll && ["skip", "keep"].includes(action))
                     duplicateAction = action;
                 if (action === "cancel") {
                     result.cancelled = true;
+                    halt(cancelled);
                     break;
                 }
                 if (action === "rename") {
@@ -241,25 +329,40 @@ export async function extractArchive(
                     skipped.push(
                         matches
                             .filter(
-                                (match) => match.id && match.id !== record.id,
+                                (match) =>
+                                    match.batch ||
+                                    (match.id && match.id !== record.id),
                             )
-                            .map((match) => ({
-                                id: match.id,
-                                size: file.size,
-                                sha256: checked.sha256,
-                                file_id: match.file_id,
-                                parts: match.parts,
-                            })),
+                            .map((match) =>
+                                match.batch
+                                    ? match
+                                    : {
+                                          id: match.id,
+                                          size: file.size,
+                                          sha256: checked.sha256,
+                                          file_id: match.file_id,
+                                          parts: match.parts,
+                                      },
+                            ),
                     );
                     ensure(file.parentId);
                     await staging.remove(file.entryId);
                     result.skippedDuplicates++;
                     index++;
-                    onProgress?.({ phase: "stored", index, total: totalFiles });
+                    onProgress?.({
+                        phase: "upload",
+                        index,
+                        total: totalFiles,
+                        name,
+                    });
                     continue;
                 }
             }
-            assertCurrent();
+            check();
+            while (active.size >= 2) {
+                await wait(Promise.race([...active].map((job) => job.settled)));
+                check();
+            }
             const upload = d.enqueueTracked({
                 file: new File([staged], name, {
                     type: staged.type,
@@ -269,30 +372,80 @@ export async function extractArchive(
                 parentID: ensure(file.parentId),
                 asMedia: false,
             });
-            const cancel = () => void upload.cancel();
-            signal?.addEventListener("abort", cancel, { once: true });
-            let outcome;
-            try {
-                outcome = await upload.completion;
-            } finally {
-                signal?.removeEventListener("abort", cancel);
-            }
-            await staging.remove(file.entryId);
-            if (outcome === "stored") result.stored++;
-            else if (outcome === "cancelled" || outcome === "scope-changed") {
-                result.cancelled = true;
-                break;
-            } else result.failed++;
-            index++;
-            onProgress?.({ phase: "stored", index, total: totalFiles });
+            if (batchCandidate) batchCandidate.id = upload.record?.id;
+            const job = { upload };
+            active.add(job);
+            job.settled = (async () => {
+                try {
+                    const outcome = await upload.completion;
+                    assertCurrent();
+                    if (outcome === "stored") {
+                        result.stored++;
+                        if (batchCandidate?.id) {
+                            const current = d.getRecord(batchCandidate.id);
+                            if (current)
+                                batchCandidate.saved = {
+                                    id: batchCandidate.id,
+                                    size: batchCandidate.size,
+                                    sha256: batchCandidate.sha256,
+                                    file_id: current.file_id,
+                                    parts: current.parts,
+                                };
+                        }
+                    } else if (
+                        outcome === "cancelled" ||
+                        outcome === "scope-changed"
+                    ) {
+                        result.cancelled = true;
+                        halt(cancelled);
+                    } else result.failed++;
+                    await staging.remove(file.entryId);
+                    index++;
+                    onProgress?.({
+                        phase: "upload",
+                        index,
+                        total: totalFiles,
+                        name,
+                    });
+                } catch (error) {
+                    halt(error);
+                    index++;
+                    onProgress?.({
+                        phase: "upload",
+                        index,
+                        total: totalFiles,
+                        name,
+                    });
+                } finally {
+                    active.delete(job);
+                }
+            })();
         }
+        await wait(Promise.all([...active].map((job) => job.settled)));
+        check();
         if (!result.cancelled)
             for (const folder of plan.folders) ensure(folder.id);
         // Do not decide about the original until all cleanup operations finish.
+    } catch (error) {
+        if (error !== cancelled) throw error;
+        result.cancelled = true;
     } finally {
+        signal?.removeEventListener("abort", abort);
+        scopeSignal?.removeEventListener("abort", scopeAbort);
+        // OPFS Files stay alive until every tracked consumer and cancellation settles.
+        const pending = [...active];
+        await Promise.allSettled(
+            pending.map(async (job) => {
+                try {
+                    await job.upload.cancel();
+                } finally {
+                    await job.settled;
+                }
+            }),
+        );
         const errors = [];
         for (const close of [
-            () => reader?.close?.(),
+            closeReader,
             () => staging?.dispose(),
             () => source.dispose(),
         ])
@@ -301,7 +454,7 @@ export async function extractArchive(
             } catch (error) {
                 errors.push(error);
             }
-        if (errors.length) result.cleanupError = errors[0];
+        if (errors.length) result.cleanupError ??= errors[0];
     }
     if (!trashOriginal) return result;
     if (

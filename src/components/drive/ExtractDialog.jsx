@@ -86,6 +86,9 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
             if (e?.code === "zip_password") setNeedPassword(true);
             setError(message(e));
         } finally {
+            // Settle any duplicate prompt abandoned by a parallel upload failure.
+            abort.abort();
+            setDuplicate(null);
             if (controller.current === abort) controller.current = null;
             setRunning(false);
             finalizing.current = false;
@@ -144,15 +147,17 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
                         <Typography variant="body2" sx={{ mb: 1 }}>
                             {progress?.phase === "finalizing"
                                 ? "Đang lưu trạng thái ZIP gốc; vui lòng chờ…"
-                                : progress?.phase === "extract" ||
-                                  progress?.phase === "stored"
-                                ? `Đang giải nén và tải lên ${Math.min(
-                                      (progress.index ?? 0) + 1,
-                                      progress.total,
-                                  )}/${progress.total}${
-                                      progress.name ? `: ${progress.name}` : ""
-                                  }`
-                                : "Đang đọc file ZIP…"}
+                                : progress?.phase === "extract"
+                                ? `Đang giải nén ${progress.index ?? 0}/${
+                                      progress.total
+                                  }${progress.name ? `: ${progress.name}` : ""}`
+                                : progress?.phase === "upload"
+                                ? `Đã xử lý tải lên ${progress.index ?? 0}/${
+                                      progress.total
+                                  }${progress.name ? `: ${progress.name}` : ""}`
+                                : progress?.phase === "download"
+                                ? "Đang tải ZIP về máy…"
+                                : "Đang đọc danh mục ZIP…"}
                         </Typography>
                         <LinearProgress
                             variant={
@@ -167,8 +172,9 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
                             color="text.secondary"
                             sx={{ display: "block", mt: 1 }}
                         >
-                            Mỗi file được tải lên xong mới giải nén file kế
-                            tiếp.
+                            Giải nén toàn bộ xuống đĩa tạm trước khi tải lên.
+                            Sau đó xử lý tối đa 2 file tải lên cùng lúc; file
+                            trùng được bỏ qua sẽ không tải lại.
                             {trashOriginal
                                 ? " ZIP gốc chỉ vào thùng rác khi hoàn tất an toàn."
                                 : " File ZIP gốc được giữ nguyên."}

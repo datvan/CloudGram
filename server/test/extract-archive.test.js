@@ -78,6 +78,7 @@ function setup({ entries, outcomes = [], scopes, dup } = {}) {
             };
         },
         scope: () => (scopes ? scopes(++scopeCalls) : scopeA),
+        scopeSignal: () => undefined,
         siblings: () => [{ name: "pack" }],
         findDuplicates: async (file) => {
             const sha256 = await file.text();
@@ -124,6 +125,7 @@ const run = (s, args = {}) => {
         update() {},
         flush() {},
         uploadScope() {},
+        uploadScopeSignal() {},
         enqueueTrackedUpload() {},
         fetchArchiveSource() {},
         createArchiveStaging() {},
@@ -144,7 +146,7 @@ const files = [
     { id: 1, name: "b.txt", size: 1, directory: false },
 ];
 
-test("uploads each file before removing its staging and builds the tree", async () => {
+test("stages every file before uploading and removes only settled sources", async () => {
     const s = setup({ entries: files });
     const result = await run(s);
     assert.equal(result.stored, 2);
@@ -158,17 +160,15 @@ test("uploads each file before removing its staging and builds the tree", async 
     const order = s.log.filter((l) => /^(write|up|remove)/.test(l));
     assert.deepEqual(order, [
         "write:0",
+        "write:1",
         "up:a.txt:f1",
         "remove:0",
-        "write:1",
         "up:b.txt:f0",
         "remove:1",
     ]);
-    assert.deepEqual(s.log.slice(-3), [
-        "reader-close",
-        "staging-dispose",
-        "source-dispose",
-    ]);
+    assert.ok(s.log.indexOf("reader-close") < s.log.indexOf("up:a.txt:f1"));
+    assert.equal(s.log.filter((item) => item === "reader-close").length, 1);
+    assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
 });
 
 test("a failed upload is counted and the rest continue", async () => {
@@ -182,12 +182,8 @@ test("cancelled upload stops extraction and still disposes", async () => {
     const s = setup({ entries: files, outcomes: ["scope-changed"] });
     const result = await run(s);
     assert.equal(result.cancelled, true);
-    assert.equal(s.log.filter((l) => l.startsWith("write")).length, 1);
-    assert.deepEqual(s.log.slice(-3), [
-        "reader-close",
-        "staging-dispose",
-        "source-dispose",
-    ]);
+    assert.equal(s.log.filter((l) => l.startsWith("write")).length, 2);
+    assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
 });
 
 test("account change between files stops before the next write", async () => {
@@ -372,8 +368,7 @@ test("opt-in trash waits for all outputs, cleanup and persistence", async () => 
     assert.equal(result.stored, 2);
     assert.equal(result.sourceTrashed, true);
     assert.equal(result.sourceRetainedReason, null);
-    assert.deepEqual(s.log.slice(-8), [
-        "reader-close",
+    assert.deepEqual(s.log.slice(-7), [
         "staging-dispose",
         "source-dispose",
         "flush",
@@ -748,11 +743,9 @@ test("reader close failure retains original and still cleans staging and source"
     assert.equal(result.sourceRetainedReason, "cleanup-error");
     assert.equal(result.sourceTrashed, false);
     assert.equal(s.log.includes("trash"), false);
-    assert.deepEqual(s.log.slice(-3), [
-        "reader-close",
-        "staging-dispose",
-        "source-dispose",
-    ]);
+    assert.ok(s.log.indexOf("reader-close") < s.log.indexOf("up:a.txt:f1"));
+    assert.equal(s.log.filter((item) => item === "reader-close").length, 1);
+    assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
 });
 
 test("readers without close remain compatible", async () => {
@@ -846,3 +839,364 @@ test("scope change during duplicate hashing never prompts or uploads into the ne
         "source-dispose",
     ]);
 });
+
+const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((yes, no) => {
+        resolve = yes;
+        reject = no;
+    });
+    return { promise, resolve, reject };
+};
+
+test("quota reserves the sum before writes, prompts or metadata", async () => {
+    const s = setup({ entries: files });
+    s.deps.createStaging = async ({ requiredBytes }) => {
+        assert.equal(requiredBytes, 2);
+        throw new Error("archive_quota");
+    };
+    await assert.rejects(
+        run(s, {
+            trashOriginal: true,
+            onDuplicate: () => assert.fail("quota cannot prompt"),
+        }),
+        /archive_quota/,
+    );
+    assert.equal(s.folders.length, 0);
+    assert.equal(
+        s.log.some((item) => /^(write|up|trash)/.test(item)),
+        false,
+    );
+});
+
+test("unsafe aggregate size never allocates staging", async () => {
+    const s = setup({
+        entries: files.map((file) => ({
+            ...file,
+            size: Number.MAX_SAFE_INTEGER,
+        })),
+    });
+    s.deps.createStaging = () => assert.fail("overflow cannot allocate");
+    await assert.rejects(run(s), /archive_size_overflow/);
+    assert.equal(s.folders.length, 0);
+});
+
+test("late CRC failure leaves every upload, prompt and folder untouched", async () => {
+    const s = setup({ entries: files });
+    const create = s.deps.createStaging;
+    s.deps.createStaging = async (...args) => {
+        const staging = await create(...args);
+        return {
+            ...staging,
+            write: async (id, ...rest) => {
+                if (id === 1) throw new Error("zip_crc");
+                await staging.write(id, ...rest);
+            },
+        };
+    };
+    await assert.rejects(
+        run(s, {
+            trashOriginal: true,
+            onDuplicate: () =>
+                assert.fail("CRC must precede duplicate decisions"),
+        }),
+        /zip_crc/,
+    );
+    assert.equal(s.folders.length, 0);
+    assert.equal(
+        s.log.some((item) => /^(up|trash)/.test(item)),
+        false,
+    );
+    assert.deepEqual(s.log.slice(-3), [
+        "reader-close",
+        "staging-dispose",
+        "source-dispose",
+    ]);
+});
+
+test("progress separates download, complete extraction and settled uploads", async () => {
+    const s = setup({ entries: files, outcomes: ["failed"], dup: () => true });
+    const events = [];
+    const fetch = s.deps.fetchSource;
+    s.deps.fetchSource = (...args) => {
+        assert.equal(events[0].phase, "download");
+        return fetch(...args);
+    };
+    await run(s, {
+        onProgress: (event) => events.push(event),
+        onDuplicate: ({ name }) => (name === "b.txt" ? "skip" : "keep"),
+    });
+    const extract = events.filter((event) => event.phase === "extract");
+    assert.equal(extract.at(-1).index, 2);
+    const firstUpload = events.findIndex((event) => event.phase === "upload");
+    assert.ok(events.indexOf(extract.at(-1)) < firstUpload);
+    const uploads = events.filter((event) => event.phase === "upload");
+    assert.equal(uploads.at(-1).index, 2);
+    assert.ok(uploads.every((event) => event.total === 2 && event.name));
+});
+
+test("two uploads refill out of order without exceeding their window", async () => {
+    const entries = Array.from({ length: 4 }, (_, id) => ({
+        id,
+        name: `${id}.txt`,
+        size: 1,
+        directory: false,
+    }));
+    const s = setup({ entries });
+    const jobs = [];
+    const gates = Array.from({ length: 4 }, deferred);
+    let active = 0;
+    let maximum = 0;
+    s.deps.enqueueTracked = ({ name }) => {
+        const id = Number(name.split(".")[0]);
+        assert.equal(
+            s.log.filter((item) => item.startsWith("write:")).length,
+            4,
+        );
+        active++;
+        maximum = Math.max(maximum, active);
+        const completion = gates[id].promise.finally(() => active--);
+        jobs.push(id);
+        return { completion, cancel: () => gates[id].resolve("cancelled") };
+    };
+    const progress = [];
+    const task = run(s, {
+        onProgress: (event) => {
+            if (event.phase !== "upload") return;
+            progress.push(event);
+            if (jobs.length === 2 && event.name === "2.txt")
+                gates[1].resolve("stored");
+            if (event.index === 1) gates[0].resolve("stored");
+            if (jobs.includes(2)) gates[2].resolve("stored");
+            if (jobs.includes(3)) gates[3].resolve("stored");
+        },
+    });
+    // Resolve the last queued job when its enqueue has no later producer event.
+    const enqueue = s.deps.enqueueTracked;
+    s.deps.enqueueTracked = (options) => {
+        const tracked = enqueue(options);
+        if (options.name === "3.txt") gates[3].resolve("stored");
+        return tracked;
+    };
+    const result = await task;
+    assert.equal(result.stored, 4);
+    assert.equal(maximum, 2);
+    assert.deepEqual(jobs, [0, 1, 2, 3]);
+    assert.equal(progress.find((event) => event.index === 1).name, "1.txt");
+});
+
+for (const failure of [
+    "reject",
+    "abort",
+    "scope",
+    "prompt-reject",
+    "prompt-cancel",
+])
+    test(`${failure} drains both tracked uploads before staging disposal`, async () => {
+        const entries = [
+            ...files,
+            { id: 2, name: "third.txt", size: 1, directory: false },
+        ];
+        const s = setup({ entries });
+        const abort = new AbortController();
+        const scope = new AbortController();
+        s.deps.scopeSignal = () => scope.signal;
+        const gates = [deferred(), deferred()];
+        const launched = deferred();
+        const cancelledJobs = [];
+        let count = 0;
+        s.deps.enqueueTracked = () => {
+            const id = count++;
+            if (count === 2) launched.resolve();
+            return {
+                completion: gates[id].promise.finally(() =>
+                    s.log.push(`settled:${id}`),
+                ),
+                cancel: async () => {
+                    cancelledJobs.push(id);
+                    gates[id].resolve("cancelled");
+                    await gates[id].promise;
+                    s.log.push(`cancelled:${id}`);
+                },
+            };
+        };
+        s.deps.findDuplicates = async (file) => ({
+            status: "confirmed",
+            sha256: await file.text(),
+            matches: [{ name: "existing" }],
+        });
+        const task = run(s, {
+            signal: abort.signal,
+            trashOriginal: true,
+            onDuplicate: ({ name }) => {
+                assert.equal(
+                    s.log.filter((item) => item.startsWith("write:")).length,
+                    3,
+                );
+                if (name !== "third.txt") return "keep";
+                if (failure === "prompt-reject")
+                    throw new Error("prompt_failed");
+                if (failure === "prompt-cancel") return "cancel";
+                return new Promise(() => {});
+            },
+        });
+        const observed =
+            failure === "prompt-cancel"
+                ? task
+                : assert.rejects(
+                      task,
+                      failure === "reject"
+                          ? /upload_failed/
+                          : failure === "prompt-reject"
+                          ? /prompt_failed/
+                          : failure === "scope"
+                          ? /archive_scope_changed/
+                          : /aborted/,
+                  );
+        await launched.promise;
+        if (failure === "reject") gates[0].reject(new Error("upload_failed"));
+        if (failure === "abort") abort.abort(new Error("aborted"));
+        if (failure === "scope") scope.abort();
+        await observed;
+        assert.equal(count, 2);
+        assert.ok(cancelledJobs.length >= 1);
+        for (const id of [0, 1])
+            assert.ok(
+                s.log.indexOf(`settled:${id}`) <
+                    s.log.indexOf("staging-dispose"),
+            );
+        for (const id of cancelledJobs)
+            assert.ok(
+                s.log.indexOf(`cancelled:${id}`) <
+                    s.log.indexOf("staging-dispose"),
+            );
+        assert.equal(s.log.includes("trash"), false);
+    });
+
+test("scope invalidation interrupts a duplicate prompt without active uploads", async () => {
+    const s = setup({ entries: files, dup: () => true });
+    const scope = new AbortController();
+    s.deps.scopeSignal = () => scope.signal;
+    await assert.rejects(
+        run(s, {
+            onDuplicate: () => {
+                scope.abort();
+                return new Promise(() => {});
+            },
+        }),
+        /archive_scope_changed/,
+    );
+    assert.equal(
+        s.log.some((item) => item.startsWith("up:")),
+        false,
+    );
+    assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
+});
+
+test("renamed duplicate permits source trash only after its saved upload settles", async () => {
+    const s = setup({ entries: [files[0]], dup: () => true });
+    const gate = deferred();
+    const queued = deferred();
+    s.deps.enqueueTracked = ({ file, name }) => {
+        assert.equal(name, "renamed.txt");
+        assert.equal(file.name, name);
+        assert.equal(s.log.includes("reader-close"), true);
+        queued.resolve();
+        return {
+            completion: gate.promise,
+            cancel: () => gate.resolve("cancelled"),
+        };
+    };
+    const task = run(s, {
+        trashOriginal: true,
+        onDuplicate: () => ({ action: "rename", name: "renamed.txt" }),
+    });
+    await queued.promise;
+    assert.equal(s.log.includes("trash"), false);
+    assert.equal(s.log.includes("staging-dispose"), false);
+    gate.resolve("stored");
+    const result = await task;
+    assert.equal(result.stored, 1);
+    assert.equal(result.sourceTrashed, true);
+});
+
+for (const outcome of ["stored", "failed", "cancelled"])
+    test(`pending identical upload ${outcome} controls source retention after apply-all skip`, async () => {
+        const entries = Array.from({ length: 3 }, (_, id) => ({
+            id,
+            name: `${id}.txt`,
+            size: 1,
+            directory: false,
+        }));
+        const s = setup({ entries });
+        const records = new Map([
+            ["r", { id: "r", name: "pack.zip", parent: "p" }],
+            ["p", { id: "p", type: "folder", parent: null }],
+        ]);
+        s.deps.getRecord = (id) => records.get(id);
+        s.deps.trash = ([id]) => {
+            s.log.push("trash");
+            records.set(id, { ...records.get(id), trashedAt: 123 });
+        };
+        const createFolder = s.deps.createFolder;
+        s.deps.createFolder = (...args) => {
+            const folder = createFolder(...args);
+            records.set(folder.id, folder);
+            return folder;
+        };
+        s.deps.findDuplicates = async () => ({
+            status: "unique",
+            sha256: "same-hash",
+            matches: [],
+        });
+        const gate = deferred();
+        const skipped = deferred();
+        let queued = 0;
+        s.deps.enqueueTracked = ({ name, parentID }) => {
+            queued++;
+            const record = {
+                id: "output",
+                name,
+                parent: parentID,
+                type: "file",
+                size: 1,
+            };
+            records.set(record.id, record);
+            return {
+                record,
+                completion: gate.promise.then((value) => {
+                    if (value === "stored")
+                        records.set(record.id, {
+                            ...record,
+                            file_id: "saved-message",
+                            hashedSize: 1,
+                            sha256: "same-hash",
+                        });
+                    return value;
+                }),
+                cancel: () => gate.resolve("cancelled"),
+            };
+        };
+        let prompts = 0;
+        const task = run(s, {
+            trashOriginal: true,
+            onDuplicate: () => {
+                prompts++;
+                return { action: "skip", applyAll: true };
+            },
+            onProgress: (event) => {
+                if (event.phase === "upload" && event.index === 2)
+                    skipped.resolve();
+            },
+        });
+        await skipped.promise;
+        assert.equal(queued, 1);
+        assert.equal(prompts, 1);
+        assert.equal(s.log.includes("trash"), false);
+        gate.resolve(outcome);
+        const result = await task;
+        assert.equal(result.skippedDuplicates, 2);
+        assert.equal(result.sourceTrashed, outcome === "stored");
+        assert.equal(s.log.includes("trash"), outcome === "stored");
+    });
