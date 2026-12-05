@@ -77,8 +77,8 @@ echo "→ hoán đổi"
 ssh "$DEPLOY_HOST" "rm -rf '$ROOT.old' && mv '$ROOT' '$ROOT.old' && mv '$STAGE' '$ROOT' && rm -rf '$ROOT.old'"
 
 echo "→ kiểm tra"
-curl -sS -o /dev/null -w "   /          %{http_code}\n" --max-time 20 "$SITE/"
-curl -sS -o /dev/null -w "   /folder/x  %{http_code}\n" --max-time 20 "$SITE/folder/x"
-curl -sS -o /dev/null -w "   /api/me    %{http_code} (401 là đúng)\n" --max-time 20 "$SITE/api/me"
+curl -fsS -w "\n   /          %{http_code}\n" --max-time 20 "$SITE/" | tail -1
+curl -fsS -w "\n   /folder/x  %{http_code}\n" --max-time 20 "$SITE/folder/x" | tail -1
+curl -sS -w "\n   /api/me    %{http_code} (401 là đúng)\n" --max-time 20 "$SITE/api/me" | tail -1
 
 echo "Xong: $SITE"
