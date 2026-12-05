@@ -70,6 +70,9 @@ ssh "$DEPLOY_HOST" "rm -rf '$STAGE' && mkdir -p '$STAGE'"
 echo "→ tải dist lên"
 scp -q -r dist/. "$DEPLOY_HOST:$STAGE/"
 
+# scp from Windows may create private directories; nginx must read static files.
+ssh -o BatchMode=yes "$DEPLOY_HOST" "find '$STAGE' -type d -exec chmod 755 {} + && find '$STAGE' -type f -exec chmod 644 {} +"
+
 echo "→ hoán đổi"
 ssh "$DEPLOY_HOST" "rm -rf '$ROOT.old' && mv '$ROOT' '$ROOT.old' && mv '$STAGE' '$ROOT' && rm -rf '$ROOT.old'"
 
