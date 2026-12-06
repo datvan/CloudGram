@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { encryptJson, decryptJson } from "../../src/services/crypto.js";
+import { scanLibraryDuplicates } from "../../src/services/duplicateScan.js";
 
 async function harness(initial = { version: 0 }) {
     let state = initial;
@@ -209,4 +210,49 @@ test("encrypted shard round trip, rename, move, copy, mutation and delete", asyn
     assert.equal(h.drive.getRecord("file").sha256, undefined);
     assert.equal(h.drive.getRecord("new"), undefined);
     h.drive.closeDrive();
+});
+
+test("library scan persists encrypted hashes and reuses them after reopening drive", async () => {
+    const h = await harness();
+    const key = await makeKey();
+    await h.drive.openDrive(key);
+    for (const id of ["a", "b"]) {
+        h.drive.createFile({ id, name: id, size: 3 });
+        h.drive.update(id, { file_id: id });
+    }
+    const modifiedAt = h.drive.getRecord("a").modifiedAt;
+    const scope = {};
+    let reads = 0;
+    const options = {
+        getSnapshot: h.drive.getSnapshot,
+        getScope: () => scope,
+        update: h.drive.update,
+        flush: h.drive.flush,
+        hash: async () => hash,
+        fetchFile: async () => {
+            reads++;
+            return { blob: new Blob(["abc"]), dispose: async () => {} };
+        },
+    };
+    try {
+        const first = await scanLibraryDuplicates(options);
+        assert.equal(first.status, "complete");
+        assert.equal(first.isCurrent(), true);
+        assert.equal(reads, 2);
+        assert.equal(h.drive.getRecord("a").modifiedAt, modifiedAt);
+        assert.equal(JSON.stringify(h.calls).includes(hash), false);
+        h.drive.closeDrive();
+        await h.drive.openDrive(key);
+        assert.equal(h.drive.getRecord("a").sha256, hash);
+        assert.equal(h.drive.getRecord("a").hashedSize, 3);
+        const second = await scanLibraryDuplicates(options);
+        assert.equal(second.status, "complete");
+        assert.equal(second.groups.length, 1);
+        assert.equal(reads, 2);
+        h.drive.update("a", { file_id: "replacement" });
+        await scanLibraryDuplicates(options);
+        assert.equal(reads, 3);
+    } finally {
+        h.drive.closeDrive();
+    }
 });

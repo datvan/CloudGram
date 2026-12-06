@@ -8,8 +8,16 @@ const validHash = (record) =>
 // Dependencies are injectable so the scanner can be checked without Telegram.
 export async function scanLibraryDuplicates(options = {}) {
     const { onProgress, hash = hashBlob } = options;
-    let { signal, getSnapshot, getScope, fetchFile, getScopeSignal } = options;
-    if (!getSnapshot || !getScope || !fetchFile) {
+    let {
+        signal,
+        getSnapshot,
+        getScope,
+        fetchFile,
+        getScopeSignal,
+        update,
+        flush,
+    } = options;
+    if (!getSnapshot || !getScope || !fetchFile || !update || !flush) {
         const [drive, uploads, downloads] = await Promise.all([
             import("./drive"),
             import("./uploadLog"),
@@ -19,6 +27,8 @@ export async function scanLibraryDuplicates(options = {}) {
         getScope ??= uploads.uploadScope;
         getScopeSignal ??= uploads.uploadScopeSignal;
         fetchFile ??= downloads.fetchFile;
+        update ??= drive.update;
+        flush ??= drive.flush;
     }
     const scope = getScope();
     if (getScopeSignal) {
@@ -138,6 +148,18 @@ export async function scanLibraryDuplicates(options = {}) {
                         }
                     }
                     if (failure) throw failure;
+                    assertCurrent();
+                    // Accept only our synchronous metadata write into the baseline.
+                    // All unrelated tree mutations must still invalidate the scan.
+                    const saved = update(
+                        record.id,
+                        { sha256, hashedSize: record.size },
+                        { preserveModifiedAt: true },
+                    );
+                    if (!saved)
+                        throw new Error("duplicate_scan_hash_not_saved");
+                    byId.set(record.id, saved);
+                    validatedRecords = undefined;
                 }
                 assertCurrent();
                 const key = `${record.size}:${sha256}`;
@@ -160,6 +182,17 @@ export async function scanLibraryDuplicates(options = {}) {
             ? "cancelled"
             : "error";
         if (status === "error") errors.push({ record: null, error });
+    }
+    // Keep completed work even when the user stops the scan. Do not flush a
+    // different account, and surface persistence failures instead of claiming success.
+    if (isCurrent()) {
+        try {
+            await flush();
+            if (!isCurrent()) status = "stale";
+        } catch (error) {
+            status = isCurrent() ? "error" : "stale";
+            errors.push({ record: null, error });
+        }
     }
     const groups = isCurrent()
         ? [...matches.values()]

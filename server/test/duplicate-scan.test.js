@@ -21,6 +21,19 @@ function fixture(records, bytes = {}) {
         getSnapshot: () => snapshot,
         getScope: () => scope,
         hash: async (blob) => digest(Buffer.from(await blob.arrayBuffer())),
+        update: (id, changes, config) => {
+            assert.equal(config.preserveModifiedAt, true);
+            const record = snapshot.records.find((item) => item.id === id);
+            if (!record) return undefined;
+            const next = { ...record, ...changes };
+            snapshot = {
+                records: snapshot.records.map((item) =>
+                    item.id === id ? next : item,
+                ),
+            };
+            return next;
+        },
+        flush: async () => {},
         fetchFile: async (id, message, config) => {
             assert.equal(config.quiet, true);
             assert.equal(config.owned, true);
@@ -359,4 +372,113 @@ test("logout signal interrupts an in-flight hash and cleans owned source", async
     assert.deepEqual(result.groups, []);
     assert.deepEqual(f.disposed, ["a"]);
     assert.deepEqual(f.fetched, ["a"]);
+});
+
+test("persisted scan hashes survive reload and avoid all second-scan reads", async () => {
+    const f = fixture([file("a"), file("b")]);
+    let durable;
+    f.options.flush = async () => {
+        durable = JSON.parse(JSON.stringify(f.options.getSnapshot().records));
+    };
+    const first = await scanLibraryDuplicates(f.options);
+    assert.equal(first.status, "complete");
+    assert.equal(first.isCurrent(), true);
+    assert.deepEqual(
+        durable.map((record) => record.sha256),
+        [digest("abc"), digest("abc")],
+    );
+    const reloaded = fixture(durable);
+    const second = await scanLibraryDuplicates(reloaded.options);
+    assert.equal(second.status, "complete");
+    assert.equal(second.groups.length, 1);
+    assert.deepEqual(reloaded.fetched, []);
+});
+
+test("cancelled scan persists completed files but never interrupted hashes", async () => {
+    const f = fixture([file("a"), file("b"), file("c")]);
+    const controller = new AbortController();
+    let calls = 0;
+    let durable;
+    const result = await scanLibraryDuplicates({
+        ...f.options,
+        signal: controller.signal,
+        hash: async () => {
+            if (++calls === 2) controller.abort();
+            return digest("abc");
+        },
+        flush: async () => {
+            durable = f.options.getSnapshot().records;
+        },
+    });
+    assert.equal(result.status, "cancelled");
+    assert.equal(durable[0].sha256, digest("abc"));
+    assert.equal(durable[1].sha256, undefined);
+    assert.equal(durable[2].sha256, undefined);
+});
+
+test("failed persistence is reported and cannot claim a complete scan", async () => {
+    const f = fixture([file("a"), file("b")]);
+    const result = await scanLibraryDuplicates({
+        ...f.options,
+        flush: async () => {
+            throw new Error("save_failed");
+        },
+    });
+    assert.equal(result.status, "error");
+    assert.equal(result.errors[0].error.message, "save_failed");
+});
+
+test("account switch during persistence invalidates results", async () => {
+    const f = fixture([file("a"), file("b")]);
+    const result = await scanLibraryDuplicates({
+        ...f.options,
+        flush: async () => {
+            f.switchScope();
+        },
+    });
+    assert.equal(result.status, "stale");
+    assert.deepEqual(result.groups, []);
+});
+
+test("cleanup failure never persists the computed hash", async () => {
+    const f = fixture([file("a"), file("b")]);
+    const fetch = f.options.fetchFile;
+    await scanLibraryDuplicates({
+        ...f.options,
+        fetchFile: async (...args) => {
+            const source = await fetch(...args);
+            return {
+                ...source,
+                dispose: async () => {
+                    throw new Error("cleanup_failed");
+                },
+            };
+        },
+    });
+    assert.equal(
+        f.options.getSnapshot().records.some((record) => record.sha256),
+        false,
+    );
+});
+
+test("source changes during hashing never write stale hashes", async () => {
+    const original = [file("a"), file("b")];
+    const f = fixture(original);
+    let writes = 0;
+    const result = await scanLibraryDuplicates({
+        ...f.options,
+        hash: async () => {
+            f.replace([
+                { ...original[0], file_id: "replacement" },
+                original[1],
+            ]);
+            return digest("abc");
+        },
+        update: () => {
+            writes++;
+        },
+    });
+    assert.equal(result.status, "stale");
+    assert.equal(writes, 0);
+    assert.deepEqual(result.groups, []);
 });
