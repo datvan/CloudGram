@@ -21,12 +21,26 @@ import {
 import { useDrive } from "../../services/drive";
 import { scanLibraryDuplicates } from "../../services/duplicateScan";
 
+const runManualScan = (options) =>
+    navigator.locks.request(
+        "cloudgram:duplicate-scan",
+        { ifAvailable: true },
+        (held) => {
+            if (!held)
+                throw new Error(
+                    "Đang có lượt quét khác trong trình duyệt này.",
+                );
+            return scanLibraryDuplicates(options);
+        },
+    );
+
 export default function DuplicateScanDialog({
     folderId = null,
     folderName = "Drive của tôi",
+    scheduleControls,
     onClose,
     onOpen,
-    run = scanLibraryDuplicates,
+    run = runManualScan,
 }) {
     useDrive();
     const [progress, setProgress] = useState(null);
@@ -72,6 +86,7 @@ export default function DuplicateScanDialog({
             <DialogTitle>Tìm file trùng trong thư viện</DialogTitle>
             <DialogContent>
                 <Stack spacing={2}>
+                    {scheduleControls}
                     <TextField
                         select
                         label="Phạm vi kiểm tra"
@@ -248,6 +263,7 @@ export default function DuplicateScanDialog({
 }
 
 DuplicateScanDialog.propTypes = {
+    scheduleControls: PropTypes.node,
     folderId: PropTypes.string,
     folderName: PropTypes.string,
     onClose: PropTypes.func.isRequired,

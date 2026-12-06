@@ -119,6 +119,7 @@ import * as drive from "../../services/drive";
 import { needsMigrationResume } from "../../services/migrateShared";
 import { regenerateThumbnail } from "../../services/thumbnailOverride";
 import { uploadScope, uploadScopeSignal } from "../../services/uploadLog";
+import useDuplicateSchedule from "../../components/drive/DuplicateSchedule";
 import { UPLOAD_OWNER } from "../../config/security";
 import { FILE_ENCRYPTION } from "../../config/features";
 import { enqueueReencrypt } from "../../services/reencryptQueue";
@@ -269,6 +270,7 @@ export default function DriveApp({ mode, onToggleMode }) {
     const [duplicates, setDuplicates] = useState(null);
     const [extracting, setExtracting] = useState(null);
     const [duplicateScanOpen, setDuplicateScanOpen] = useState(false);
+    const duplicateSchedule = useDuplicateSchedule();
     const [elsewhere, setElsewhere] = useState(null);
     const [oversize, setOversize] = useState(null);
     // picked or dropped files still being read or checked (ScanDialog)
@@ -2629,6 +2631,7 @@ export default function DriveApp({ mode, onToggleMode }) {
             )}
             {duplicateScanOpen && (
                 <DuplicateScanDialog
+                    scheduleControls={duplicateSchedule}
                     folderId={folderId}
                     folderName={currentFolder?.name ?? "Drive của tôi"}
                     onClose={() => setDuplicateScanOpen(false)}
