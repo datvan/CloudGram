@@ -482,3 +482,82 @@ test("source changes during hashing never write stale hashes", async () => {
     assert.equal(writes, 0);
     assert.deepEqual(result.groups, []);
 });
+
+for (const [name, folderId, recursive, expected] of [
+    ["direct folder", "docs", false, ["a", "b"]],
+    ["recursive folder", "docs", true, ["a", "b", "nested"]],
+    ["root only", null, false, ["root-a", "root-b"]],
+    [
+        "recursive root",
+        null,
+        true,
+        ["root-a", "root-b", "a", "b", "nested", "other"],
+    ],
+    [
+        "whole library",
+        undefined,
+        false,
+        ["root-a", "root-b", "a", "b", "nested", "other"],
+    ],
+    ["missing folder", "missing", true, []],
+]) {
+    test(`folder scope: ${name} never fetches or matches files outside scope`, async () => {
+        const records = [
+            { id: "docs", type: "folder", name: "Docs" },
+            { id: "child", type: "folder", name: "Child", parent: "docs" },
+            { id: "sibling", type: "folder", name: "Sibling" },
+            {
+                id: "trash",
+                type: "folder",
+                name: "Trash",
+                parent: "docs",
+                trashedAt: 1,
+            },
+            file("root-a"),
+            file("root-b"),
+            file("a", { parent: "docs" }),
+            file("b", { parent: "docs" }),
+            file("nested", { parent: "child" }),
+            file("other", { parent: "sibling" }),
+            file("hidden", { parent: "trash" }),
+        ];
+        const f = fixture(records);
+        const result = await scanLibraryDuplicates({
+            ...f.options,
+            folderId,
+            recursive,
+        });
+        assert.equal(result.status, "complete");
+        assert.equal(result.total, expected.length);
+        assert.deepEqual(f.fetched, expected);
+        assert.deepEqual(
+            result.groups.flatMap((group) =>
+                group.items.map(({ record }) => record.id),
+            ),
+            expected,
+        );
+        const second = await scanLibraryDuplicates({
+            ...f.options,
+            folderId,
+            recursive,
+        });
+        assert.equal(second.status, "complete");
+        assert.deepEqual(f.fetched, expected);
+    });
+}
+
+test("same-size file outside folder does not make a unique scoped file download", async () => {
+    const f = fixture([
+        { id: "docs", type: "folder", name: "Docs" },
+        file("inside", { parent: "docs" }),
+        file("outside"),
+    ]);
+    const result = await scanLibraryDuplicates({
+        ...f.options,
+        folderId: "docs",
+    });
+    assert.equal(result.total, 1);
+    assert.equal(result.skippedUnique, 1);
+    assert.deepEqual(f.fetched, []);
+    assert.deepEqual(result.groups, []);
+});

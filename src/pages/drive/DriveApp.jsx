@@ -2629,6 +2629,8 @@ export default function DriveApp({ mode, onToggleMode }) {
             )}
             {duplicateScanOpen && (
                 <DuplicateScanDialog
+                    folderId={folderId}
+                    folderName={currentFolder?.name ?? "Drive của tôi"}
                     onClose={() => setDuplicateScanOpen(false)}
                     onOpen={(record) => {
                         setDuplicateScanOpen(false);

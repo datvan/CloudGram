@@ -7,7 +7,12 @@ const validHash = (record) =>
 
 // Dependencies are injectable so the scanner can be checked without Telegram.
 export async function scanLibraryDuplicates(options = {}) {
-    const { onProgress, hash = hashBlob } = options;
+    const {
+        onProgress,
+        hash = hashBlob,
+        folderId,
+        recursive = false,
+    } = options;
     let {
         signal,
         getSnapshot,
@@ -65,12 +70,24 @@ export async function scanLibraryDuplicates(options = {}) {
         }
         return true;
     };
+    // Undefined means the whole library; null means only the root folder.
+    const inScope = (record) => {
+        if (folderId === undefined) return true;
+        let parent = record.parent ?? null;
+        if (!recursive) return parent === folderId;
+        while (parent !== folderId) {
+            if (parent === null) return false;
+            parent = byId.get(parent)?.parent ?? null;
+        }
+        return true;
+    };
     const files = original.filter(
         (record) =>
             record.type === "file" &&
             record.file_id != null &&
             !record.pending &&
-            visible(record),
+            visible(record) &&
+            inScope(record),
     );
     const sizes = new Map();
     for (const record of files) {

@@ -4,6 +4,10 @@ import {
     Alert,
     Button,
     Dialog,
+    Checkbox,
+    FormControlLabel,
+    MenuItem,
+    TextField,
     DialogActions,
     DialogContent,
     DialogTitle,
@@ -18,6 +22,8 @@ import { useDrive } from "../../services/drive";
 import { scanLibraryDuplicates } from "../../services/duplicateScan";
 
 export default function DuplicateScanDialog({
+    folderId = null,
+    folderName = "Drive của tôi",
     onClose,
     onOpen,
     run = scanLibraryDuplicates,
@@ -28,6 +34,8 @@ export default function DuplicateScanDialog({
     const [failure, setFailure] = useState(null);
     const controller = useRef(null);
     const [attempt, setAttempt] = useState(0);
+    const [scope, setScope] = useState("folder");
+    const [recursive, setRecursive] = useState(false);
     useEffect(() => {
         if (attempt === 0) return undefined;
         const abort = new AbortController();
@@ -40,6 +48,8 @@ export default function DuplicateScanDialog({
             .then(() =>
                 run({
                     signal: abort.signal,
+                    folderId: scope === "folder" ? folderId : undefined,
+                    recursive,
                     onProgress: (value) => mounted && setProgress(value),
                 }),
             )
@@ -49,7 +59,7 @@ export default function DuplicateScanDialog({
             mounted = false;
             abort.abort();
         };
-    }, [attempt, run]);
+    }, [attempt, run, folderId, scope, recursive]);
     const current = !result || result.isCurrent();
     const groups = current ? result?.groups ?? [] : [];
     const running = attempt > 0 && !result && !failure;
@@ -62,11 +72,46 @@ export default function DuplicateScanDialog({
             <DialogTitle>Tìm file trùng trong thư viện</DialogTitle>
             <DialogContent>
                 <Stack spacing={2}>
+                    <TextField
+                        select
+                        label="Phạm vi kiểm tra"
+                        value={scope}
+                        disabled={running}
+                        onChange={(event) => {
+                            setScope(event.target.value);
+                            setAttempt(0);
+                            setResult(null);
+                            setFailure(null);
+                        }}
+                    >
+                        <MenuItem value="folder">
+                            Thư mục hiện tại: {folderName}
+                        </MenuItem>
+                        <MenuItem value="library">Toàn thư viện</MenuItem>
+                    </TextField>
+                    {scope === "folder" && (
+                        <FormControlLabel
+                            control={
+                                <Checkbox
+                                    checked={recursive}
+                                    disabled={running}
+                                    onChange={(event) => {
+                                        setRecursive(event.target.checked);
+                                        setAttempt(0);
+                                        setResult(null);
+                                        setFailure(null);
+                                    }}
+                                />
+                            }
+                            label="Bao gồm thư mục con"
+                        />
+                    )}
                     <Typography variant="body2" color="text.secondary">
                         So sánh toàn bộ nội dung SHA-256 và kích thước, không
                         dựa vào tên. File cũ có thể cần tải về và giải mã. Bỏ
                         qua thùng rác và file chưa tải xong. Không tự động xoá
-                        file.
+                        file. Chỉ so sánh các file trong phạm vi đã chọn; hash
+                        đã lưu được dùng lại, không tải lại file đó.
                     </Typography>
                     {running && (
                         <>
@@ -203,6 +248,8 @@ export default function DuplicateScanDialog({
 }
 
 DuplicateScanDialog.propTypes = {
+    folderId: PropTypes.string,
+    folderName: PropTypes.string,
     onClose: PropTypes.func.isRequired,
     onOpen: PropTypes.func.isRequired,
     run: PropTypes.func,
