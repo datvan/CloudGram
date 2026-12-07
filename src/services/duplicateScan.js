@@ -109,12 +109,24 @@ export async function scanLibraryDuplicates(options = {}) {
     let scanned = 0;
     let skippedUnique = 0;
     let status = "complete";
-    const progress = (current = null) =>
+    let lastProgress = -Infinity;
+    let lastYield = performance.now();
+    let batchCount = 0;
+    const progress = (current = null, force = false) => {
+        const now = performance.now();
+        if (!force && now - lastProgress < 250) return;
+        lastProgress = now;
         onProgress?.({ scanned, total: files.length, current });
+    };
     try {
         assertCurrent();
         progress();
         for (const record of files) {
+            if (++batchCount >= 128 || performance.now() - lastYield >= 16) {
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                lastYield = performance.now();
+                batchCount = 0;
+            }
             assertCurrent();
             progress(record);
             if (!sizes.has(record.size)) {
@@ -211,6 +223,7 @@ export async function scanLibraryDuplicates(options = {}) {
             errors.push({ record: null, error });
         }
     }
+    progress(null, true);
     const groups = isCurrent()
         ? [...matches.values()]
               .filter((items) => items.length > 1)

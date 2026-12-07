@@ -3,6 +3,60 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { scanLibraryDuplicates } from "../../src/services/duplicateScan.js";
 
+test("cached scans yield so stop requests run before the whole library finishes", async () => {
+    const records = Array.from({ length: 5000 }, (_, index) =>
+        file(`cached-${index}`, { sha256: "a".repeat(64), hashedSize: 3 }),
+    );
+    const f = fixture(records);
+    const controller = new AbortController();
+    let notifications = 0;
+    const timer = setTimeout(() => controller.abort(), 0);
+    try {
+        const result = await scanLibraryDuplicates({
+            ...f.options,
+            signal: controller.signal,
+            onProgress: () => {
+                notifications++;
+            },
+        });
+        assert.equal(result.status, "cancelled");
+        assert.ok(result.scanned < records.length);
+        assert.ok(
+            notifications < 100,
+            "progress must not render every cached file",
+        );
+        assert.equal(f.fetched.length, 0);
+    } finally {
+        clearTimeout(timer);
+    }
+});
+
+test("cached scans remain responsive and report exact final counts without downloads", async () => {
+    const records = Array.from({ length: 5000 }, (_, index) =>
+        file(`cached-${index}`, { sha256: "a".repeat(64), hashedSize: 3 }),
+    );
+    const f = fixture(records);
+    const progress = [];
+    let heartbeat = false;
+    const timer = setTimeout(() => {
+        heartbeat = true;
+    }, 0);
+    try {
+        const result = await scanLibraryDuplicates({
+            ...f.options,
+            onProgress: (value) => progress.push(value),
+        });
+        assert.equal(heartbeat, true);
+        assert.equal(result.status, "complete");
+        assert.equal(result.scanned, records.length);
+        assert.equal(result.groups[0].items.length, records.length);
+        assert.equal(progress.at(-1).scanned, records.length);
+        assert.ok(progress.length < 100);
+        assert.equal(f.fetched.length, 0);
+    } finally {
+        clearTimeout(timer);
+    }
+});
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const file = (id, extra = {}) => ({
     id,
