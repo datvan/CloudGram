@@ -270,3 +270,49 @@ test("oversized request stops before the client finishes sending", async () => {
         await new Promise((resolve) => server.close(resolve));
     }
 });
+
+test("an old thumbnail store gets the quota index and keeps counting", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cg-thumbs-index-"));
+    try {
+        const { DatabaseSync } = await import("node:sqlite");
+        const old = new DatabaseSync(join(dir, "thumbs.sqlite"));
+        old.exec(
+            "CREATE TABLE thumbs (user_id TEXT NOT NULL, thumb_id TEXT NOT NULL, iv TEXT NOT NULL, ct BLOB NOT NULL, bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(user_id, thumb_id)) WITHOUT ROWID",
+        );
+        old.prepare("INSERT INTO thumbs VALUES (?, ?, ?, ?, ?, ?)").run(
+            "u",
+            "a".repeat(20),
+            "iv",
+            Buffer.alloc(10),
+            10,
+            1,
+        );
+        old.close();
+        const store = new Thumbs(dir);
+        const db = await store.open();
+        const names = db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .all()
+            .map((row) => row.name);
+        assert.ok(names.includes("thumbs_user_bytes"));
+        const entry = new Map([
+            ["b".repeat(20), { iv: "iv", ct: Buffer.alloc(5) }],
+        ]);
+        assert.equal(
+            await store.put("u", entry, { count: 2, bytes: 100 }, 2),
+            true,
+        );
+        assert.equal(
+            await store.put(
+                "u",
+                new Map([["c".repeat(20), { iv: "iv", ct: Buffer.alloc(1) }]]),
+                { count: 2, bytes: 100 },
+                3,
+            ),
+            false,
+        );
+        db.close();
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});

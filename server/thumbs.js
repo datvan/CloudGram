@@ -19,6 +19,13 @@ export class Thumbs {
                     db.exec(
                         "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS thumbs (user_id TEXT NOT NULL, thumb_id TEXT NOT NULL, iv TEXT NOT NULL, ct BLOB NOT NULL, bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(user_id, thumb_id)) WITHOUT ROWID",
                     );
+                    // The quota check sums every row of one user. Over the table
+                    // itself that reads each stored thumbnail (about 380 MB, 28 s
+                    // on the VPS) while the event loop is blocked; over this small
+                    // index it is milliseconds.
+                    db.exec(
+                        "CREATE INDEX IF NOT EXISTS thumbs_user_bytes ON thumbs(user_id, bytes)",
+                    );
                     return db;
                 });
         return this.opening;
@@ -30,7 +37,7 @@ export class Thumbs {
         try {
             const total = db
                 .prepare(
-                    "SELECT count(*) AS count, coalesce(sum(bytes), 0) AS bytes FROM thumbs WHERE user_id = ?",
+                    "SELECT count(*) AS count, coalesce(sum(bytes), 0) AS bytes FROM thumbs INDEXED BY thumbs_user_bytes WHERE user_id = ?",
                 )
                 .get(userId);
             const previous = db.prepare(
