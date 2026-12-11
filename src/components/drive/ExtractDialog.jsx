@@ -276,6 +276,7 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
                         <>
                             <Button
                                 variant="outlined"
+                                disabled={Boolean(duplicate)}
                                 onClick={() => setMinimized(true)}
                             >
                                 Thu nhỏ
