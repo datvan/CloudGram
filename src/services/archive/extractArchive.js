@@ -196,46 +196,24 @@ export async function extractArchive(
                 code: "archive_empty",
             });
         const totalFiles = plan.files.length;
-        const requiredBytes = plan.files.reduce((sum, file) => {
-            if (file.size > Number.MAX_SAFE_INTEGER - sum)
-                throw new RangeError("archive_size_overflow");
-            return sum + file.size;
-        }, 0);
+        // Extract and upload one file at a time: at most two uploads plus the
+        // file being extracted are on disk together, so only the three largest
+        // entries need free space, not the whole archive.
+        const IN_FLIGHT = 3;
+        const requiredBytes = plan.files
+            .map((file) => file.size)
+            .sort((x, y) => y - x)
+            .slice(0, IN_FLIGHT)
+            .reduce((sum, size) => {
+                if (size > Number.MAX_SAFE_INTEGER - sum)
+                    throw new RangeError("archive_size_overflow");
+                return sum + size;
+            }, 0);
         staging = await d.createStaging({
             requiredBytes,
             signal,
         });
         let extracted = 0;
-        for (const file of plan.files) {
-            check();
-            onProgress?.({
-                phase: "extract",
-                index: extracted,
-                total: totalFiles,
-                name: file.name,
-            });
-            await staging.write(
-                file.entryId,
-                reader.extract(file.entryId, { password, signal }),
-                { expectedBytes: file.size },
-            );
-            check();
-            extracted++;
-            onProgress?.({
-                phase: "extract",
-                index: extracted,
-                total: totalFiles,
-                name: file.name,
-            });
-        }
-        if (!totalFiles) onProgress?.({ phase: "extract", index: 0, total: 0 });
-        try {
-            await closeReader();
-        } catch (error) {
-            result.cleanupError = error;
-        }
-        check();
-
         const rootName = archiveFolderName(
             record.name,
             d.siblings(record.parent).map((r) => r.name),
@@ -270,6 +248,29 @@ export async function extractArchive(
         const batchHashes = new Map();
         for (const file of plan.files) {
             check();
+            while (active.size >= 2) {
+                await wait(Promise.race([...active].map((job) => job.settled)));
+                check();
+            }
+            onProgress?.({
+                phase: "extract",
+                index: extracted,
+                total: totalFiles,
+                name: file.name,
+            });
+            await staging.write(
+                file.entryId,
+                reader.extract(file.entryId, { password, signal }),
+                { expectedBytes: file.size },
+            );
+            check();
+            extracted++;
+            onProgress?.({
+                phase: "extract",
+                index: extracted,
+                total: totalFiles,
+                name: file.name,
+            });
             onProgress?.({
                 phase: "upload",
                 index,
@@ -371,6 +372,7 @@ export async function extractArchive(
                 name,
                 parentID: ensure(file.parentId),
                 asMedia: false,
+                source: { archive: true },
             });
             if (batchCandidate) batchCandidate.id = upload.record?.id;
             const job = { upload };
@@ -422,6 +424,13 @@ export async function extractArchive(
             })();
         }
         await wait(Promise.all([...active].map((job) => job.settled)));
+        check();
+        if (!totalFiles) onProgress?.({ phase: "extract", index: 0, total: 0 });
+        try {
+            await closeReader();
+        } catch (error) {
+            result.cleanupError = error;
+        }
         check();
         if (!result.cancelled)
             for (const folder of plan.folders) ensure(folder.id);

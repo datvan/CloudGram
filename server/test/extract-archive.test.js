@@ -146,7 +146,7 @@ const files = [
     { id: 1, name: "b.txt", size: 1, directory: false },
 ];
 
-test("stages every file before uploading and removes only settled sources", async () => {
+test("streams one file at a time and removes only settled sources", async () => {
     const s = setup({ entries: files });
     const result = await run(s);
     assert.equal(result.stored, 2);
@@ -160,13 +160,13 @@ test("stages every file before uploading and removes only settled sources", asyn
     const order = s.log.filter((l) => /^(write|up|remove)/.test(l));
     assert.deepEqual(order, [
         "write:0",
-        "write:1",
         "up:a.txt:f1",
+        "write:1",
         "remove:0",
         "up:b.txt:f0",
         "remove:1",
     ]);
-    assert.ok(s.log.indexOf("reader-close") < s.log.indexOf("up:a.txt:f1"));
+    assert.ok(s.log.indexOf("reader-close") > s.log.indexOf("up:b.txt:f0"));
     assert.equal(s.log.filter((item) => item === "reader-close").length, 1);
     assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
 });
@@ -743,7 +743,7 @@ test("reader close failure retains original and still cleans staging and source"
     assert.equal(result.sourceRetainedReason, "cleanup-error");
     assert.equal(result.sourceTrashed, false);
     assert.equal(s.log.includes("trash"), false);
-    assert.ok(s.log.indexOf("reader-close") < s.log.indexOf("up:a.txt:f1"));
+    assert.ok(s.log.indexOf("reader-close") > s.log.indexOf("up:b.txt:f0"));
     assert.equal(s.log.filter((item) => item === "reader-close").length, 1);
     assert.deepEqual(s.log.slice(-2), ["staging-dispose", "source-dispose"]);
 });
@@ -882,7 +882,7 @@ test("unsafe aggregate size never allocates staging", async () => {
     assert.equal(s.folders.length, 0);
 });
 
-test("late CRC failure leaves every upload, prompt and folder untouched", async () => {
+test("late CRC failure stops later files, prompts and trash", async () => {
     const s = setup({ entries: files });
     const create = s.deps.createStaging;
     s.deps.createStaging = async (...args) => {
@@ -903,11 +903,11 @@ test("late CRC failure leaves every upload, prompt and folder untouched", async 
         }),
         /zip_crc/,
     );
-    assert.equal(s.folders.length, 0);
-    assert.equal(
-        s.log.some((item) => /^(up|trash)/.test(item)),
-        false,
+    assert.deepEqual(
+        s.log.filter((item) => item.startsWith("up:")),
+        ["up:a.txt:f1"],
     );
+    assert.equal(s.log.includes("trash"), false);
     assert.deepEqual(s.log.slice(-3), [
         "reader-close",
         "staging-dispose",
@@ -930,7 +930,7 @@ test("progress separates download, complete extraction and settled uploads", asy
     const extract = events.filter((event) => event.phase === "extract");
     assert.equal(extract.at(-1).index, 2);
     const firstUpload = events.findIndex((event) => event.phase === "upload");
-    assert.ok(events.indexOf(extract.at(-1)) < firstUpload);
+    assert.ok(firstUpload > 0);
     const uploads = events.filter((event) => event.phase === "upload");
     assert.equal(uploads.at(-1).index, 2);
     assert.ok(uploads.every((event) => event.total === 2 && event.name));
@@ -950,14 +950,11 @@ test("two uploads refill out of order without exceeding their window", async () 
     let maximum = 0;
     s.deps.enqueueTracked = ({ name }) => {
         const id = Number(name.split(".")[0]);
-        assert.equal(
-            s.log.filter((item) => item.startsWith("write:")).length,
-            4,
-        );
         active++;
         maximum = Math.max(maximum, active);
         const completion = gates[id].promise.finally(() => active--);
         jobs.push(id);
+        if (jobs.length === 2) setTimeout(() => gates[1].resolve("stored"), 0);
         return { completion, cancel: () => gates[id].resolve("cancelled") };
     };
     const progress = [];
@@ -965,8 +962,6 @@ test("two uploads refill out of order without exceeding their window", async () 
         onProgress: (event) => {
             if (event.phase !== "upload") return;
             progress.push(event);
-            if (jobs.length === 2 && event.name === "2.txt")
-                gates[1].resolve("stored");
             if (event.index === 1) gates[0].resolve("stored");
             if (jobs.includes(2)) gates[2].resolve("stored");
             if (jobs.includes(3)) gates[3].resolve("stored");
@@ -1030,10 +1025,6 @@ for (const failure of [
             signal: abort.signal,
             trashOriginal: true,
             onDuplicate: ({ name }) => {
-                assert.equal(
-                    s.log.filter((item) => item.startsWith("write:")).length,
-                    3,
-                );
                 if (name !== "third.txt") return "keep";
                 if (failure === "prompt-reject")
                     throw new Error("prompt_failed");
@@ -1055,6 +1046,8 @@ for (const failure of [
                           : /aborted/,
                   );
         await launched.promise;
+        // The third file is only extracted once a slot frees up.
+        if (failure.startsWith("prompt")) gates[0].resolve("stored");
         if (failure === "reject") gates[0].reject(new Error("upload_failed"));
         if (failure === "abort") abort.abort(new Error("aborted"));
         if (failure === "scope") scope.abort();
@@ -1101,7 +1094,6 @@ test("renamed duplicate permits source trash only after its saved upload settles
     s.deps.enqueueTracked = ({ file, name }) => {
         assert.equal(name, "renamed.txt");
         assert.equal(file.name, name);
-        assert.equal(s.log.includes("reader-close"), true);
         queued.resolve();
         return {
             completion: gate.promise,
