@@ -137,7 +137,7 @@ const run = (s, args = {}) => {
     );
     return api.extractArchive(
         { id: "r", name: "pack.zip", parent: "p" },
-        { deps: s.deps, ...args },
+        { deps: s.deps, uploadWindow: 2, ...args },
     );
 };
 
@@ -1046,8 +1046,6 @@ for (const failure of [
                           : /aborted/,
                   );
         await launched.promise;
-        // The third file is only extracted once a slot frees up.
-        if (failure.startsWith("prompt")) gates[0].resolve("stored");
         if (failure === "reject") gates[0].reject(new Error("upload_failed"));
         if (failure === "abort") abort.abort(new Error("aborted"));
         if (failure === "scope") scope.abort();
@@ -1192,3 +1190,38 @@ for (const outcome of ["stored", "failed", "cancelled"])
         assert.equal(result.sourceTrashed, outcome === "stored");
         assert.equal(s.log.includes("trash"), outcome === "stored");
     });
+
+test("the next file is extracted while a full upload window is busy", async () => {
+    const entries = Array.from({ length: 6 }, (_, id) => ({
+        id,
+        name: `${id}.txt`,
+        size: 1,
+        directory: false,
+    }));
+    const s = setup({ entries });
+    const gates = Array.from({ length: 6 }, deferred);
+    let active = 0;
+    let maximum = 0;
+    let writesAtFirstWait = 0;
+    s.deps.enqueueTracked = ({ name }) => {
+        const id = Number(name.split(".")[0]);
+        active++;
+        maximum = Math.max(maximum, active);
+        if (id === 3)
+            writesAtFirstWait = s.log.filter((i) =>
+                i.startsWith("write:"),
+            ).length;
+        const completion = gates[id].promise.finally(() => active--);
+        return { completion, cancel: () => gates[id].resolve("cancelled") };
+    };
+    const task = run(s, { uploadWindow: 3 });
+    for (const gate of gates) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        gate.resolve("stored");
+    }
+    const result = await task;
+    assert.equal(result.stored, 6);
+    assert.equal(maximum, 3);
+    // file 3 is queued only once a slot frees, yet its bytes were already out
+    assert.ok(writesAtFirstWait >= 4);
+});
