@@ -1,7 +1,7 @@
 import { lockArchiveTemp, recoverArchiveTemps } from "./archiveTemp.js";
 
 // Small entries stay in memory and never touch the browser quota.
-const MEMORY_LIMIT = 64 * 1024 * 1024;
+const MEMORY_LIMIT = 32 * 1024 * 1024;
 
 const abortError = () =>
     new DOMException("Archive staging aborted", "AbortError");

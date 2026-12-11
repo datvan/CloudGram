@@ -69,6 +69,8 @@ export async function extractArchive(
         onProgress,
         onDuplicate,
         trashOriginal = false,
+        // uploads in flight at once; the shared queue itself allows six
+        uploadWindow = 4,
         deps,
     } = {},
 ) {
@@ -196,10 +198,10 @@ export async function extractArchive(
                 code: "archive_empty",
             });
         const totalFiles = plan.files.length;
-        // Extract and upload one file at a time: at most two uploads plus the
-        // file being extracted are on disk together, so only the three largest
-        // entries need free space, not the whole archive.
-        const IN_FLIGHT = 3;
+        // Extract the next file while earlier ones upload: at most the upload
+        // window plus one waiting file are staged together, so only that many
+        // of the largest entries need free space, not the whole archive.
+        const IN_FLIGHT = uploadWindow + 1;
         const requiredBytes = plan.files
             .map((file) => file.size)
             .sort((x, y) => y - x)
@@ -248,10 +250,6 @@ export async function extractArchive(
         const batchHashes = new Map();
         for (const file of plan.files) {
             check();
-            while (active.size >= 2) {
-                await wait(Promise.race([...active].map((job) => job.settled)));
-                check();
-            }
             onProgress?.({
                 phase: "extract",
                 index: extracted,
@@ -360,7 +358,7 @@ export async function extractArchive(
                 }
             }
             check();
-            while (active.size >= 2) {
+            while (active.size >= uploadWindow) {
                 await wait(Promise.race([...active].map((job) => job.settled)));
                 check();
             }

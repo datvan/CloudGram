@@ -96,6 +96,10 @@ const api = new CloudGramApi({
 // a restart leaves no open video, so whatever it cached is dropped
 await api.play.reset();
 
+// The first open builds the thumbnail index on an old store; do that before
+// serving instead of freezing the first request that needs it.
+await api.thumbs?.open().catch(console.error);
+
 const server = createApiServer(api, {
     origin,
     secureCookies: process.env.CLOUDGRAM_INSECURE_COOKIES !== "1",

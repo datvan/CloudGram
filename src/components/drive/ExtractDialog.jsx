@@ -10,6 +10,8 @@ import {
     DialogTitle,
     FormControlLabel,
     LinearProgress,
+    Paper,
+    Stack,
     TextField,
     Typography,
 } from "@mui/material";
@@ -60,6 +62,8 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
     const [result, setResult] = useState(null);
     const [duplicate, setDuplicate] = useState(null);
     const [trashOriginal, setTrashOriginal] = useState(false);
+    // shrunk to a small corner card so the screen stays usable
+    const [minimized, setMinimized] = useState(false);
     const controller = useRef(null);
     const finalizing = useRef(false);
 
@@ -111,6 +115,11 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
 
     useEffect(() => () => controller.current?.abort(), []);
 
+    // a question, an error or the end result needs the user's eyes
+    useEffect(() => {
+        if (duplicate || error || result || !running) setMinimized(false);
+    }, [duplicate, error, result, running]);
+
     function close() {
         if (running && finalizing.current) return;
         controller.current?.abort();
@@ -119,155 +128,234 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
 
     const fraction =
         progress?.total > 0 ? (progress.index / progress.total) * 100 : null;
+    const status =
+        progress?.phase === "finalizing"
+            ? "Đang lưu trạng thái ZIP gốc; vui lòng chờ…"
+            : progress?.phase === "extract"
+            ? `Đang giải nén ${progress.index ?? 0}/${progress.total}${
+                  progress.name ? `: ${progress.name}` : ""
+              }`
+            : progress?.phase === "upload"
+            ? `Đã xử lý tải lên ${progress.index ?? 0}/${progress.total}${
+                  progress.name ? `: ${progress.name}` : ""
+              }`
+            : progress?.phase === "download"
+            ? "Đang tải ZIP về máy…"
+            : "Đang đọc danh mục ZIP…";
 
     return (
-        <Dialog
-            open
-            onClose={running ? undefined : close}
-            fullWidth
-            maxWidth="xs"
-        >
-            <DialogTitle>Giải nén {item.name}</DialogTitle>
-            <DialogContent>
-                {!running && !result && (
-                    <FormControlLabel
-                        control={
-                            <Checkbox
-                                checked={trashOriginal}
-                                onChange={(e) =>
-                                    setTrashOriginal(e.target.checked)
-                                }
-                            />
-                        }
-                        label="Chuyển ZIP gốc vào thùng rác sau khi giải nén thành công"
-                    />
-                )}
-                {needPassword && !running && !result && (
-                    <TextField
-                        autoFocus
-                        fullWidth
-                        type="password"
-                        label="Mật khẩu ZIP"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        onKeyDown={(e) => {
-                            if (e.key === "Enter" && password) start(password);
-                        }}
-                        sx={{ mt: 1 }}
-                    />
-                )}
-                {running && (
-                    <>
+        <>
+            <Dialog
+                open={!minimized}
+                onClose={running ? undefined : close}
+                fullWidth
+                maxWidth="xs"
+            >
+                <DialogTitle>Giải nén {item.name}</DialogTitle>
+                <DialogContent>
+                    {!running && !result && (
                         <Typography variant="body2" sx={{ mb: 1 }}>
-                            {progress?.phase === "finalizing"
-                                ? "Đang lưu trạng thái ZIP gốc; vui lòng chờ…"
-                                : progress?.phase === "extract"
-                                ? `Đang giải nén ${progress.index ?? 0}/${
-                                      progress.total
-                                  }${progress.name ? `: ${progress.name}` : ""}`
-                                : progress?.phase === "upload"
-                                ? `Đã xử lý tải lên ${progress.index ?? 0}/${
-                                      progress.total
-                                  }${progress.name ? `: ${progress.name}` : ""}`
-                                : progress?.phase === "download"
-                                ? "Đang tải ZIP về máy…"
-                                : "Đang đọc danh mục ZIP…"}
+                            Các file bên trong sẽ được giải nén và tải lên thành
+                            một thư mục mới nằm cạnh file ZIP này.
                         </Typography>
-                        <LinearProgress
-                            variant={
-                                fraction === null
-                                    ? "indeterminate"
-                                    : "determinate"
+                    )}
+                    {!running && !result && (
+                        <FormControlLabel
+                            control={
+                                <Checkbox
+                                    checked={trashOriginal}
+                                    onChange={(e) =>
+                                        setTrashOriginal(e.target.checked)
+                                    }
+                                />
                             }
-                            value={fraction ?? 0}
+                            label="Chuyển ZIP gốc vào thùng rác sau khi giải nén thành công"
                         />
-                        <Typography
-                            variant="caption"
-                            color="text.secondary"
-                            sx={{ display: "block", mt: 1 }}
-                        >
-                            Giải nén toàn bộ xuống đĩa tạm trước khi tải lên.
-                            Sau đó xử lý tối đa 2 file tải lên cùng lúc; file
-                            trùng được bỏ qua sẽ không tải lại.
-                            {trashOriginal
-                                ? " ZIP gốc chỉ vào thùng rác khi hoàn tất an toàn."
-                                : " File ZIP gốc được giữ nguyên."}
-                        </Typography>
-                    </>
-                )}
-                {duplicate && (
-                    <DuplicateDialog
-                        items={[
-                            {
-                                file: {
-                                    name: duplicate.name,
-                                    size: duplicate.size,
+                    )}
+                    {needPassword && !running && !result && (
+                        <TextField
+                            autoFocus
+                            fullWidth
+                            type="password"
+                            label="Mật khẩu ZIP"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            onKeyDown={(e) => {
+                                if (e.key === "Enter" && password)
+                                    start(password);
+                            }}
+                            sx={{ mt: 1 }}
+                        />
+                    )}
+                    {running && (
+                        <>
+                            <Typography variant="body2" sx={{ mb: 1 }}>
+                                {status}
+                            </Typography>
+                            <LinearProgress
+                                variant={
+                                    fraction === null
+                                        ? "indeterminate"
+                                        : "determinate"
+                                }
+                                value={fraction ?? 0}
+                            />
+                            <Typography
+                                variant="caption"
+                                color="text.secondary"
+                                sx={{ display: "block", mt: 1 }}
+                            >
+                                Mỗi file được giải nén rồi tải lên ngay, tối đa
+                                4 file tải lên cùng lúc; file trùng được bỏ qua
+                                sẽ không tải lại. Bấm Thu nhỏ để tiếp tục dùng
+                                trang.
+                                {trashOriginal
+                                    ? " ZIP gốc chỉ vào thùng rác khi hoàn tất an toàn."
+                                    : " File ZIP gốc được giữ nguyên."}
+                            </Typography>
+                        </>
+                    )}
+                    {duplicate && (
+                        <DuplicateDialog
+                            items={[
+                                {
+                                    file: {
+                                        name: duplicate.name,
+                                        size: duplicate.size,
+                                    },
+                                    matches: duplicate.matches,
                                 },
-                                matches: duplicate.matches,
-                            },
-                        ]}
-                        onResolve={([decision], applyAll) =>
-                            duplicate.finish({ ...decision, applyAll })
-                        }
-                        onCancel={() => controller.current?.abort()}
-                    />
-                )}
-                {error && (
-                    <Alert severity="error" sx={{ mt: 1 }}>
-                        {error}
-                    </Alert>
-                )}
-                {result && (
-                    <Alert
-                        severity={
-                            result.failed ||
-                            result.cancelled ||
-                            result.rejected ||
-                            result.cleanupError ||
-                            result.sourceTrashError
-                                ? "warning"
-                                : "success"
-                        }
-                        sx={{ mt: 1 }}
-                    >
-                        {result.cancelled
-                            ? `Đã dừng. Đã tải lên ${result.stored} file.`
-                            : `Đã tải lên ${result.stored} file.`}
-                        {result.skippedDuplicates > 0 &&
-                            ` Bỏ qua ${result.skippedDuplicates} file trùng.`}
-                        {result.failed > 0 && ` ${result.failed} file lỗi.`}
-                        {result.rejected > 0 &&
-                            ` ${result.rejected} mục bị bỏ qua vì đường dẫn hoặc loại không an toàn.`}
-                        {result.cleanupError &&
-                            " Chưa dọn hết file tạm; sẽ thử lại khi mở lại."}
-                        {result.sourceTrashed
-                            ? " Đã chuyển ZIP gốc vào thùng rác."
-                            : result.sourceTrashUncertain ||
-                              result.sourceTrashRollbackError
-                            ? " Chưa xác nhận được trạng thái ZIP gốc; hãy kiểm tra thùng rác khi đăng nhập lại."
-                            : " ZIP gốc được giữ lại."}
-                        {result.sourceTrashError &&
-                            " Không thể chuyển ZIP gốc vào thùng rác an toàn."}
-                    </Alert>
-                )}
-            </DialogContent>
-            <DialogActions>
-                {!running && !result ? (
-                    <Button
-                        disabled={needPassword && !password}
-                        onClick={() => start(password)}
-                    >
-                        Giải nén
-                    </Button>
-                ) : null}
-                <Button
-                    disabled={running && progress?.phase === "finalizing"}
-                    onClick={close}
+                            ]}
+                            onResolve={([decision], applyAll) =>
+                                duplicate.finish({ ...decision, applyAll })
+                            }
+                            onCancel={() => controller.current?.abort()}
+                        />
+                    )}
+                    {error && (
+                        <Alert severity="error" sx={{ mt: 1 }}>
+                            {error}
+                        </Alert>
+                    )}
+                    {result && (
+                        <Alert
+                            severity={
+                                result.failed ||
+                                result.cancelled ||
+                                result.rejected ||
+                                result.cleanupError ||
+                                result.sourceTrashError
+                                    ? "warning"
+                                    : "success"
+                            }
+                            sx={{ mt: 1 }}
+                        >
+                            {result.cancelled
+                                ? `Đã dừng. Đã tải lên ${result.stored} file.`
+                                : `Đã tải lên ${result.stored} file.`}
+                            {result.skippedDuplicates > 0 &&
+                                ` Bỏ qua ${result.skippedDuplicates} file trùng.`}
+                            {result.failed > 0 && ` ${result.failed} file lỗi.`}
+                            {result.rejected > 0 &&
+                                ` ${result.rejected} mục bị bỏ qua vì đường dẫn hoặc loại không an toàn.`}
+                            {result.cleanupError &&
+                                " Chưa dọn hết file tạm; sẽ thử lại khi mở lại."}
+                            {result.sourceTrashed
+                                ? " Đã chuyển ZIP gốc vào thùng rác."
+                                : result.sourceTrashUncertain ||
+                                  result.sourceTrashRollbackError
+                                ? " Chưa xác nhận được trạng thái ZIP gốc; hãy kiểm tra thùng rác khi đăng nhập lại."
+                                : " ZIP gốc được giữ lại."}
+                            {result.sourceTrashError &&
+                                " Không thể chuyển ZIP gốc vào thùng rác an toàn."}
+                        </Alert>
+                    )}
+                </DialogContent>
+                <DialogActions sx={{ px: 3, pb: 2, gap: 1 }}>
+                    {running ? (
+                        <>
+                            <Button
+                                variant="outlined"
+                                disabled={Boolean(duplicate)}
+                                onClick={() => setMinimized(true)}
+                            >
+                                Thu nhỏ
+                            </Button>
+                            <Button
+                                color="error"
+                                variant="contained"
+                                disabled={progress?.phase === "finalizing"}
+                                onClick={close}
+                            >
+                                Dừng giải nén
+                            </Button>
+                        </>
+                    ) : result ? (
+                        <Button variant="contained" onClick={close}>
+                            Đóng
+                        </Button>
+                    ) : (
+                        <>
+                            <Button color="inherit" onClick={close}>
+                                Huỷ bỏ
+                            </Button>
+                            <Button
+                                variant="contained"
+                                disabled={needPassword && !password}
+                                onClick={() => start(password)}
+                            >
+                                Giải nén
+                            </Button>
+                        </>
+                    )}
+                </DialogActions>
+            </Dialog>
+            {minimized && running && (
+                <Paper
+                    elevation={8}
+                    sx={{
+                        position: "fixed",
+                        left: 16,
+                        bottom: 16,
+                        width: 320,
+                        maxWidth: "calc(100vw - 32px)",
+                        p: 2,
+                        zIndex: (theme) => theme.zIndex.snackbar,
+                    }}
                 >
-                    {running ? "Dừng" : result ? "Đóng" : "Huỷ"}
-                </Button>
-            </DialogActions>
-        </Dialog>
+                    <Typography variant="subtitle2" noWrap>
+                        Giải nén {item.name}
+                    </Typography>
+                    <Typography variant="body2" noWrap sx={{ my: 0.5 }}>
+                        {status}
+                    </Typography>
+                    <LinearProgress
+                        variant={
+                            fraction === null ? "indeterminate" : "determinate"
+                        }
+                        value={fraction ?? 0}
+                    />
+                    <Stack direction="row" spacing={1} sx={{ mt: 1.5 }}>
+                        <Button
+                            size="small"
+                            variant="outlined"
+                            onClick={() => setMinimized(false)}
+                        >
+                            Mở rộng
+                        </Button>
+                        <Button
+                            size="small"
+                            color="error"
+                            variant="contained"
+                            disabled={progress?.phase === "finalizing"}
+                            onClick={close}
+                        >
+                            Dừng
+                        </Button>
+                    </Stack>
+                </Paper>
+            )}
+        </>
     );
 }
 
