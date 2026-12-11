@@ -26,6 +26,7 @@ import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
 import LightModeOutlinedIcon from "@mui/icons-material/LightModeOutlined";
 import LogoutIcon from "@mui/icons-material/Logout";
 import BackupIcon from "@mui/icons-material/Backup";
+import CleaningServicesIcon from "@mui/icons-material/CleaningServices";
 import KeyIcon from "@mui/icons-material/Key";
 import DevicesOtherIcon from "@mui/icons-material/DevicesOther";
 import LinkOffIcon from "@mui/icons-material/LinkOff";
@@ -289,6 +290,12 @@ export default function TopBar({
                         Sao lưu cây thư mục
                     </MenuItem>
                 )}
+                <MenuItem onClick={() => pick("cleanTemp")}>
+                    <ListItemIcon>
+                        <CleaningServicesIcon fontSize="small" />
+                    </ListItemIcon>
+                    Dọn bộ nhớ tạm
+                </MenuItem>
                 <MenuItem onClick={() => pick("logoutOthers")}>
                     <ListItemIcon>
                         <DevicesOtherIcon fontSize="small" />

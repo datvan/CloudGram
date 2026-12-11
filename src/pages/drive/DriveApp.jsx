@@ -1,3 +1,4 @@
+import { cleanTempStorage } from "../../services/archive/cleanTemp";
 import {
     diag,
     diagRun,
@@ -1534,6 +1535,21 @@ export default function DriveApp({ mode, onToggleMode }) {
     // ----- account menu ---------------------------------------------------------------------------
 
     function onAccountAction(action) {
+        if (action === "cleanTemp") {
+            run("Không dọn được bộ nhớ tạm", async () => {
+                const { removed, bytes } = await cleanTempStorage();
+                setNotice({
+                    kind: "tempCleaned",
+                    severity: "success",
+                    text: removed
+                        ? `Đã dọn ${removed} mục tạm (${Math.ceil(
+                              bytes / 1048576,
+                          )} MB).`
+                        : "Không có bộ nhớ tạm nào cần dọn.",
+                });
+            });
+            return;
+        }
         if (!admin && ["quick", "unlink", "backup"].includes(action)) return;
         if (
             via === "quick" &&

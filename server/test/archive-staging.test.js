@@ -78,7 +78,12 @@ const stream = (...chunks) =>
         },
     });
 const create = (storage, extra = {}) =>
-    createArchiveStaging({ requiredBytes: 10, storage, ...extra });
+    createArchiveStaging({
+        requiredBytes: 10,
+        storage,
+        memoryLimit: 0,
+        ...extra,
+    });
 const files = (storage) => [...storage.folders.values()][0].files;
 
 test("writes byte-perfect output, reports progress, removes and disposes", async () => {
@@ -111,10 +116,8 @@ test("checks support, quota, sizes and reservation", async () => {
         createArchiveStaging({ requiredBytes: -1, storage: {} }),
         RangeError,
     );
-    await assert.rejects(
-        create(fakeStorage({ quota: 2 })),
-        /archive_staging_no_space/,
-    );
+    const lowQuota = await create(fakeStorage({ quota: 2 }));
+    await lowQuota.dispose();
     await assert.rejects(create({}), /archive_staging_unsupported/);
     const storage = fakeStorage();
     const session = await create(storage);
@@ -375,4 +378,35 @@ test("dispose waits for in-flight remove", async () => {
     release();
     await Promise.all([removal, disposal]);
     assert.equal(storage.folders.size, 0);
+});
+
+test("small entries stay in memory and never touch the folder", async () => {
+    const storage = fakeStorage();
+    const session = await create(storage, { memoryLimit: 100 });
+    await session.write("a", stream([1, 2]), { expectedBytes: 2 });
+    assert.equal(files(storage).size, 0);
+    assert.deepEqual(
+        [...new Uint8Array(await (await session.getFile("a")).arrayBuffer())],
+        [1, 2],
+    );
+    await session.remove("a");
+    await session.dispose();
+});
+
+test("a real quota error becomes no_space with sizes", async () => {
+    const storage = fakeStorage({
+        quota: 50,
+        write: async () => {
+            throw new DOMException("full", "QuotaExceededError");
+        },
+    });
+    const session = await create(storage);
+    await assert.rejects(
+        session.write("a", stream([1, 2]), { expectedBytes: 2 }),
+        (error) =>
+            error.message === "archive_staging_no_space" &&
+            error.neededBytes === 2 &&
+            error.freeBytes === 50,
+    );
+    await session.dispose();
 });

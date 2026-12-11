@@ -65,6 +65,7 @@ const LEASE_GRACE = 22_000;
 let dek = null;
 let account = null;
 let heartbeat = null;
+let stopBeat = null;
 let leaseGrantedAt = 0;
 let leasePoll = null;
 let quickClient = null;
@@ -560,38 +561,83 @@ export async function acquireLease(takeover) {
 function startHeartbeat() {
     stopHeartbeat();
     let previous = Date.now();
-    heartbeat = setInterval(async () => {
-        const now = Date.now();
-        const gap = now - previous;
-        previous = now;
-        if (gap > 15000)
-            diag("conn.heartbeatGap", {
-                ms: gap,
-                visibility: document.visibilityState,
-            });
+    let busySince = 0;
+    const beat = async () => {
+        // a call that hangs must not silence the grace check below
+        if (busySince && Date.now() - busySince < LEASE_GRACE) return;
+        busySince = Date.now();
         try {
-            const res = await api.lease(browserId(), false);
-            if (res.status === "granted") {
-                leaseGrantedAt = Date.now();
+            const now = Date.now();
+            const gap = now - previous;
+            previous = now;
+            if (gap > 15000)
+                diag("conn.heartbeatGap", {
+                    ms: gap,
+                    visibility: document.visibilityState,
+                });
+            try {
+                const res = await api.lease(browserId(), false);
+                if (res.status === "granted") {
+                    leaseGrantedAt = Date.now();
+                    return;
+                }
+                // another browser asked to take over, or already holds it
+                await yieldTelegram(res.status === "revoked");
                 return;
+            } catch (error) {
+                swallow("account.heartbeat")(error);
+                // fall through to the grace check
             }
-            // another browser asked to take over, or already holds it
-            await yieldTelegram(res.status === "revoked");
-            return;
-        } catch (error) {
-            swallow("account.heartbeat")(error);
-            // fall through to the grace check
+            if (Date.now() - leaseGrantedAt > LEASE_GRACE) {
+                // cannot prove we still hold it, so stop before someone else may
+                await yieldTelegram(
+                    false,
+                    "Mất kết nối tới máy chủ CloudGram.",
+                );
+            }
+        } finally {
+            busySince = 0;
         }
-        if (Date.now() - leaseGrantedAt > LEASE_GRACE) {
-            // cannot prove we still hold it, so stop before someone else may
-            await yieldTelegram(false, "Mất kết nối tới máy chủ CloudGram.");
-        }
-    }, HEARTBEAT);
+    };
+    // A minimized window slows page timers to one a minute, longer than the
+    // 30 s lease, so the beat is paced by a worker instead.
+    let ticker = null;
+    try {
+        const code = `let t;onmessage=(e)=>{clearInterval(t);if(e.data>0)t=setInterval(()=>postMessage(0),e.data)}`;
+        const url = URL.createObjectURL(
+            new Blob([code], { type: "text/javascript" }),
+        );
+        ticker = new Worker(url);
+        URL.revokeObjectURL(url);
+        ticker.onmessage = beat;
+        ticker.onerror = () => {
+            ticker?.terminate();
+            ticker = null;
+            heartbeat ??= setInterval(beat, HEARTBEAT);
+        };
+        ticker.postMessage(HEARTBEAT);
+    } catch {
+        ticker?.terminate();
+        ticker = null;
+        heartbeat = setInterval(beat, HEARTBEAT);
+    }
+    const visible = () => {
+        if (document.visibilityState === "visible") void beat();
+    };
+    const hasDocument = typeof document?.addEventListener === "function";
+    if (hasDocument) document.addEventListener("visibilitychange", visible);
+    stopBeat = () => {
+        ticker?.terminate();
+        if (hasDocument)
+            document.removeEventListener("visibilitychange", visible);
+    };
 }
 
 function stopHeartbeat() {
     clearInterval(heartbeat);
     heartbeat = null;
+    if (typeof stopBeat === "function") stopBeat();
+    stopBeat = null;
 }
 
 async function yieldTelegram(release, notice) {

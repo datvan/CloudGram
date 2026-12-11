@@ -29,7 +29,21 @@ const ERRORS = {
         "Trình duyệt này chưa hỗ trợ vùng lưu tạm để giải nén.",
 };
 
+const mb = (bytes) => `${Math.ceil(bytes / 1048576)} MB`;
+
 function message(error) {
+    const noSpace =
+        error?.message === "archive_staging_no_space" ||
+        error?.name === "QuotaExceededError";
+    if (noSpace && Number.isFinite(error?.neededBytes)) {
+        const free = Number.isFinite(error.freeBytes)
+            ? `, còn trống ${mb(error.freeBytes)}`
+            : "";
+        return `${ERRORS.archive_staging_no_space} (cần ${mb(
+            error.neededBytes,
+        )}${free})`;
+    }
+    if (noSpace) return ERRORS.archive_staging_no_space;
     return (
         ERRORS[error?.code] ??
         ERRORS[error?.message] ??

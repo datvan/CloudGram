@@ -178,6 +178,7 @@ const EVENTS = {
             "scanFailed",
             "uploadBusy",
             "sessionsLoggedOut",
+            "tempCleaned",
             "dialogMoved",
             "passwordChanged",
             "dialogNotice",

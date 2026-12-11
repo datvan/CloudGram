@@ -223,6 +223,13 @@ export default function ResumeBanner({ onNotice }) {
         .filter(Boolean)
         .join(" và ");
 
+    // files cut out of an archive exist only inside the archive, so there is
+    // nothing on this computer to pick again
+    const archiveOnly =
+        list.length > 0 &&
+        !links &&
+        list.every((f) => f.entry?.source?.archive);
+
     const actions = confirm ? (
         <>
             <Button
@@ -241,6 +248,15 @@ export default function ResumeBanner({ onNotice }) {
                 Bỏ hẳn
             </Button>
         </>
+    ) : archiveOnly ? (
+        <Button
+            variant="contained"
+            size="small"
+            disabled={busy}
+            onClick={() => setConfirm(true)}
+        >
+            Bỏ
+        </Button>
     ) : found ? (
         <>
             <Button
@@ -331,6 +347,8 @@ export default function ResumeBanner({ onNotice }) {
         ? `Xoá ${
               (found?.files.length ?? 0) + (waiting?.length ?? 0)
           } tệp chưa tải xong khỏi Drive? Tệp gốc trên máy không bị ảnh hưởng.`
+        : archiveOnly
+        ? `Còn ${summary} giải nén từ file nén chưa tải lên xong. Các tệp này không chọn lại được từ máy: bấm Bỏ, rồi giải nén lại file nén; tệp nào đã lên rồi sẽ được báo trùng để bỏ qua.`
         : found?.denied
         ? `Trình duyệt chưa cho đọc lại thư mục nên còn ${summary} chưa tải tiếp. Bấm Tiếp tục, và chọn Cho phép nếu trình duyệt hỏi.`
         : noneKept
