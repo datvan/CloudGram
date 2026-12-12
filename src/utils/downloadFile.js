@@ -9,7 +9,12 @@ import {
 } from "../redux/actions/progressAction";
 import { Store } from "../redux/store";
 import { messagesOf } from "./splitPlan";
-import { downloadParts, encryptedRange, filePart } from "./transfer";
+import {
+    downloadIntegrity,
+    downloadParts,
+    encryptedRange,
+    filePart,
+} from "./transfer";
 import { lockArchiveTemp } from "../services/archive/archiveTemp.js";
 import { CHUNK } from "../services/fileCrypto";
 
@@ -169,7 +174,7 @@ async function cleanupOnError(disk, error) {
     }
 }
 
-async function ownedPlain(client, file, check, write, report) {
+async function ownedPlain(client, file, check, write, report, integrity) {
     const partSize = 512 * 1024;
     const chunks = [];
     for (let offset = 0; offset < file.size; offset += partSize) {
@@ -178,6 +183,10 @@ async function ownedPlain(client, file, check, write, report) {
         check();
         if (bytes.length !== Math.min(partSize, file.size - offset))
             throw new Error("archive_source_short_read");
+        if (integrity) {
+            await integrity.add(bytes, offset);
+            check();
+        }
         if (write) await write(bytes, offset);
         else chunks.push(bytes);
         check();
@@ -428,9 +437,16 @@ async function fetchSlices(
         let base = 0;
         for (const [i, file] of files.entries()) {
             const start = base;
+            const integrity = downloadIntegrity(
+                records[i],
+                file.size,
+                i + 1,
+                files.length,
+            );
             if (records[i].enc) {
                 const enc = records[i].enc;
-                if (!enc.size) await encryptedRange(client, file, enc, 0, -1);
+                if (!enc.size)
+                    await encryptedRange(client, file, enc, 0, -1, integrity);
                 for (let at = 0; at < enc.size; at += CHUNK) {
                     const bytes = await encryptedRange(
                         client,
@@ -438,6 +454,7 @@ async function fetchSlices(
                         enc,
                         at,
                         Math.min(enc.size - 1, at + CHUNK - 1),
+                        integrity,
                     );
                     if (owned) check();
                     await disk.write(bytes, start + at);
@@ -447,6 +464,11 @@ async function fetchSlices(
                             ((start + at + bytes.length) / total) * 100,
                         ),
                     );
+                }
+                if (integrity) {
+                    if (owned) check();
+                    await integrity.finish();
+                    if (owned) check();
                 }
                 base += enc.size;
                 continue;
@@ -464,7 +486,13 @@ async function fetchSlices(
                                 ((start + done) / total) * 100,
                             ),
                         ),
+                    integrity,
                 );
+                if (integrity) {
+                    check();
+                    await integrity.finish();
+                    check();
+                }
                 base += file.size;
                 continue;
             }
@@ -474,7 +502,9 @@ async function fetchSlices(
                         downloadProgress(id, ((start + done) / total) * 100),
                     ),
                 write: (bytes, position) => disk.write(bytes, start + position),
+                integrity,
             });
+            if (integrity) await integrity.finish();
             base += file.size;
         }
         if (owned) check();

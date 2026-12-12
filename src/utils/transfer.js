@@ -34,7 +34,7 @@ import {
 } from "../services/fileCrypto";
 import { decryptFileChunk } from "../services/decryptWorkers";
 import { SLICE_INTEGRITY } from "../config/features";
-import { ALG, hashPart, combineParts } from "./sliceIntegrity";
+import { ALG, hashPart, combineParts, compareSlices } from "./sliceIntegrity";
 
 const KB = 1024;
 const MB = 1024 * KB;
@@ -325,11 +325,66 @@ export async function uploadParts(client, file, options = {}) {
 const downloadTurns = turns(DOWNLOAD_DEFAULTS.inflight);
 const receivedMeter = rateMeter();
 
+// Only complete, aligned stored parts can be authenticated. Repeated blocks
+// occur when adjacent encrypted ranges overlap; hash each stored part once.
+export function downloadIntegrity(record, size, slice, total) {
+    if (!SLICE_INTEGRITY || !record?.partsHash || record.alg !== ALG)
+        return null;
+    const partSize = 512 * KB;
+    if (!Number.isSafeInteger(size) || size < 0) return null;
+    const hashes = new Array(Math.max(1, Math.ceil(size / partSize)));
+    let valid = true;
+    return {
+        async add(bytes, offset) {
+            if (
+                !valid ||
+                offset % partSize ||
+                offset < 0 ||
+                offset + bytes.length > size
+            ) {
+                valid = false;
+                return;
+            }
+            for (let at = 0; at < bytes.length; at += partSize) {
+                const index = (offset + at) / partSize;
+                const length = Math.min(partSize, size - offset - at);
+                if (bytes.length - at < length) {
+                    valid = false;
+                    return;
+                }
+                if (!hashes[index])
+                    hashes[index] = await hashPart(
+                        bytes.subarray(at, at + length),
+                    );
+            }
+        },
+        async finish() {
+            if (!size && valid) hashes[0] = await hashPart(new Uint8Array());
+            if (!valid || Array.from(hashes).some((hash) => !hash)) return;
+            const partsHash = await combineParts(hashes);
+            if (
+                !compareSlices(
+                    [{ ...record, size }],
+                    [{ index: 0, size, partsHash }],
+                ).ok
+            ) {
+                const error = new Error(
+                    `Slice ${slice} of ${total} is damaged (hash mismatch)`,
+                );
+                error.code = "SLICE_HASH_MISMATCH";
+                error.slice = slice;
+                error.total = total;
+                throw error;
+            }
+        },
+    };
+}
+
 /** Bytes a second arriving lately, all downloads together. */
 export const downloadRate = () => receivedMeter.rate();
 
 /** Read and authenticate whole encrypted chunks before returning a plaintext range. */
-export async function encryptedRange(client, file, enc, start, end) {
+export async function encryptedRange(client, file, enc, start, end, integrity) {
     if ((file.cipherSize ?? file.size) !== encryptedSize(enc.size))
         throw new Error("Encrypted file size mismatch");
     const range = enc.size
@@ -342,6 +397,10 @@ export async function encryptedRange(client, file, enc, start, end) {
             filePart(client, file, firstBlock + i, MB),
         ),
     );
+    if (integrity) {
+        for (const [i, block] of blocks.entries())
+            await integrity.add(block, (firstBlock + i) * MB);
+    }
     const cipher = new Uint8Array(blocks.reduce((n, b) => n + b.length, 0));
     let offset = 0;
     for (const block of blocks) {
@@ -424,7 +483,7 @@ export async function downloadParts(
     options = {},
 ) {
     const { partSize, inflight } = { ...DOWNLOAD_DEFAULTS, ...options };
-    const { onProgress, stats = newStats(), write } = options;
+    const { onProgress, stats = newStats(), write, integrity } = options;
     // the bench measures settings one at a time, outside the shared pool
     const pool = options.inflight ? null : downloadTurns;
     if (MB % partSize !== 0) throw new Error("Part size must divide 1 MB");
@@ -475,6 +534,7 @@ export async function downloadParts(
                 const expected = Math.min(partSize, size - index * partSize);
                 if (bytes.length !== expected)
                     throw new Error(`Part ${index} came back short`);
+                if (integrity) await integrity.add(bytes, index * partSize);
                 receivedMeter.add(bytes.length);
                 if (write) await write(bytes, index * partSize);
                 else out.set(bytes, index * partSize);
