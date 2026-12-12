@@ -1,3 +1,6 @@
+import { Api } from "telegram";
+import { downloadParts } from "../utils/transfer";
+import * as sliceIntegrity from "../utils/sliceIntegrity";
 import { SLICE_INTEGRITY } from "../config/features";
 import { encryptedSize } from "./fileCrypto";
 
@@ -35,6 +38,106 @@ export async function quickVerify(client, fileEntry, { signal } = {}) {
             });
         }
         return result(badSlices.length ? "damaged" : "quick-ok", badSlices);
+    } catch (error) {
+        return result(
+            "unknown",
+            [],
+            signal?.aborted
+                ? "aborted"
+                : (error?.message ?? "verification failed"),
+        );
+    }
+}
+
+export async function deepVerify(
+    client,
+    fileEntry,
+    { signal, onProgress } = {},
+) {
+    const { ALG, hashPart, combineParts, compareSlices } = sliceIntegrity;
+    const hashes = [];
+    let backfill = false;
+    const result = (state, badSlices = [], reason) => ({
+        state,
+        badSlices,
+        checkedAt: Date.now(),
+        level: "deep",
+        hashes,
+        backfill,
+        ...(reason ? { reason } : {}),
+    });
+    if (!SLICE_INTEGRITY) return result("unknown", [], "skipped");
+    const parts = Array.isArray(fileEntry?.parts)
+        ? fileEntry.parts
+        : fileEntry?.file_id != null && fileEntry?.size != null
+          ? [{ ...fileEntry, id: fileEntry.file_id }]
+          : [];
+    if (!parts.length) return result("unknown", [], "no slices");
+    const stored = parts.map((part) => ({
+        ...part,
+        size: part.enc ? encryptedSize(part.size) : part.size,
+    }));
+    const total = stored.reduce((sum, part) => sum + part.size, 0);
+    let done = 0;
+    const observed = [];
+    const checkAbort = () => {
+        if (signal?.aborted) throw new Error("aborted");
+    };
+    try {
+        for (const [index, part] of stored.entries()) {
+            checkAbort();
+            const messages = await client.getMessages("me", { ids: [part.id] });
+            checkAbort();
+            const doc = messages.find((message) => message?.id === part.id)
+                ?.media?.document;
+            const size = Number(doc?.size?.value ?? doc?.size);
+            if (!doc || size !== part.size) {
+                observed.push({ index, size: doc ? size : -1 });
+                continue;
+            }
+            const partHashes = [];
+            await downloadParts(
+                client,
+                {
+                    location: new Api.InputDocumentFileLocation({
+                        id: doc.id,
+                        accessHash: doc.accessHash,
+                        fileReference: doc.fileReference,
+                        thumbSize: "",
+                    }),
+                    dcId: doc.dcId,
+                    size,
+                },
+                {
+                    partSize: 512 * 1024,
+                    inflight: 1,
+                    write: async (bytes, offset) => {
+                        checkAbort();
+                        for (let at = 0; at < bytes.length; at += 512 * 1024) {
+                            partHashes[(offset + at) / (512 * 1024)] =
+                                await hashPart(
+                                    bytes.subarray(at, at + 512 * 1024),
+                                );
+                            checkAbort();
+                        }
+                        done += bytes.length;
+                        onProgress?.(total ? done / total : 1, index + 1);
+                        checkAbort();
+                    },
+                },
+            );
+            checkAbort();
+            const partsHash = await combineParts(partHashes);
+            checkAbort();
+            hashes.push({ partsHash, alg: ALG });
+            if (!part.partsHash) backfill = true;
+            observed.push({ index, size, partsHash });
+        }
+        const comparison = compareSlices(stored, observed);
+        return result(
+            comparison.ok ? "deep-ok" : "damaged",
+            comparison.badSlices,
+        );
     } catch (error) {
         return result(
             "unknown",
