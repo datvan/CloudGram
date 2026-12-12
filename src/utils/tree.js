@@ -5,6 +5,7 @@
  * all, so undefined and null both mean "at the root" throughout.
  */
 import { messagesOf } from "./splitPlan.js";
+import { parityMessageIdsOf } from "./recoveryIds.js";
 
 const parentOf = (record) => record.parent ?? undefined;
 
@@ -99,5 +100,8 @@ export function recordIdsOf({ folders, files }) {
  * still uploading has none yet.
  */
 export function messageIdsOf({ files }) {
-    return files.flatMap(messagesOf);
+    return files.flatMap((file) => [
+        ...messagesOf(file),
+        ...parityMessageIdsOf(file),
+    ]);
 }

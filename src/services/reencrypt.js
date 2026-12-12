@@ -1,4 +1,5 @@
 import { messagesOf } from "../utils/splitPlan.js";
+import { allMessageIdsOf, parityMessageIdsOf } from "../utils/recoveryIds.js";
 
 /** Old messages still referenced by another file must remain on Telegram. */
 export function unsharedMessages(
@@ -9,6 +10,7 @@ export function unsharedMessages(
 ) {
     const idsOf = (item) => [
         ...messagesOf(item),
+        ...parityMessageIdsOf(item),
         ...(includeMedia
             ? [
                   item.thumbnail,
@@ -25,7 +27,7 @@ export function unsharedMessages(
                     !other.deleted &&
                     sameTelegram(other),
             )
-            .flatMap(idsOf),
+            .flatMap(allMessageIdsOf),
     );
     return [...new Set(idsOf(record))].filter((id) => !referenced.has(id));
 }
@@ -218,6 +220,7 @@ export async function replaceRecord(
             }),
             file_id: uploaded.message.id,
             integrity: undefined,
+            parity: undefined,
         };
         if (!changes.parts) changes.parts = undefined;
         if (!changes.enc) changes.enc = undefined;
@@ -247,6 +250,7 @@ export async function replaceRecord(
                 file_id: null,
                 parts: null,
                 integrity: null,
+                parity: null,
                 enc: null,
                 ...(thumbnail && { thumbnailBlob: null }),
             }))
@@ -303,6 +307,7 @@ export async function replaceRecord(
             current && sameTelegram(current)
                 ? [
                       ...messagesOf(current),
+                      ...parityMessageIdsOf(current),
                       ...(deleteOriginalMedia
                           ? [
                                 current.thumbnail,
@@ -341,12 +346,7 @@ export async function replaceRecord(
                             (other) =>
                                 other.id !== record.id &&
                                 !other.deleted &&
-                                [
-                                    other.thumbnail,
-                                    other.thumbnailBlob?.message,
-                                    other.storyboard?.message,
-                                    ...messagesOf(other),
-                                ].includes(id),
+                                allMessageIdsOf(other).includes(id),
                         ))),
         );
         if (ids.length) await api.deleteMessages(source, ids);
