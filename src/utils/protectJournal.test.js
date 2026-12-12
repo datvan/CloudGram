@@ -1,0 +1,111 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createProtectJournal } from "../services/protectJournal.js";
+
+function memoryStore() {
+    const rows = new Map();
+    const keyOf = (owner, id) => JSON.stringify([owner, id]);
+    return {
+        get: async (owner, id) => structuredClone(rows.get(keyOf(owner, id))),
+        list: async () => structuredClone([...rows.values()]),
+        compareAndSet: async (owner, id, expected, row) => {
+            const key = keyOf(owner, id);
+            if ((rows.get(key)?.revision ?? null) !== expected) return false;
+            rows.set(key, structuredClone(row));
+            return true;
+        },
+    };
+}
+const vaultKey = () =>
+    crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
+        "encrypt",
+        "decrypt",
+    ]);
+const job = (jobId) => ({
+    jobId,
+    fileId: "file",
+    kind: "protect",
+    uuid: "uuid",
+    k: 2,
+    m: 1,
+    plannedShards: [{ ordinal: 0, kind: "parity", size: 10 }],
+});
+const sent = (ordinal, id) => ({ ordinal, kind: "parity", id, size: 10 });
+
+test("state machine, idempotency, orphan listing and restart", async () => {
+    const store = memoryStore();
+    const key = await vaultKey();
+    let journal = createProtectJournal({ owner: "alice", key, store });
+    await journal.startJob(job("active"));
+    await journal.markSent("active", sent(0, 10));
+    await journal.markSent("active", sent(0, 10));
+    await assert.rejects(
+        journal.markSent("active", sent(0, 11)),
+        /Conflicting/,
+    );
+    await journal.markIndexSent("active", { id: 12, hash: "hash" });
+    await journal.startJob(job("abandoned"));
+    await journal.markSent("abandoned", sent(0, 20));
+    await journal.abandon("abandoned");
+    await journal.startJob(job("committed"));
+    await journal.markSent("committed", sent(0, 30));
+    await journal.markCommitted("committed", {
+        recordUpdatedAt: 42,
+        swaps: [{ fileIds: ["file"], oldId: 1, newId: 30 }],
+    });
+    journal = createProtectJournal({ owner: "alice", key, store });
+    assert.deepEqual((await journal.getJob("active")).sent, [sent(0, 10)]);
+    assert.deepEqual(await journal.listOrphans(), [10, 12, 20]);
+    assert.equal(
+        (await journal.getJob("committed")).state,
+        "committed-unconfirmed",
+    );
+    assert.equal((await journal.confirm("committed")).state, "done");
+    assert.deepEqual(
+        (await journal.listOpen()).map((item) => item.jobId),
+        ["active", "abandoned"],
+    );
+    assert.deepEqual(await journal.listOrphans(), [10, 12, 20]);
+    const rows = await store.list();
+    assert.equal(JSON.stringify(rows).includes('"fileId"'), false);
+});
+
+test("owner isolation and illegal transitions", async () => {
+    const store = memoryStore();
+    const key = await vaultKey();
+    const alice = createProtectJournal({ owner: "alice", key, store });
+    const bob = createProtectJournal({ owner: "bob", key, store });
+    await alice.startJob(job("same"));
+    assert.equal(await bob.getJob("same"), null);
+    assert.deepEqual(await bob.listOpen(), []);
+    assert.deepEqual(await bob.listOrphans(), []);
+    await bob.startJob(job("same"));
+    await assert.rejects(alice.startJob(job("same")), /exists/);
+    await assert.rejects(alice.confirm("same"), /not committed/);
+    await assert.rejects(alice.markSent("missing", sent(0, 1)), /not started/);
+    await alice.abandon("same");
+    await assert.rejects(alice.markSent("same", sent(0, 1)), /not started/);
+    await assert.rejects(alice.markIndexSent("same", { id: 1 }), /not started/);
+    await assert.rejects(
+        alice.markCommitted("same", { swaps: [] }),
+        /not started/,
+    );
+    await assert.rejects(alice.abandon("same"), /not started/);
+    await bob.markCommitted("same", { swaps: [] });
+    await assert.rejects(bob.abandon("same"), /not started/);
+    await bob.confirm("same");
+    await assert.rejects(bob.confirm("same"), /not committed/);
+});
+
+test("concurrent writes keep every sent id", async () => {
+    const store = memoryStore();
+    const key = await vaultKey();
+    const a = createProtectJournal({ owner: "alice", key, store });
+    const b = createProtectJournal({ owner: "alice", key, store });
+    await a.startJob(job("job"));
+    await Promise.all([
+        a.markSent("job", sent(0, 1)),
+        b.markSent("job", sent(1, 2)),
+    ]);
+    assert.deepEqual(new Set(await a.listOrphans()), new Set([1, 2]));
+});
