@@ -109,3 +109,56 @@ test("concurrent writes keep every sent id", async () => {
     ]);
     assert.deepEqual(new Set(await a.listOrphans()), new Set([1, 2]));
 });
+
+test("committed baseline and parity survive restart; absent fields remain undefined", async () => {
+    const store = memoryStore();
+    const key = await vaultKey();
+    let journal = createProtectJournal({ owner: "alice", key, store });
+    const startedParts = [
+        { id: 1, size: 0 },
+        { id: 2, size: 10 },
+    ];
+    const parity = { parts: [{ id: 30, size: 10 }], indexId: 40 };
+    await journal.startJob(job("with"));
+    await journal.markCommitted("with", { swaps: [], startedParts, parity });
+    await journal.startJob(job("without"));
+    await journal.markCommitted("without", { swaps: [] });
+    journal = createProtectJournal({ owner: "alice", key, store });
+    const saved = await journal.getJob("with");
+    assert.deepEqual(saved.startedParts, startedParts);
+    assert.deepEqual(saved.parity, parity);
+    const open = await journal.listOpen();
+    assert.deepEqual(
+        open.find((item) => item.jobId === "with"),
+        saved,
+    );
+    assert.equal((await journal.getJob("without")).startedParts, undefined);
+    assert.equal((await journal.getJob("without")).parity, undefined);
+});
+
+test("invalid startedParts are rejected without committing", async () => {
+    const journal = createProtectJournal({
+        owner: "alice",
+        key: await vaultKey(),
+        store: memoryStore(),
+    });
+    await journal.startJob(job("invalid"));
+    for (const startedParts of [
+        null,
+        {},
+        [null],
+        Array(1),
+        [[]],
+        [{ id: 0, size: 0 }],
+        [{ id: 1.5, size: 0 }],
+        [{ id: 1, size: -1 }],
+        [{ id: 1, size: 0.5 }],
+        [{ id: 1 }],
+    ]) {
+        await assert.rejects(
+            journal.markCommitted("invalid", { swaps: [], startedParts }),
+            { message: "Invalid startedParts" },
+        );
+        assert.equal((await journal.getJob("invalid")).state, "started");
+    }
+});

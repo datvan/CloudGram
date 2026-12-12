@@ -168,13 +168,33 @@ export function createProtectJournal({
                     throw new Error("Conflicting index message");
                 return { ...job, indexId: index.id, indexHash: index.hash };
             }),
-        markCommitted: (id, { recordUpdatedAt, swaps }) =>
-            update(id, (job) => ({
-                ...started(job),
-                recordUpdatedAt,
-                swaps,
-                state: "committed-unconfirmed",
-            })),
+        markCommitted: (id, { recordUpdatedAt, swaps, startedParts, parity }) =>
+            update(id, (job) => {
+                started(job);
+                if (
+                    startedParts !== undefined &&
+                    (!Array.isArray(startedParts) ||
+                        !Array.from(startedParts).every(
+                            (part) =>
+                                part &&
+                                typeof part === "object" &&
+                                !Array.isArray(part) &&
+                                Number.isInteger(part.id) &&
+                                part.id > 0 &&
+                                Number.isInteger(part.size) &&
+                                part.size >= 0,
+                        ))
+                )
+                    throw new Error("Invalid startedParts");
+                return {
+                    ...job,
+                    recordUpdatedAt,
+                    swaps,
+                    startedParts,
+                    ...(job.kind === "protect" ? { parity } : {}),
+                    state: "committed-unconfirmed",
+                };
+            }),
         confirm: (id) =>
             update(id, (job) => {
                 if (!job || job.state !== "committed-unconfirmed")

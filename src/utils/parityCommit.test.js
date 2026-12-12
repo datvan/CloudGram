@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createParityCommit } from "../services/parityCommit.js";
+import { createProtectJournal } from "../services/protectJournal.js";
 
 const parity = () => ({
     v: 1,
@@ -223,6 +224,65 @@ test("reconcile refuses stale records when journal lacks original parts", () => 
                 swaps: [{ fileIds: ["a"], oldId: 1, newId: 11 }],
             },
             snapshot: { records: t.records },
+        }),
+        { state: "conflict", recordIds: ["a"] },
+    );
+});
+
+test("reconcile uses baseline persisted by the real journal", async () => {
+    const rows = new Map();
+    const store = {
+        get: async (owner, id) =>
+            structuredClone(rows.get(JSON.stringify([owner, id]))),
+        list: async () => structuredClone([...rows.values()]),
+        compareAndSet: async (owner, id, expected, row) => {
+            const key = JSON.stringify([owner, id]);
+            if ((rows.get(key)?.revision ?? null) !== expected) return false;
+            rows.set(key, structuredClone(row));
+            return true;
+        },
+    };
+    const key = await crypto.subtle.generateKey(
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"],
+    );
+    const journal = createProtectJournal({ owner: "alice", key, store });
+    await journal.startJob({
+        jobId: "recover",
+        fileId: "a",
+        kind: "recover",
+        plannedShards: [],
+    });
+    await journal.markSent("recover", {
+        ordinal: 0,
+        kind: "data",
+        id: 11,
+        size: 10,
+    });
+    await journal.markCommitted("recover", {
+        startedParts,
+        swaps: [{ fileIds: ["a"], oldId: 1, newId: 11 }],
+    });
+    const job = await journal.getJob("recover");
+    const t = tree([file("a")]);
+    assert.deepEqual(t.reconcile({ job, snapshot: { records: [file("a")] } }), {
+        state: "reapply",
+        recordIds: ["a"],
+    });
+    assert.deepEqual(
+        t.reconcile({
+            job,
+            snapshot: {
+                records: [
+                    file("a", {
+                        parts: [
+                            { id: 1, size: 10 },
+                            { id: 9, size: 8 },
+                        ],
+                    }),
+                ],
+            },
         }),
         { state: "conflict", recordIds: ["a"] },
     );
