@@ -13,6 +13,7 @@ import {
     flush,
     getRecord,
     trash,
+    update,
 } from "../services/drive";
 import { getClient, isOnline, onClientChange } from "../services/telegram";
 import {
@@ -26,7 +27,8 @@ import {
 } from "../services/uploadLog";
 import { hashBlob } from "../services/fileHash.js";
 import { UPLOAD_OWNER } from "../config/security";
-import { FILE_ENCRYPTION } from "../config/features";
+import { FILE_ENCRYPTION, SLICE_INTEGRITY } from "../config/features";
+import { quickVerify } from "../services/verifySlices";
 import { Store } from "../redux/store";
 import {
     batchProgress,
@@ -768,6 +770,12 @@ async function run(job, release) {
     // failure here is also not offered as a retry, for the same reason.
     try {
         const outcome = await settle(id, result, job.replaces, job);
+        if (
+            outcome === "stored" &&
+            SLICE_INTEGRITY &&
+            result.changes?.parts?.length > 1
+        )
+            verifyUploadedSlices(client, id, result.changes.parts, job.scope);
         if (job.tracked) job.tracked.outcome = outcome ?? "save-failed";
         if (job.scope !== uploadScope() || !owns(job)) return forget(job);
         // while the file is still at hand, for the player's seek bar
@@ -788,6 +796,49 @@ async function run(job, release) {
             errorProgress(id, error?.message ?? "Could not save the file id"),
         );
     }
+}
+
+function verifyUploadedSlices(client, id, parts, scope) {
+    void Promise.resolve()
+        .then(() => {
+            if (!scope || scope !== uploadScope()) return;
+            const signal = uploadScopeSignal(scope);
+            return quickVerify(client, { parts }, { signal }).then((result) => ({
+                result,
+                signal,
+            }));
+        })
+        .then((verified) => {
+            if (!verified) return;
+            const { result, signal } = verified;
+            if (
+                signal.aborted ||
+                scope !== uploadScope() ||
+                result.state === "unknown"
+            )
+                return;
+            const record = getRecord(id);
+            if (
+                !record ||
+                record.parts?.length !== parts.length ||
+                record.parts.some(
+                    (part, index) =>
+                        part.id !== parts[index].id ||
+                        part.size !== parts[index].size,
+                )
+            )
+                return;
+            const { state, checkedAt, level, badSlices } = result;
+            update(id, {
+                integrity: {
+                    state,
+                    checkedAt,
+                    level,
+                    ...(badSlices.length ? { badSlices } : {}),
+                },
+            });
+        })
+        .catch(() => {});
 }
 
 /**
