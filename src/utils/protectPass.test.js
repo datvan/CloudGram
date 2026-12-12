@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import process from "node:process";
+import { setImmediate } from "node:timers";
 import { createMemoryDocumentStore } from "./testing/memoryDocumentStore.js";
 import { createMemorySink } from "./testing/memorySink.js";
 import { createParityCoder } from "../services/parityWorker.js";
@@ -73,12 +75,15 @@ for (const m of [1, 2])
         f.store.readPart = async (...args) => {
             outstanding++;
             peak = Math.max(peak, outstanding);
-            return read(...args);
+            try {
+                return await read(...args);
+            } finally {
+                outstanding--;
+            }
         };
         const trackedCoder = {
             async encode(column, level) {
                 const parity = await coder.encode(column, level);
-                outstanding = 0;
                 return parity;
             },
         };
@@ -207,4 +212,137 @@ test("readback hashes and all preflight and store errors", async () => {
     }
     const disabled = await load(false);
     await assert.rejects(disabled.runProtectPass(f.args), { code: "DISABLED" });
+});
+
+function windowFixture({ fail = false, controller } = {}) {
+    const sizes = [41 * PART + 17, 40 * PART + 5, 39 * PART + 79];
+    const parts = sizes.map((size, i) => ({ id: i + 1, size }));
+    let outstanding = 0,
+        peak = 0,
+        processed = 0,
+        maxBuffered = 0;
+    let failed = false,
+        readsAfterStop = 0,
+        discards = 0;
+    const seenSignals = [];
+    const sink = createMemorySink();
+    const store = {
+        async getDocuments() {
+            return parts;
+        },
+        async readPart(id, p, { signal }) {
+            if (failed || signal?.aborted) readsAfterStop++;
+            seenSignals.push(signal);
+            outstanding++;
+            peak = Math.max(peak, outstanding);
+            maxBuffered = Math.max(maxBuffered, p - processed + 1);
+            try {
+                await new Promise((resolve) =>
+                    setTimeout(resolve, (6 - (p % 6)) % 6),
+                );
+                if (fail && p === 17) {
+                    failed = true;
+                    throw new Error(`read failure ${id}`);
+                }
+                const length = Math.min(PART, sizes[id - 1] - p * PART);
+                return new Uint8Array(length).fill((p * 7 + id) % 256);
+            } finally {
+                outstanding--;
+            }
+        },
+    };
+    return {
+        args: {
+            record: { parts },
+            store,
+            coder,
+            m: 1,
+            uuid,
+            signal: controller?.signal,
+            estimateFreeBytes: async () => Infinity,
+            openSink(name) {
+                const target = sink.open(name);
+                const discard = target.discard;
+                target.discard = async () => {
+                    discards++;
+                    await discard();
+                };
+                return target;
+            },
+            onProgress() {
+                processed++;
+                if (controller && processed === 5) controller.abort();
+            },
+        },
+        stats: () => ({
+            peak,
+            maxBuffered,
+            readsAfterStop,
+            discards,
+            outstanding,
+            seenSignals,
+        }),
+        sink,
+    };
+}
+
+test("read-ahead preserves bytes and hashes under reversed completion and stays bounded", async () => {
+    let reference;
+    for (const readAhead of [1, 6, 16]) {
+        const f = windowFixture();
+        const result = await runProtectPass({ ...f.args, readAhead });
+        const parity = [];
+        for (let p = 0; p * PART < result.shardSize; p++)
+            parity.push(await result.parityFiles[0].readPart(p));
+        const output = {
+            ...result,
+            parityFiles: result.parityFiles.map(({ ordinal, size }) => ({
+                ordinal,
+                size,
+            })),
+            parity,
+        };
+        if (reference) assert.deepEqual(output, reference);
+        else reference = output;
+        const { peak, maxBuffered } = f.stats();
+        assert.ok(peak <= readAhead * 3, `peak ${peak}`);
+        assert.ok(maxBuffered <= readAhead + 1, `buffered ${maxBuffered}`);
+    }
+});
+
+test("read failure drains window and discards sinks without unhandled rejection", async () => {
+    const f = windowFixture({ fail: true });
+    const unhandled = [];
+    const listener = (error) => unhandled.push(error);
+    process.on("unhandledRejection", listener);
+    try {
+        await assert.rejects(
+            runProtectPass({ ...f.args, readAhead: 6 }),
+            /read failure 1/,
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual(unhandled, []);
+        assert.equal(f.stats().outstanding, 0);
+        assert.equal(f.stats().readsAfterStop, 0);
+        assert.equal(f.stats().discards, 1);
+        assert.equal(f.sink.list().length, 0);
+    } finally {
+        process.off("unhandledRejection", listener);
+    }
+});
+
+test("abort stops new reads and discards sinks", async () => {
+    const controller = new AbortController();
+    const f = windowFixture({ controller });
+    await assert.rejects(runProtectPass({ ...f.args, readAhead: 6 }), {
+        name: "AbortError",
+    });
+    const stats = f.stats();
+    assert.equal(stats.readsAfterStop, 0);
+    assert.equal(stats.outstanding, 0);
+    assert.ok(
+        stats.seenSignals.every((signal) => signal === controller.signal),
+    );
+    assert.equal(stats.discards, 1);
+    assert.equal(f.sink.list().length, 0);
 });

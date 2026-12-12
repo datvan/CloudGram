@@ -25,11 +25,13 @@ export async function runProtectPass({
     onProgress,
     estimateFreeBytes,
     uuid,
+    readAhead = 6,
 }) {
     const checkAbort = () => {
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     };
     const sinks = [];
+    const pending = [];
     try {
         checkAbort();
         if (!SLICE_INTEGRITY || !PARITY) throw new ProtectError("DISABLED");
@@ -63,15 +65,49 @@ export async function runProtectPass({
         }
         const hashes = Array.from({ length: k + m }, () => []);
         const nParts = Math.ceil(shardSize / PART);
+        const windowSize = Number.isFinite(readAhead)
+            ? Math.max(1, Math.min(16, Math.floor(readAhead)))
+            : 6;
+        let next = 0;
+        let readFailed = false;
+        const fillWindow = () => {
+            // At most readAhead * (k + m) 512 KiB parts outstanding,
+            // plus the column being processed.
+            while (
+                next < nParts &&
+                pending.length < windowSize &&
+                !readFailed
+            ) {
+                checkAbort();
+                const p = next++;
+                pending.push(
+                    Promise.allSettled(
+                        parts.map((part, i) =>
+                            !readFailed &&
+                            !signal?.aborted &&
+                            p * PART < sizes[i]
+                                ? (async () => {
+                                      try {
+                                          return await store.readPart(
+                                              part.id,
+                                              p,
+                                              { signal },
+                                          );
+                                      } catch (error) {
+                                          readFailed = true;
+                                          throw error;
+                                      }
+                                  })()
+                                : new Uint8Array(),
+                        ),
+                    ),
+                );
+            }
+        };
+        fillWindow();
         for (let p = 0; p < nParts; p++) {
             checkAbort();
-            const results = await Promise.allSettled(
-                parts.map((part, i) =>
-                    p * PART < sizes[i]
-                        ? store.readPart(part.id, p, { signal })
-                        : new Uint8Array(),
-                ),
-            );
+            const results = await pending.shift();
             checkAbort();
             const failed = results.find(
                 (result) => result.status === "rejected",
@@ -101,6 +137,7 @@ export async function runProtectPass({
             }
             onProgress?.((p + 1) / nParts);
             checkAbort();
+            fillWindow();
         }
         const shards = [];
         const dataHashSource = [];
@@ -154,6 +191,7 @@ export async function runProtectPass({
             dataHashSource,
         };
     } catch (error) {
+        await Promise.allSettled(pending);
         await Promise.allSettled(sinks.map((sink) => sink.discard()));
         if (signal?.aborted) checkAbort();
         if (error?.code === "OFFLINE" || error?.code === "MISSING")
