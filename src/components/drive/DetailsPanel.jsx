@@ -8,6 +8,8 @@ import { kindLabel } from "./fileTypes";
 import { FileIcon } from "./FileIcon";
 import EncryptionBadge from "./EncryptionBadge";
 import LabelChips from "./LabelChips";
+import IntegrityRow from "./IntegrityRow";
+import { SLICE_INTEGRITY } from "../../config/features";
 import { useDrive } from "../../services/drive";
 import { formatDateTime, formatSize } from "../../utils/format";
 import { childrenOf, pathTo } from "../../utils/tree";
@@ -175,6 +177,9 @@ export default function DetailsPanel({ items, folderName, onClose }) {
                                         : "Chưa tải lên xong"
                                 }
                             />
+                        )}
+                        {SLICE_INTEGRITY && single.type === "file" && single.parts?.length > 1 && (
+                            <IntegrityRow key={single.id} record={single} />
                         )}
                     </>
                 )}

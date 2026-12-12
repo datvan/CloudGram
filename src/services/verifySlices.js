@@ -73,6 +73,7 @@ export async function deepVerify(
           ? [{ ...fileEntry, id: fileEntry.file_id }]
           : [];
     if (!parts.length) return result("unknown", [], "no slices");
+    hashes.length = parts.length;
     const stored = parts.map((part) => ({
         ...part,
         size: part.enc ? encryptedSize(part.size) : part.size,
@@ -129,7 +130,7 @@ export async function deepVerify(
             checkAbort();
             const partsHash = await combineParts(partHashes);
             checkAbort();
-            hashes.push({ partsHash, alg: ALG });
+            hashes[index] = { partsHash, alg: ALG };
             if (!part.partsHash) backfill = true;
             observed.push({ index, size, partsHash });
         }

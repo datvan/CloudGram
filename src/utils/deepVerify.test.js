@@ -129,6 +129,16 @@ test("old records backfill and out-of-order arrival preserves hashes", async () 
     assert.equal((await deepVerify(client, {})).reason, "no slices");
 });
 
+test("missing slice keeps later hashes at their original index", async () => {
+    const { deepVerify, parts, client } = await setup();
+    client.bytes.delete(1);
+    const result = await deepVerify(client, { parts });
+    assert.equal(result.state, "damaged");
+    assert.equal(result.hashes.length, 2);
+    assert.equal(result.hashes[0], undefined);
+    assert.equal(result.hashes[1].partsHash, parts[1].partsHash);
+});
+
 test("network failure, abort and disabled flag return unknown", async () => {
     const { deepVerify, parts, client, downloads } = await setup();
     client.fail = true;
