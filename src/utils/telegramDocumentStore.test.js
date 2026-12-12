@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { DocumentStoreError, PART } from "../services/documentStore.js";
+import { webcrypto } from "node:crypto";
+globalThis.crypto ??= webcrypto;
 
 const source = (
     await readFile(
@@ -11,11 +13,15 @@ const source = (
 )
     .replace(
         'import { Api } from "telegram";',
-        "const Api = { InputDocumentFileLocation: class { constructor(value) { Object.assign(this, value); } } };",
+        "const Attribute = class { constructor(value) { Object.assign(this, value); } }; const Api = { InputDocumentFileLocation: Attribute, DocumentAttributeFilename: Attribute };",
     )
     .replace(
-        'import { pooledFilePart } from "../utils/transfer.js";',
-        'const pooledFilePart = () => { throw new Error("unexpected default"); };',
+        'import { pooledFilePart, uploadParts, turns } from "../utils/transfer.js";',
+        'const pooledFilePart = () => { throw new Error("unexpected default"); }; const uploadParts = pooledFilePart; const turns = () => ({ take: async () => {}, give: () => {} });',
+    )
+    .replace(
+        '"../utils/sliceIntegrity.js"',
+        `"${new URL("./sliceIntegrity.js", import.meta.url).href}"`,
     )
     .replace(
         '"./documentStore.js"',
@@ -101,10 +107,6 @@ test("read-side conformance for seeded documents", async () => {
         assert.deepEqual(await f.store.getDocuments([id + 1]), [null]);
         await assert.rejects(f.store.readPart(id + 1, 0), { code: "MISSING" });
     }
-    await assert.rejects(f.store.uploadDocument({}), {
-        code: "NETWORK",
-        message: "not implemented",
-    });
 });
 
 test("batching preserves order, nulls, names and captions", async () => {
@@ -206,4 +208,206 @@ test("delete uses revoke and skips empty lists", async () => {
     assert.deepEqual(f.calls, []);
     await f.store.deleteMessages([3, 4]);
     assert.deepEqual(f.calls, [["delete", "me", [3, 4], { revoke: true }]]);
+});
+
+test("upload conformance, metadata, progress and part alignment", async () => {
+    const f = fixture();
+    const bytes = Uint8Array.from({ length: PART * 2 + 19 }, (_, i) => i % 251);
+    let sent;
+    const progress = () => {};
+    f.deps.uploadParts = async (_client, file, options) => {
+        assert.equal(options.onProgress, progress);
+        assert.throws(() => file.slice(1, 2), { code: "RANGE" });
+        assert.throws(() => file.slice(0, file.size + 1), { code: "RANGE" });
+        const chunks = [];
+        for (let i = 0; i < bytes.length; i += PART)
+            chunks.push(
+                new Uint8Array(
+                    await file
+                        .slice(i, Math.min(i + PART, file.size))
+                        .arrayBuffer(),
+                ),
+            );
+        assert.deepEqual(
+            chunks.flatMap((chunk) => [...chunk]),
+            [...bytes],
+        );
+        return { name: file.name };
+    };
+    f.deps.sendFile = async (_client, options) => {
+        sent = options;
+        f.seed(42, bytes, options.attributes[0].fileName, options.caption);
+        return f.messages.get(42).message;
+    };
+    const store = createTelegramDocumentStore(f);
+    const result = await store.uploadDocument({
+        name: "recovery.bin",
+        caption: "marker",
+        mime: "application/test",
+        size: bytes.length,
+        readPart: async (i) => bytes.slice(i * PART, (i + 1) * PART),
+        onProgress: progress,
+    });
+    assert.equal(result.id, 42);
+    assert.equal(result.size, bytes.length);
+    assert.equal(result.alg, "sha256-parts-512k");
+    assert.match(result.partsHash, /^[0-9a-f]{64}$/);
+    assert.equal(sent.forceDocument, true);
+    assert.equal(sent.mimeType, "application/test");
+    assert.equal(sent.caption, "marker");
+    assert.equal(sent.attributes[0].fileName, "recovery.bin");
+    assert.equal("thumb" in sent, false);
+    assert.deepEqual(await store.getDocuments([42]), [
+        { id: 42, size: bytes.length, name: "recovery.bin", caption: "marker" },
+    ]);
+    for (let i = 0; i * PART < bytes.length; i++)
+        assert.deepEqual(
+            await store.readPart(42, i),
+            bytes.slice(i * PART, (i + 1) * PART),
+        );
+});
+
+test("proxy batches parts and retries overwrite hashes", async () => {
+    const f = fixture();
+    const bytes = Uint8Array.from({ length: PART * 8 }, (_, i) => i % 251);
+    const counts = Array(10).fill(0);
+    const { hashPart, combineParts } = await import("./sliceIntegrity.js");
+    f.deps.hashPart = async (part) => {
+        counts[part[0]]++;
+        return hashPart(part);
+    };
+    f.deps.uploadParts = async (_client, file) => {
+        const batch = new Uint8Array(
+            await file.slice(0, bytes.length).arrayBuffer(),
+        );
+        assert.deepEqual(batch, bytes);
+        assert.deepEqual(counts, [...Array(8).fill(1), 0, 0]);
+        await file.slice(0, PART).arrayBuffer();
+        return {};
+    };
+    f.deps.sendFile = async (_client, options) => {
+        assert.equal(options.mimeType, "application/octet-stream");
+        return { id: 1, media: { document: { size: bytes.length } } };
+    };
+    const source = Array.from({ length: 8 }, (_, i) =>
+        new Uint8Array(PART).fill(i),
+    );
+    bytes.set(source[0], 0);
+    for (let i = 1; i < 8; i++) bytes.set(source[i], i * PART);
+    const replacement = new Uint8Array(PART).fill(9);
+    let first = true;
+    const store = createTelegramDocumentStore(f);
+    const result = await store.uploadDocument({
+        name: "p",
+        size: bytes.length,
+        readPart: async (i) => {
+            if (i === 0 && !first) return replacement;
+            if (i === 0) first = false;
+            return source[i];
+        },
+    });
+    assert.deepEqual(counts.slice(0, 8), Array(8).fill(1));
+    assert.equal(counts[9], 1);
+    source[0] = replacement;
+    assert.equal(
+        result.partsHash,
+        await combineParts(await Promise.all(source.map(hashPart))),
+    );
+});
+
+test("upload rejects empty, short, missing and mismatched parts before send", async () => {
+    const f = fixture();
+    let sends = 0,
+        uploads = 0;
+    f.deps.sendFile = async () => {
+        sends++;
+    };
+    f.deps.uploadParts = async () => {
+        uploads++;
+        return {};
+    };
+    let store = createTelegramDocumentStore(f);
+    await assert.rejects(store.uploadDocument({ size: 0 }), {
+        code: "RANGE",
+        message: "empty documents are not supported",
+    });
+    assert.equal(uploads, 0);
+    await assert.rejects(store.uploadDocument({ size: 1 }), {
+        code: "NETWORK",
+    });
+    f.deps.uploadParts = async (_c, file) => {
+        await file.slice(0, 2).arrayBuffer();
+        return {};
+    };
+    store = createTelegramDocumentStore(f);
+    await assert.rejects(
+        store.uploadDocument({
+            size: 2,
+            readPart: async () => new Uint8Array(1),
+        }),
+        { code: "NETWORK" },
+    );
+    f.deps.uploadParts = async (_c, file) => {
+        await file.slice(0, 1).arrayBuffer();
+        return { partsHash: "wrong" };
+    };
+    store = createTelegramDocumentStore(f);
+    await assert.rejects(
+        store.uploadDocument({
+            size: 1,
+            readPart: async () => new Uint8Array(1),
+        }),
+        { code: "NETWORK", message: "hash mismatch between upload and source" },
+    );
+    assert.equal(sends, 0);
+});
+
+test("upload maps flood, abort and uncertain sends", async () => {
+    const f = fixture();
+    const args = { size: 1, readPart: async () => new Uint8Array(1) };
+    f.deps.uploadParts = async () => {
+        throw Object.assign(new Error("flood"), { seconds: 9 });
+    };
+    let store = createTelegramDocumentStore(f);
+    await assert.rejects(store.uploadDocument(args), {
+        code: "FLOOD",
+        seconds: 9,
+    });
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+        store.uploadDocument({ ...args, signal: controller.signal }),
+        { code: "ABORTED" },
+    );
+    f.deps.uploadParts = async (_c, file) => {
+        await file.slice(0, 1).arrayBuffer();
+        return {};
+    };
+    f.deps.sendFile = async () => {
+        throw new Error("lost response");
+    };
+    store = createTelegramDocumentStore(f);
+    await assert.rejects(store.uploadDocument(args), {
+        code: "NETWORK",
+        maybeSent: true,
+    });
+});
+
+test("expired file references refresh once", async () => {
+    const f = fixture();
+    f.seed(1, new Uint8Array([7]));
+    let calls = 0;
+    f.deps.pooledFilePart = async () => {
+        if (++calls === 1) throw { errorMessage: "FILE_REFERENCE_EXPIRED" };
+        return new Uint8Array([7]);
+    };
+    let store = createTelegramDocumentStore(f);
+    assert.deepEqual(await store.readPart(1, 0), new Uint8Array([7]));
+    assert.equal(f.calls.filter((c) => c[0] === "get").length, 2);
+    f.deps.pooledFilePart = async () => {
+        throw new Error("FILE_REFERENCE_EXPIRED");
+    };
+    store = createTelegramDocumentStore(f);
+    await assert.rejects(store.readPart(1, 0), { code: "NETWORK" });
+    assert.equal(f.calls.filter((c) => c[0] === "get").length, 4);
 });
