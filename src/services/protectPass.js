@@ -181,6 +181,7 @@ export async function runProtectPass({
                 readPart: file.readPart,
             });
         }
+        let discarded;
         return {
             uuid: id,
             k,
@@ -189,6 +190,10 @@ export async function runProtectPass({
             shards,
             parityFiles,
             dataHashSource,
+            discard: async () => {
+                discarded ??= Promise.all(sinks.map((sink) => sink.discard()));
+                await discarded;
+            },
         };
     } catch (error) {
         await Promise.allSettled(pending);

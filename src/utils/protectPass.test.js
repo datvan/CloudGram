@@ -296,6 +296,7 @@ test("read-ahead preserves bytes and hashes under reversed completion and stays 
             parity.push(await result.parityFiles[0].readPart(p));
         const output = {
             ...result,
+            discard: undefined,
             parityFiles: result.parityFiles.map(({ ordinal, size }) => ({
                 ordinal,
                 size,
@@ -308,6 +309,15 @@ test("read-ahead preserves bytes and hashes under reversed completion and stays 
         assert.ok(peak <= readAhead * 3, `peak ${peak}`);
         assert.ok(maxBuffered <= readAhead + 1, `buffered ${maxBuffered}`);
     }
+});
+
+test("successful pass releases all sinks once", async () => {
+    const f = await fixture();
+    const result = await runProtectPass({ ...f.args, m: 2 });
+    assert.equal(f.sink.list().length, 2);
+    await result.discard();
+    await result.discard();
+    assert.equal(f.sink.list().length, 0);
 });
 
 test("read failure drains window and discards sinks without unhandled rejection", async () => {
