@@ -169,6 +169,7 @@ const saveResume = (resume) => {
         pieces: resume.pieces,
         fileId: resume.fileId?.toString(),
         done: resume.done ? [...resume.done] : undefined,
+        ...(resume.partHashes ? { partHashes: [...resume.partHashes] } : {}),
     };
 };
 const loadResume = (saved) => {

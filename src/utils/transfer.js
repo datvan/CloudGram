@@ -33,6 +33,8 @@ import {
     plainRangeToCipher,
 } from "../services/fileCrypto";
 import { decryptFileChunk } from "../services/decryptWorkers";
+import { SLICE_INTEGRITY } from "../config/features";
+import { ALG, hashPart, combineParts } from "./sliceIntegrity";
 
 const KB = 1024;
 const MB = 1024 * KB;
@@ -193,6 +195,29 @@ function lanes(inflight, lane) {
 
 const sentMeter = rateMeter();
 
+export function partIntegrity(count, saved = []) {
+    const hashes = Array.from({ length: count }, (_, i) => {
+        const hex = saved[i];
+        return typeof hex === "string" && /^[0-9a-f]{64}$/.test(hex)
+            ? Uint8Array.from(hex.match(/../g), (byte) => parseInt(byte, 16))
+            : undefined;
+    });
+    return {
+        async record(index, bytes) {
+            const hash = await hashPart(bytes);
+            hashes[index] = hash;
+            return Array.from(hash, (byte) =>
+                byte.toString(16).padStart(2, "0"),
+            ).join("");
+        },
+        async result() {
+            if (hashes.some((hash) => !hash))
+                return { partsHash: undefined, alg: ALG };
+            return { partsHash: await combineParts(hashes), alg: ALG };
+        },
+    };
+}
+
 /**
  * Bytes a second Telegram confirmed receiving lately, all uploads together.
  * Measured here rather than added up per file: a file whose parts are all
@@ -215,8 +240,13 @@ export async function uploadParts(client, file, options = {}) {
     const size = file.size;
     const parts = Math.max(1, Math.ceil(size / partSize));
     const big = size > BIG_FILE;
+    const hashing = SLICE_INTEGRITY && partSize === UPLOAD_DEFAULTS.partSize;
+    if (!resume.fileId && hashing) resume.partHashes = [];
     const fileId = (resume.fileId ??= helpers.generateRandomLong());
     const done = (resume.done ??= new Set());
+    const integrity = hashing
+        ? partIntegrity(parts, resume.partHashes)
+        : null;
     const dcId = client.session.dcId;
     const partBytes = (index) => Math.min(partSize, size - index * partSize);
     let next = 0;
@@ -253,6 +283,9 @@ export async function uploadParts(client, file, options = {}) {
         const start = index * partSize;
         const blob = file.slice(start, Math.min(size, start + partSize));
         const bytes = Buffer.from(await blob.arrayBuffer());
+        const partHash = integrity
+            ? await integrity.record(index, bytes)
+            : undefined;
         const request = big
             ? new Api.upload.SaveBigFilePart({
                   fileId,
@@ -266,6 +299,7 @@ export async function uploadParts(client, file, options = {}) {
                   bytes,
               });
         await call(client, request, dcId, stats, onRetry);
+        if (integrity) (resume.partHashes ??= [])[index] = partHash;
         done.add(index);
         sentMeter.add(bytes.length);
         // This attempt already gave up and the queue sends the file again.
@@ -277,9 +311,11 @@ export async function uploadParts(client, file, options = {}) {
     }
 
     const name = file.name;
-    return big
+    const result = big
         ? new Api.InputFileBig({ id: fileId, parts, name })
         : new Api.InputFile({ id: fileId, parts, name, md5Checksum: "" });
+    if (integrity) Object.assign(result, await integrity.result());
+    return result;
 }
 
 // ----- download -------------------------------------------------------------
