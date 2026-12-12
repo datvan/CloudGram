@@ -325,6 +325,15 @@ export async function uploadParts(client, file, options = {}) {
 const downloadTurns = turns(DOWNLOAD_DEFAULTS.inflight);
 const receivedMeter = rateMeter();
 
+export async function pooledFilePart(client, target, index, partSize = DOWNLOAD_DEFAULTS.partSize) {
+    await downloadTurns.take();
+    try {
+        return await filePart(client, target, index, partSize);
+    } finally {
+        downloadTurns.give();
+    }
+}
+
 // Only complete, aligned stored parts can be authenticated. Repeated blocks
 // occur when adjacent encrypted ranges overlap; hash each stored part once.
 export function downloadIntegrity(record, size, slice, total) {
