@@ -10,6 +10,7 @@ security exposure.
 | `CLOUDGRAM_DIAG_LOG`                  | API environment            | `0` disables API access logs and client diagnostic ingestion at startup; `/api/log` returns 204                                                                                   |
 | `VITE_FEATURE_DIAG_LOG`               | Frontend build environment | `0` disables browser diagnostic collection, listeners and sending; rebuild and reload tabs                                                                                        |
 | `VITE_FEATURE_FILE_ENCRYPTION`        | Frontend build environment | `0` disables encryption for new uploads; existing encrypted files still require their keys                                                                                        |
+| `VITE_FEATURE_SLICE_INTEGRITY`        | Frontend build environment | Default on; only `0` disables per-slice `partsHash` at upload, quick checks after split uploads, whole-file download hash checks and on-demand quick/deep checks in Details         |
 | `VITE_SECURITY_STREAM_GUARD`          | Frontend build environment | Stream requests require a requesting tab and audio/video destination; responses carry restrictive CSP and nosniff, with passive MIME fallback                                     |
 | `VITE_SECURITY_UPLOAD_OWNER`          | Frontend build environment | Queued, retrying and in-flight uploads remain bound to their original account session; stale dialogs, resume and Dropbox producers stop before enqueuing into a different account |
 | `VITE_SECURITY_LOG_OWNER`             | Frontend build environment | Pending upload-log batches capture owner and key before logout; reads discard results after an account switch                                                                     |
@@ -39,6 +40,10 @@ stop collection and sending; this removes browser evidence for upload debugging.
 Diagnostic events always use the current upload session scope, even when
 `VITE_SECURITY_UPLOAD_OWNER` or `VITE_SECURITY_LOG_OWNER` is off; those flags'
 existing upload and upload-log rollback behavior is unchanged.
+
+Set `VITE_FEATURE_SLICE_INTEGRITY=0` and rebuild to stop recording new hashes
+and running checks and remove the Details panel row. Existing hashes stay in
+records and are ignored. Close existing app tabs and reopen after the change.
 
 Set the affected `VITE_SECURITY_*` value to `0` in the build environment and
 rebuild with `npm run build`. Publish the resulting frontend using the normal
@@ -74,6 +79,22 @@ before deletion, verifies the same message ID is still on a live record outside
 the trash, and retains the original if saving fails again. Account scope and
 local file identity/permission checks still apply. Retry does not upload a
 second Telegram copy. The handle is held in this tab; keep the tab open to retry.
+
+## Slice integrity
+
+Each slice's `partsHash` is SHA-256 over the concatenated SHA-256 hashes of its
+512 KiB stored parts, tagged `alg: 'sha256-parts-512k'`. It hashes stored bytes:
+ciphertext for encrypted files. It is not comparable to `sha256sum`. Each entry
+of `parts` stores `partsHash`, `alg` and `hashSource` (`upload` or `readback`);
+the file entry stores `integrity`.
+
+Quick checks run after split uploads or on demand and check that each slice
+exists with the recorded size; they download no bytes. Deep checks run on demand,
+download every slice and write nothing. Full downloads check hashes automatically;
+ranged reads and old records without hashes skip that check. Old records are
+unverified, never broken solely because hashes are missing; a deep check records
+their hashes with `hashSource: 'readback'`. A hash mismatch is never retried.
+Nothing is ever deleted automatically.
 
 ## Validation status
 
@@ -117,6 +138,8 @@ switch/resume and service-worker rollback still need browser validation.
    Test enabled and disabled ingest and access logging; restart the API after changes.
    `VITE_FEATURE_DIAG_LOG` is a separate default-on frontend build flag; test
    both branches and rebuild and reload tabs after changing it.
+8. After touching upload, download or the Details panel integrity row, run
+   `node --test src/utils/*.test.js`, `npm run lint` and `npm run build`.
 
 ## Playing in an outside player (VPS relay)
 
