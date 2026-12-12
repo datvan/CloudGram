@@ -87,6 +87,30 @@ test("summarize reports hash coverage", () => {
     assert.equal(summarize([{ size: 1 }]), "unverified");
     assert.equal(summarize([{ partsHash: "a" }, { size: 1 }]), "partial");
     assert.equal(summarize([{ partsHash: "a" }, { partsHash: "b" }]), "hashed");
+    assert.equal(summarize([{ partsHash: "a", alg: "other" }]), "unverified");
+});
+
+test("different algorithms skip hash comparisons but still check size", () => {
+    for (const [recordAlg, observedAlg] of [
+        ["other", ALG],
+        [ALG, "other"],
+        [undefined, "other"],
+    ]) {
+        const record = { size: 3, partsHash: "a", alg: recordAlg };
+        const item = { index: 0, size: 3, partsHash: "b", alg: observedAlg };
+        assert.equal(compareSlices([record], [item]).ok, true);
+        assert.deepEqual(
+            compareSlices([record], [{ ...item, size: 4 }]).badSlices,
+            [1],
+        );
+    }
+    assert.deepEqual(
+        compareSlices(
+            [{ size: 3, partsHash: "a", alg: ALG }],
+            [{ index: 0, size: 3, partsHash: "b", alg: ALG }],
+        ).badSlices,
+        [1],
+    );
 });
 
 test("flag defaults on in Node and only string zero disables it", async () => {

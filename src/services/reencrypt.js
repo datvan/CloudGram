@@ -217,6 +217,7 @@ export async function replaceRecord(
                 },
             }),
             file_id: uploaded.message.id,
+            integrity: undefined,
         };
         if (!changes.parts) changes.parts = undefined;
         if (!changes.enc) changes.enc = undefined;
@@ -245,6 +246,7 @@ export async function replaceRecord(
                 ...extraChanges,
                 file_id: null,
                 parts: null,
+                integrity: null,
                 enc: null,
                 ...(thumbnail && { thumbnailBlob: null }),
             }))

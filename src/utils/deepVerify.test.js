@@ -139,6 +139,22 @@ test("missing slice keeps later hashes at their original index", async () => {
     assert.equal(result.hashes[1].partsHash, parts[1].partsHash);
 });
 
+test("empty slice uses the upload hash and unsupported algorithms stay unverified", async () => {
+    const { deepVerify, client } = await setup();
+    client.bytes.set(3, new Uint8Array());
+    const partsHash = await combineParts([await hashPart(new Uint8Array())]);
+    const part = { id: 3, size: 0, partsHash, alg: "sha256-parts-512k" };
+    assert.equal(
+        (await deepVerify(client, { parts: [part] })).state,
+        "deep-ok",
+    );
+    const result = await deepVerify(client, {
+        parts: [{ ...part, alg: "other", partsHash: "different" }],
+    });
+    assert.equal(result.state, "unknown");
+    assert.equal(result.reason, "unsupported hash algorithm");
+});
+
 test("network failure, abort and disabled flag return unknown", async () => {
     const { deepVerify, parts, client, downloads } = await setup();
     client.fail = true;

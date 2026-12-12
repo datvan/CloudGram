@@ -100,6 +100,7 @@ test("background hook writes only a current, known result", async () => {
     const scope = {};
     let signal = new AbortController().signal;
     let result;
+    let integrity;
     const writes = [];
     const hook = new Function(
         "quickVerify",
@@ -112,7 +113,7 @@ test("background hook writes only a current, known result", async () => {
         async () => result,
         () => signal,
         () => scope,
-        () => ({ parts }),
+        () => ({ parts, integrity }),
         (...args) => writes.push(args),
     );
     result = { state: "unknown" };
@@ -130,5 +131,23 @@ test("background hook writes only a current, known result", async () => {
     hook(client([]), "file", parts, scope);
     await new Promise(setImmediate);
     assert.deepEqual(writes[0][1].integrity, result);
+    assert.deepEqual(writes[0][2], {
+        preserveModifiedAt: true,
+        preserveContentHash: true,
+    });
+    for (const existing of [
+        { level: "deep", checkedAt: 0 },
+        { level: "quick", checkedAt: 1 },
+        { level: "quick", checkedAt: 2 },
+    ]) {
+        integrity = existing;
+        hook(client([]), "file", parts, scope);
+        await new Promise(setImmediate);
+        assert.equal(writes.length, 1);
+    }
+    integrity = { level: "quick", checkedAt: 0 };
+    hook(client([]), "file", parts, scope);
+    await new Promise(setImmediate);
+    assert.equal(writes.length, 2);
     assert.match(queue, /outcome === "stored"\s*&&\s*SLICE_INTEGRITY/);
 });

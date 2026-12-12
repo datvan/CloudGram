@@ -820,6 +820,9 @@ function verifyUploadedSlices(client, id, parts, scope) {
             const record = getRecord(id);
             if (
                 !record ||
+                (record.integrity &&
+                    (record.integrity.level === "deep" ||
+                        record.integrity.checkedAt >= result.checkedAt)) ||
                 record.parts?.length !== parts.length ||
                 record.parts.some(
                     (part, index) =>
@@ -829,14 +832,18 @@ function verifyUploadedSlices(client, id, parts, scope) {
             )
                 return;
             const { state, checkedAt, level, badSlices } = result;
-            update(id, {
-                integrity: {
-                    state,
-                    checkedAt,
-                    level,
-                    ...(badSlices.length ? { badSlices } : {}),
+            update(
+                id,
+                {
+                    integrity: {
+                        state,
+                        checkedAt,
+                        level,
+                        ...(badSlices.length ? { badSlices } : {}),
+                    },
                 },
-            });
+                { preserveModifiedAt: true, preserveContentHash: true },
+            );
         })
         .catch(() => {});
 }

@@ -128,6 +128,7 @@ export async function deepVerify(
                 },
             );
             checkAbort();
+            if (!size) partHashes.push(await hashPart(new Uint8Array()));
             const partsHash = await combineParts(partHashes);
             checkAbort();
             hashes[index] = { partsHash, alg: ALG };
@@ -135,10 +136,14 @@ export async function deepVerify(
             observed.push({ index, size, partsHash });
         }
         const comparison = compareSlices(stored, observed);
-        return result(
-            comparison.ok ? "deep-ok" : "damaged",
-            comparison.badSlices,
-        );
+        if (!comparison.ok) return result("damaged", comparison.badSlices);
+        if (
+            stored.some(
+                (part) => part.partsHash && part.alg && part.alg !== ALG,
+            )
+        )
+            return result("unknown", [], "unsupported hash algorithm");
+        return result("deep-ok", comparison.badSlices);
     } catch (error) {
         return result(
             "unknown",

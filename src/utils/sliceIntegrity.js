@@ -40,6 +40,8 @@ export function compareSlices(recordSlices, observed) {
             record.size !== item.size ||
             (record.partsHash &&
                 item.partsHash &&
+                (!record.alg || record.alg === ALG) &&
+                (!item.alg || item.alg === (record.alg || ALG)) &&
                 record.partsHash !== item.partsHash)
         )
             badSlices.push(i + 1);
@@ -52,7 +54,9 @@ export function compareSlices(recordSlices, observed) {
 }
 
 export function summarize(recordSlices) {
-    const count = recordSlices.filter((slice) => slice?.partsHash).length;
+    const count = recordSlices.filter(
+        (slice) => slice?.partsHash && (!slice.alg || slice.alg === ALG),
+    ).length;
     if (!count) return "unverified";
     return count === recordSlices.length ? "hashed" : "partial";
 }
