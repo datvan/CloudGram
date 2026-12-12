@@ -477,6 +477,13 @@ export default async function uploadFile(
             id: message.id,
             size: piece.size,
             ...(encrypted ? { enc: resume.enc } : {}),
+            ...(inputFile.partsHash !== undefined
+                ? {
+                      partsHash: inputFile.partsHash,
+                      alg: inputFile.alg,
+                      hashSource: "upload",
+                  }
+                : {}),
         });
         resume.fileId = undefined;
         resume.done = undefined;
@@ -498,11 +505,16 @@ export default async function uploadFile(
                     ? { thumbRef: resume.thumbRef }
                     : { thumbData: resume.thumbData }
                 : {}),
-            parts: sent.map(({ id, size, enc }) => ({
-                id,
-                size,
-                ...(enc ? { enc } : {}),
-            })),
+            parts: sent.map(
+                ({ id, size, enc, partsHash, alg, hashSource }) => ({
+                    id,
+                    size,
+                    ...(enc ? { enc } : {}),
+                    ...(partsHash !== undefined
+                        ? { partsHash, alg, hashSource }
+                        : {}),
+                }),
+            ),
         },
     };
 }
