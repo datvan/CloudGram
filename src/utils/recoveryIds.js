@@ -1,4 +1,4 @@
-﻿import { messagesOf } from "./splitPlan.js";
+import { messagesOf } from "./splitPlan.js";
 
 export const PARITY_NAME_PREFIX = "cloudgram-parity-v1-";
 export const INDEX_NAME_PREFIX = "cloudgram-recovery-index-v1-";
