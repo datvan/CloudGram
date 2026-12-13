@@ -148,4 +148,4 @@ If the recovery index is missing or invalid but all shards are intact, scan repo
 
 ## Rebuilt slice 0 and the grid preview
 
-For an unencrypted split file the first slice is sent with a small preview image (`thumb`) that the grid can show without downloading the file; later slices and all encrypted slices carry none. A rebuilt slice 0 is uploaded as a plain document without that image, so the Telegram-side preview of the first slice is lost (the bytes of the file are unchanged and still verify by hash). Split slices never carry video attributes (half of an mp4 is not playable on its own), so nothing playable is lost. Not tested live; derived from `src/utils/uploadFile.js` (cut files are sent with `forceDocument` and `thumb` only on slice 0).
+When slice 0 is rebuilt, `file_id` follows its new message ID. For an unencrypted file without its own preview, CloudGram requests thumbnail regeneration on a best-effort basis. If the first 2 GB of an MP4 has no readable header (for example, its moov atom is at the end), the grid keeps its icon; the manual “tạo lại ảnh thu nhỏ” action remains available. Live Telegram behavior has not been verified.

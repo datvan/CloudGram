@@ -137,7 +137,7 @@ export function createParityRuntime(deps = {}) {
         const coder = d.createParityCoder();
         try {
             const sink = d.createOpfsSink();
-            return await d.recoverFile({
+            const result = await d.recoverFile({
                 ...common,
                 recordId,
                 store: d.createTelegramDocumentStore({ client: common.client }),
@@ -148,6 +148,18 @@ export function createParityRuntime(deps = {}) {
                 onProgress,
                 scanOnly,
             });
+            if (!scanOnly && result?.swaps?.some((s) => s.kind === "data" && s.ordinal === 0)) {
+                try {
+                    const record = common.getRecord(recordId);
+                    if (record && !record.enc && !record.parts?.some((p) => p.enc) &&
+                        !record.thumbRef && !record.thumbData && !record.thumbnailBlob) {
+                        const regenerate = deps.regenerateThumbnail ??
+                            (await import("./thumbnailOverride.js")).regenerateThumbnail;
+                        await regenerate(record);
+                    }
+                } catch { /* recovery has already finished */ }
+            }
+            return result;
         } finally {
             coder.terminate();
         }

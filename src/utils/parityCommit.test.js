@@ -54,6 +54,44 @@ function tree(records, failId) {
 }
 const errorCode = (code) => (error) => error.code === code;
 
+test("slice zero moves file_id with each matching linked record", () => {
+    const t = tree([file("a", { file_id: 1, parity: parity() }), file("b", { file_id: 1 }), file("c", { file_id: 99 })]);
+    const swaps = t.addressSwaps([{ kind: "data", ordinal: 0, oldId: 1, newId: 11, size: 10, enc: "key", partsHash: "digest" }], "a");
+    t.commitSwaps({ recordId: "a", startedParts, swaps });
+    assert.deepEqual(t.records.map((r) => r.file_id), [11, 11, 99]);
+    t.records[1].file_id = 1;
+    const job = { fileId: "a", startedParts, swaps };
+    assert.deepEqual(t.reconcile({ job, snapshot: { records: t.records } }), { state: "reapply", recordIds: ["b"] });
+    t.reapply({ job, recordIds: ["b"] });
+    assert.equal(t.records[1].file_id, 11);
+    assert.equal(t.reconcile({ job, snapshot: { records: t.records } }).state, "confirmed");
+});
+
+test("other slices and single part records do not move file_id", () => {
+    const t = tree([file("a", { file_id: 2, parity: parity() })]);
+    t.commitSwaps({ recordId: "a", startedParts, swaps: [{ kind: "data", ordinal: 1, oldId: 2, newId: 12 }] });
+    assert.equal(t.records[0].file_id, 2);
+    const single = file("single", { file_id: 1, parts: [{ id: 1, size: 10 }], parity: parity() });
+    const u = tree([single]);
+    u.commitSwaps({ recordId: "single", startedParts: [{ id: 1, size: 10 }], swaps: [{ kind: "data", ordinal: 0, oldId: 1, newId: 11 }] });
+    assert.equal(u.records[0].file_id, 1);
+});
+
+test("partial linked write is completed by journal reconciliation", () => {
+    const records = [file("a", { file_id: 1, parity: parity() }), file("b", { file_id: 1, parity: parity() })];
+    const t = tree(records, "b");
+    const swaps = t.addressSwaps([{ kind: "data", ordinal: 0, oldId: 1, newId: 11, size: 10, enc: "key", partsHash: "digest" }], "a");
+    assert.throws(() => t.commitSwaps({ recordId: "a", startedParts, swaps }), errorCode("PARTIAL"));
+    assert.deepEqual(records.map((r) => [r.file_id, r.parts[0].id]), [[11, 11], [1, 1]]);
+    const resumed = tree(records);
+    const job = { fileId: "a", startedParts, swaps };
+    const outcome = resumed.reconcile({ job, snapshot: { records } });
+    assert.deepEqual(outcome, { state: "reapply", recordIds: ["b"] });
+    resumed.reapply({ job, recordIds: outcome.recordIds });
+    assert.deepEqual(records.map((r) => [r.file_id, r.parts[0].id]), [[11, 11], [11, 11]]);
+    assert.equal(resumed.reconcile({ job, snapshot: { records } }).state, "confirmed");
+});
+
 test("protecting one link preserves another link's existing parity", () => {
     const existing = {
         ...parity(),

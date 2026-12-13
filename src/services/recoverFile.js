@@ -443,6 +443,7 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
                           }
                         : {}),
                     fileIds: p.fileIds,
+                    fileIdRecords: p.fileIdRecords,
                 };
             });
             const current = commit.addressSwaps(swaps, job.fileId);
