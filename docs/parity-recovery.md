@@ -135,3 +135,9 @@ messages from Saved Messages; select only the intended test messages.
 
 These are manual test instructions, not evidence that real Telegram testing
 has passed.
+
+## Review notes (2026-12-13, after real test)
+
+- Recovery documents are recognised by name (separators `-` or `_`) AND an exact caption. A user file with a matching name and a hand-made caption `cgparity1 <uuid>` would be hidden from import; not reachable by accident.
+- If a rebuilt slice is uploaded but the app dies before the record is written, the slice is an orphan (never auto-deleted; listed as an orphan unless referenced).
+- Observed on live Telegram: the proxy path rewrote hyphens in the index document name to underscores, so name matching tolerates both.
