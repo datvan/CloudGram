@@ -396,3 +396,27 @@ test("one mismatched data swap excludes entire linked record during commit and r
         assert.deepEqual(t.records[1], before);
     }
 });
+
+test("duplicate old IDs exclude linked records and reject the main record", () => {
+    const swap = { kind: "data", ordinal: 0, oldId: 1, newId: 11, size: 10, enc: "key", partsHash: "digest" };
+    for (const duplicate of ["data", "parity"]) {
+        const b = file("b", { parity: parity() });
+        if (duplicate === "data") b.parts[1] = { id: 1, size: 8 };
+        else b.parity.parts[0].id = 1;
+        const before = structuredClone(b);
+        const t = tree([file("a", { parity: parity() }), b]);
+        const swaps = [swap, { kind: "index", oldId: 40, newId: 41 }];
+        assert.ok(t.addressSwaps(swaps, "a").every((s) => !s.fileIds.includes("b")));
+        assert.deepEqual(t.commitSwaps({ recordId: "a", startedParts, swaps }), ["a"]);
+        assert.deepEqual(t.records[1], before);
+        const job = { fileId: "a", startedParts, swaps: swaps.map((s) => ({ ...s, fileIds: ["a", "b"] })) };
+        assert.deepEqual(t.reapply({ job, recordIds: ["b"] }), []);
+        assert.deepEqual(t.records[1], before);
+
+        const main = tree([file("b"), structuredClone(before)]);
+        main.records[1].id = "a";
+        const baseline = main.records[1].parts.map(({ id, size }) => ({ id, size }));
+        assert.throws(() => main.commitSwaps({ recordId: "a", startedParts: baseline, swaps }), errorCode("CHANGED"));
+        assert.equal(main.calls.length, 0);
+    }
+});

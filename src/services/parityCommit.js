@@ -79,9 +79,14 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
             .records.filter((r) => liveFile(r) && matchesSwap(r, swap) &&
                 (swap.kind !== "data" || hasMetadata(swap) || r.id === swap.recordId))
             .map((r) => r.id);
+    const duplicateId = (r, swap) => {
+        const data = (r.parts ?? []).filter((p) => p.id === swap.oldId).length;
+        const parity = (r.parity?.parts ?? []).filter((p) => p.id === swap.oldId).length;
+        return data > 0 && data + parity > 1;
+    };
     const skipped = (r, swaps, mainId) => r.id !== mainId && swaps.some((s) =>
-        s.kind === "data" && r.parts?.some((p) => p.id === s.oldId) &&
-        (!hasMetadata(s) || !r.parts.some((p) => matchesPart(p, s))),
+        duplicateId(r, s) || (s.kind === "data" && r.parts?.some((p) => p.id === s.oldId) &&
+        (!hasMetadata(s) || !r.parts.some((p) => matchesPart(p, s)))),
     );
     const addressSwaps = (swaps, mainId) => {
         const excluded = new Set(getSnapshot().records.filter((r) => skipped(r, swaps, mainId)).map((r) => r.id));
@@ -145,6 +150,7 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
             !validateParity(r.parity).ok ||
             swaps.some((swap) => {
                 if (swap.fileIds && !swap.fileIds.includes(recordId)) return true;
+                if (duplicateId(r, swap)) return true;
                 if (swap.kind === "index")
                     return r.parity.indexId !== swap.oldId;
                 const parts =
@@ -195,6 +201,10 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                 continue;
             }
             if (skipped(r, swaps, job.fileId)) continue;
+            if (relevant.some((s) => duplicateId(r, s))) {
+                conflicts.push(id);
+                continue;
+            }
             if (relevant.some((s) => s.kind === "data" &&
                 r.parts?.some((p) => p.id === s.oldId) &&
                 !r.parts.some((p) => matchesPart(p, s)))) {
