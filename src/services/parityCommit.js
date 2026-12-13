@@ -63,6 +63,8 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                 !sameParts(r, startedParts) ||
                 !validateParity(r.parity).ok ||
                 swaps.some((swap) => {
+                    if (swap.kind === "index")
+                        return r.parity.indexId !== swap.oldId;
                     const parts =
                         swap.kind === "data"
                             ? r.parts
@@ -83,8 +85,13 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                 parts: r.parity.parts.map((p) => ({ ...p })),
             };
             for (const swap of swaps) {
-                (swap.kind === "data" ? parts : parity.parts)[swap.ordinal].id =
-                    swap.newId;
+                if (swap.kind === "index") {
+                    parity.indexId = swap.newId;
+                    parity.indexHash = swap.newHash;
+                } else
+                    (swap.kind === "data" ? parts : parity.parts)[
+                        swap.ordinal
+                    ].id = swap.newId;
             }
             parity.retired = [
                 ...new Set([

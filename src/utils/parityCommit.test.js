@@ -173,6 +173,22 @@ test("parity swap and wrong old id", () => {
     assert.equal(t.records[1].parity.parts[0].id, 31);
     assert.deepEqual(t.records[1].parity.retired, [30]);
 });
+test("index swap updates hash and retires old id across links", () => {
+    const t = tree([
+        file("a", { parity: parity() }),
+        file("b", { parity: parity() }),
+    ]);
+    t.commitSwaps({
+        recordId: "a",
+        startedParts,
+        swaps: [{ kind: "index", oldId: 40, newId: 41, newHash: "new" }],
+    });
+    for (const r of t.records) {
+        assert.equal(r.parity.indexId, 41);
+        assert.equal(r.parity.indexHash, "new");
+        assert.deepEqual(r.parity.retired, [40]);
+    }
+});
 test("reconcile confirms, reapplies stale record, and refuses changed parts", () => {
     const swaps = [{ fileIds: ["a", "b"], oldId: 1, newId: 11 }];
     const a = file("a", {
