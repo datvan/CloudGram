@@ -9,6 +9,7 @@ import {
     DialogContent,
     DialogTitle,
     FormControlLabel,
+    MenuItem,
     Switch,
     TextField,
     Typography,
@@ -18,7 +19,11 @@ import {
     enableQuick,
     getTelegramMode,
 } from "../../services/account";
-import { SHARED_TELEGRAM } from "../../config/features";
+import { PARITY, SHARED_TELEGRAM } from "../../config/features";
+import {
+    parityLevelOf,
+    paritySettingKey,
+} from "../../services/parityRuntime.js";
 import { describeError } from "../../services/api";
 
 export default function QuickSettings({
@@ -29,6 +34,13 @@ export default function QuickSettings({
 }) {
     const quick = useSelector((state) => state.auth.quick);
     const admin = useSelector((state) => state.auth.admin);
+    const [parityLevel, setParityLevel] = useState(() => {
+        try {
+            return parityLevelOf(localStorage.getItem(paritySettingKey));
+        } catch {
+            return 1;
+        }
+    });
     const [confirm, setConfirm] = useState(false);
     const [password, setPassword] = useState("");
     const [busy, setBusy] = useState(false);
@@ -140,6 +152,37 @@ export default function QuickSettings({
                         </Button>
                     )}
                 </DialogContent>
+                {PARITY && (
+                    <DialogContent>
+                        <TextField
+                            select
+                            fullWidth
+                            label="Bảo vệ dữ liệu file lớn"
+                            value={parityLevel}
+                            onChange={(event) => {
+                                const value = parityLevelOf(event.target.value);
+                                setParityLevel(value);
+                                try {
+                                    localStorage.setItem(
+                                        paritySettingKey,
+                                        String(value),
+                                    );
+                                } catch {
+                                    /* Storage unavailable. */
+                                }
+                            }}
+                        >
+                            <MenuItem value={0}>Tắt</MenuItem>
+                            <MenuItem value={1}>1 slice dự phòng</MenuItem>
+                            <MenuItem value={2}>2 slice dự phòng</MenuItem>
+                        </TextField>
+                        <Typography variant="body2">
+                            Một slice dự phòng thêm khoảng 33% dung lượng với 3
+                            slice, hoặc 50% với 2 slice; dữ liệu nằm trong cùng
+                            tài khoản Telegram.
+                        </Typography>
+                    </DialogContent>
+                )}
                 <DialogActions>
                     <Button
                         disabled={busy}

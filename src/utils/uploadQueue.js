@@ -29,6 +29,13 @@ import { hashBlob } from "../services/fileHash.js";
 import { UPLOAD_OWNER } from "../config/security";
 import { FILE_ENCRYPTION, SLICE_INTEGRITY } from "../config/features";
 import { quickVerify } from "../services/verifySlices";
+import {
+    createParityRuntime,
+    createSerialQueue,
+    parityLevelOf,
+    paritySettingKey,
+    shouldAutoProtect,
+} from "../services/parityRuntime.js";
 import { Store } from "../redux/store";
 import {
     batchProgress,
@@ -441,6 +448,9 @@ export function retryUpload(id) {
     pump();
 }
 
+const parityRuntime = createParityRuntime();
+const queueParity = createSerialQueue();
+const reconciledScopes = new WeakSet();
 let offlineCheck = null;
 
 // back to work as soon as the session is live here again
@@ -463,7 +473,19 @@ onClientChange((client) => {
                 if (kept.scope !== uploadScope()) keptJobs.delete(id);
             }
     }
-    if (client) pump();
+    if (client) {
+        const scope = uploadScope();
+        if (scope && !reconciledScopes.has(scope)) {
+            reconciledScopes.add(scope);
+            void Promise.resolve()
+                .then(() => {
+                    if (scope === uploadScope())
+                        return parityRuntime.reconcile();
+                })
+                .catch((error) => console.log(error));
+        }
+        pump();
+    }
 });
 
 function pump() {
@@ -803,10 +825,12 @@ function verifyUploadedSlices(client, id, parts, scope) {
         .then(() => {
             if (!scope || scope !== uploadScope()) return;
             const signal = uploadScopeSignal(scope);
-            return quickVerify(client, { parts }, { signal }).then((result) => ({
-                result,
-                signal,
-            }));
+            return quickVerify(client, { parts }, { signal }).then(
+                (result) => ({
+                    result,
+                    signal,
+                }),
+            );
         })
         .then((verified) => {
             if (!verified) return;
@@ -820,9 +844,6 @@ function verifyUploadedSlices(client, id, parts, scope) {
             const record = getRecord(id);
             if (
                 !record ||
-                (record.integrity &&
-                    (record.integrity.level === "deep" ||
-                        record.integrity.checkedAt >= result.checkedAt)) ||
                 record.parts?.length !== parts.length ||
                 record.parts.some(
                     (part, index) =>
@@ -831,19 +852,60 @@ function verifyUploadedSlices(client, id, parts, scope) {
                 )
             )
                 return;
-            const { state, checkedAt, level, badSlices } = result;
-            update(
-                id,
-                {
-                    integrity: {
-                        state,
-                        checkedAt,
-                        level,
-                        ...(badSlices.length ? { badSlices } : {}),
+            if (
+                !(
+                    record.integrity &&
+                    (record.integrity.level === "deep" ||
+                        record.integrity.checkedAt >= result.checkedAt)
+                )
+            ) {
+                const { state, checkedAt, level, badSlices } = result;
+                update(
+                    id,
+                    {
+                        integrity: {
+                            state,
+                            checkedAt,
+                            level,
+                            ...(badSlices.length ? { badSlices } : {}),
+                        },
                     },
-                },
-                { preserveModifiedAt: true, preserveContentHash: true },
-            );
+                    { preserveModifiedAt: true, preserveContentHash: true },
+                );
+            }
+            if (result.state !== "quick-ok") return;
+            void queueParity(async () => {
+                if (signal.aborted || scope !== uploadScope()) return;
+                let setting;
+                try {
+                    setting = localStorage.getItem(paritySettingKey);
+                } catch {
+                    setting = null;
+                }
+                const level = parityLevelOf(setting);
+                const available = await parityRuntime.isAvailable();
+                if (signal.aborted || scope !== uploadScope()) return;
+                const current = getRecord(id);
+                if (
+                    !current ||
+                    current.parts?.length !== parts.length ||
+                    current.parts.some(
+                        (part, index) =>
+                            part.id !== parts[index].id ||
+                            part.size !== parts[index].size,
+                    )
+                )
+                    return;
+                if (
+                    shouldAutoProtect({
+                        record: current,
+                        level,
+                        available,
+                        quickVerifyOk: true,
+                    })
+                )
+                    await parityRuntime.protect(id, { signal, m: level });
+            }).catch((error) => console.log(error));
         })
         .catch(() => {});
 }
