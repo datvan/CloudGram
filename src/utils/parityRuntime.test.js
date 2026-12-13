@@ -21,6 +21,25 @@ test("setting levels", () => {
     ])
         assert.equal(parityLevelOf(value), expected);
 });
+
+test("successful slice zero recovery requests thumbnail only when needed", async () => {
+    for (const [extra, expected] of [[{}, 1], [{ parts: [{ enc: {} }, {}] }, 0], [{ thumbRef: "ref" }, 0], [{ thumbData: "data" }, 0], [{ thumbnailBlob: {} }, 0]]) {
+        let calls = 0;
+        const record = { file_id: 11, parts: [{}, {}], ...extra };
+        const { d } = fixture({ drive: { getRecord: () => record }, recoverFile: async () => ({ swaps: [{ kind: "data", ordinal: 0 }] }) });
+        const runtime = createParityRuntime({ load: async () => d, hasOpfs: () => true, regenerateThumbnail: async () => { calls++; throw Error("thumbnail failed"); } });
+        await runtime.recover("file");
+        assert.equal(calls, expected);
+    }
+});
+test("recovery resolves while thumbnail regeneration remains pending", async () => {
+    let calls = 0;
+    const { d } = fixture({ drive: { getRecord: () => ({ parts: [{}, {}] }) }, recoverFile: async () => ({ swaps: [{ kind: "data", ordinal: 0 }] }) });
+    const runtime = createParityRuntime({ load: async () => d, hasOpfs: () => true, regenerateThumbnail: () => { calls++; return new Promise(() => {}); } });
+    const result = await Promise.race([runtime.recover("file"), new Promise((resolve) => setTimeout(() => resolve("blocked"), 50))]);
+    assert.notEqual(result, "blocked");
+    assert.equal(calls, 1);
+});
 function fixture(overrides = {}) {
     const calls = [];
     const client = {};

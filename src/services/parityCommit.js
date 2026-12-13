@@ -90,7 +90,13 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
     );
     const addressSwaps = (swaps, mainId) => {
         const excluded = new Set(getSnapshot().records.filter((r) => skipped(r, swaps, mainId)).map((r) => r.id));
-        return swaps.map((s) => ({ ...s, fileIds: affectedRecords({ ...s, recordId: mainId }).filter((id) => !excluded.has(id)) }));
+        return swaps.map((s) => {
+            const fileIds = affectedRecords({ ...s, recordId: mainId }).filter((id) => !excluded.has(id));
+            const fileIdRecords = s.kind === "data" ? getSnapshot().records.filter((r) =>
+                fileIds.includes(r.id) && r.parts?.length > 1 && r.parts[0]?.id === s.oldId && r.file_id === s.oldId,
+            ).map((r) => r.id) : [];
+            return { ...s, fileIds, fileIdRecords };
+        });
     };
     const changesFor = (records, swaps, mainId) => {
         const changes = [];
@@ -105,6 +111,7 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                   }
                 : null;
             const retired = [];
+            let file_id = r.file_id;
             for (const swap of swaps) {
                 if (swap.fileIds && !swap.fileIds.includes(r.id)) continue;
                 if (swap.kind === "data" && !hasMetadata(swap) &&
@@ -129,6 +136,15 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                             matched = true;
                         }
                     if (matched) retired.push(swap.oldId);
+                    if (swap.kind === "data" && matched && parts.length > 1 &&
+                        r.parts[0]?.id === swap.oldId && file_id === swap.oldId)
+                        file_id = swap.newId;
+                    if (swap.kind === "data" && (swap.fileIdRecords?.includes(r.id) ||
+                        (!swap.fileIdRecords && r.parts?.length > 1)) &&
+                        parts[0]?.id === swap.newId && file_id === swap.oldId) {
+                        file_id = swap.newId;
+                        if (!matched) retired.push(swap.oldId);
+                    }
                 }
             }
             if (!retired.length) continue;
@@ -136,7 +152,7 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                 parity.retired = [
                     ...new Set([...(parity.retired ?? []), ...retired]),
                 ];
-            changes.push([r.id, parity ? { parts, parity } : { parts }]);
+            changes.push([r.id, { parts, ...(parity ? { parity } : {}), ...(file_id !== r.file_id ? { file_id } : {}) }]);
         }
         return changes;
     };
@@ -211,6 +227,11 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                 conflicts.push(id);
                 continue;
             }
+            if (relevant.some((s) => s.fileIdRecords?.includes(id) &&
+                r.file_id !== s.oldId && r.file_id !== s.newId)) {
+                conflicts.push(id);
+                continue;
+            }
             const owned = [
                 ...messagesOf(r),
                 ...(r.parity?.parts ?? []).map((p) => p.id),
@@ -222,7 +243,9 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                 )
             )
                 conflicts.push(id);
-            else if (relevant.some((s) => !owned.includes(s.newId))) {
+            else if (relevant.some((s) => !owned.includes(s.newId) ||
+                ((s.fileIdRecords?.includes(id) || (!s.fileIdRecords && s.kind === "data" &&
+                    r.parts?.length > 1 && r.parts[0]?.id === s.newId && r.file_id === s.oldId)) && r.file_id !== s.newId))) {
                 if (
                     (!job.fileId || r.id === job.fileId) &&
                     (!baseline || !sameParts(normalize(r), baseline))

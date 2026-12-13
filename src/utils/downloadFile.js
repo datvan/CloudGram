@@ -230,7 +230,9 @@ export async function fetchFile(
         // message of the record (its storyboard), which is just one
         const record = getRecord(id);
         const ids =
-            record?.file_id === file_id ? messagesOf(record) : [file_id];
+            record?.file_id === file_id ||
+            (record?.parts?.length > 1 && record.parity?.retired?.includes(file_id))
+                ? messagesOf(record) : [file_id];
         if (ids.length > 1) {
             const blob = await fetchSlices(
                 id,

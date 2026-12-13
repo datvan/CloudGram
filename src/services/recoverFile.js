@@ -443,6 +443,7 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
                           }
                         : {}),
                     fileIds: p.fileIds,
+                    fileIdRecords: p.fileIdRecords,
                 };
             });
             const current = commit.addressSwaps(swaps, job.fileId);
@@ -461,6 +462,16 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
                 ];
             }
             const snapshot = await getSnapshot();
+            for (let i = 0; i < swaps.length; i++) {
+                const s = swaps[i];
+                if (s.kind !== "data" || !Array.isArray(s.fileIds)) continue;
+                s.fileIdRecords = [...new Set([
+                    ...(s.fileIdRecords ?? []), ...current[i].fileIdRecords,
+                    ...appliedRecords[i].fileIdRecords,
+                    ...snapshot.records.filter((r) => s.fileIds.includes(r.id) && r.parts?.length > 1 &&
+                        r.parts[0]?.id === s.newId && r.file_id === s.oldId).map((r) => r.id),
+                ])];
+            }
             const applied =
                 swaps.every(
                     (s) => s.newId && s.oldId && Array.isArray(s.fileIds),
