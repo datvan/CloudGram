@@ -153,9 +153,11 @@ export function createParityRuntime(deps = {}) {
                     const record = common.getRecord(recordId);
                     if (record && !record.enc && !record.parts?.some((p) => p.enc) &&
                         !record.thumbRef && !record.thumbData && !record.thumbnailBlob) {
-                        const regenerate = deps.regenerateThumbnail ??
-                            (await import("./thumbnailOverride.js")).regenerateThumbnail;
-                        await regenerate(record);
+                        Promise.resolve().then(async () => {
+                            const regenerate = deps.regenerateThumbnail ??
+                                (await import("./thumbnailOverride.js")).regenerateThumbnail;
+                            return regenerate(record);
+                        }).catch(() => {});
                     }
                 } catch { /* recovery has already finished */ }
             }

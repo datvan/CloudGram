@@ -139,7 +139,8 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                     if (swap.kind === "data" && matched && parts.length > 1 &&
                         r.parts[0]?.id === swap.oldId && file_id === swap.oldId)
                         file_id = swap.newId;
-                    if (swap.kind === "data" && swap.fileIdRecords?.includes(r.id) &&
+                    if (swap.kind === "data" && (swap.fileIdRecords?.includes(r.id) ||
+                        (!swap.fileIdRecords && r.parts?.length > 1)) &&
                         parts[0]?.id === swap.newId && file_id === swap.oldId) {
                         file_id = swap.newId;
                         if (!matched) retired.push(swap.oldId);
@@ -243,7 +244,8 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
             )
                 conflicts.push(id);
             else if (relevant.some((s) => !owned.includes(s.newId) ||
-                (s.fileIdRecords?.includes(id) && r.file_id !== s.newId))) {
+                ((s.fileIdRecords?.includes(id) || (!s.fileIdRecords && s.kind === "data" &&
+                    r.parts?.length > 1 && r.parts[0]?.id === s.newId && r.file_id === s.oldId)) && r.file_id !== s.newId))) {
                 if (
                     (!job.fileId || r.id === job.fileId) &&
                     (!baseline || !sameParts(normalize(r), baseline))

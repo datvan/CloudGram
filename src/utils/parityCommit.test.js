@@ -67,6 +67,17 @@ test("slice zero moves file_id with each matching linked record", () => {
     assert.equal(t.reconcile({ job, snapshot: { records: t.records } }).state, "confirmed");
 });
 
+test("legacy journal repairs a stale file_id after slice zero was written", () => {
+    const t = tree([file("a", { file_id: 1, parity: parity() })]);
+    t.records[0].parts[0].id = 11;
+    const job = { fileId: "a", startedParts, swaps: [{ kind: "data", ordinal: 0, oldId: 1, newId: 11, fileIds: ["a"] }] };
+    const outcome = t.reconcile({ job, snapshot: { records: t.records } });
+    assert.deepEqual(outcome, { state: "reapply", recordIds: ["a"] });
+    t.reapply({ job, recordIds: outcome.recordIds });
+    assert.equal(t.records[0].file_id, 11);
+    assert.equal(t.reconcile({ job, snapshot: { records: t.records } }).state, "confirmed");
+});
+
 test("other slices and single part records do not move file_id", () => {
     const t = tree([file("a", { file_id: 2, parity: parity() })]);
     t.commitSwaps({ recordId: "a", startedParts, swaps: [{ kind: "data", ordinal: 1, oldId: 2, newId: 12 }] });

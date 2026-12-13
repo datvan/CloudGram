@@ -242,7 +242,7 @@ test("slice download reports mismatch and aborts its temporary output", async ()
         const console = { log() {} };
         const { downloadIntegrity, downloadParts, encryptedRange, filePart } = transfer;
         const Api = { InputDocumentFileLocation: class { constructor(x) { Object.assign(this, x); } } };
-        const getRecord = () => ({ file_id: 0, parts: records });
+        const getRecord = () => ({ file_id: 0, parts: records, parity: { retired: [99] } });
         const messagesOf = () => [0, 1, 2];
         const Store = { dispatch: action => actions.push(action) };
         const downloadProgress = (id, percentage) => ({ type: "DOWNLOADING", percentage });
@@ -276,6 +276,9 @@ test("slice download reports mismatch and aborts its temporary output", async ()
     await assert.rejects(fetchFile("test", 0, { client }), {
         code: "SLICE_HASH_MISMATCH",
         slice: 2,
+    });
+    await assert.rejects(fetchFile("test", 99, { client }), {
+        code: "SLICE_HASH_MISMATCH", slice: 2,
     });
     assert.equal(aborted, true);
     assert.equal(

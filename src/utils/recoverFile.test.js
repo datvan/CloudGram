@@ -368,6 +368,7 @@ test("reconcile crash between commit and journal update", async () => {
 test("reconcile discovers a linked record eligible only during commit", async () => {
     for (const revert of [false, true]) {
         const f = await setup();
+        f.records.forEach((r) => { r.file_id = r.parts[0].id; });
         const original = structuredClone(f.records[1]);
         f.records[1].parts[0].enc = "different";
         f.store.remove(f.record.parts[0].id);
@@ -402,12 +403,14 @@ test("reconcile discovers a linked record eligible only during commit", async ()
         assert.ok(
             (await f.journal.listOpen())[0].swaps[0].fileIds.includes("b"),
         );
+        assert.ok((await f.journal.listOpen())[0].swaps[0].fileIdRecords.includes("b"));
         if (revert) {
             assert.equal(
                 (await reconcileRecoverJobs(args))[0].state,
                 "reapplied",
             );
             assert.equal(f.records[1].parts[0].id, f.records[0].parts[0].id);
+            assert.equal(f.records[1].file_id, f.records[0].file_id);
         }
         assert.equal((await reconcileRecoverJobs(args))[0].state, "confirmed");
     }
