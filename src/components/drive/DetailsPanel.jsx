@@ -9,6 +9,7 @@ import { FileIcon } from "./FileIcon";
 import EncryptionBadge from "./EncryptionBadge";
 import LabelChips from "./LabelChips";
 import IntegrityRow from "./IntegrityRow";
+import ProtectionRow from "./ProtectionRow";
 import { SLICE_INTEGRITY } from "../../config/features";
 import { useDrive } from "../../services/drive";
 import { formatDateTime, formatSize } from "../../utils/format";
@@ -181,6 +182,7 @@ export default function DetailsPanel({ items, folderName, onClose }) {
                         {SLICE_INTEGRITY && single.type === "file" && single.parts?.length > 1 && (
                             <IntegrityRow key={single.id} record={single} />
                         )}
+                        {SLICE_INTEGRITY && single.type === "file" && single.parts?.length > 1 && <ProtectionRow key={single.id} record={single} />}
                     </>
                 )}
             </Box>

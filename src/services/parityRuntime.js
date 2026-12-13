@@ -44,6 +44,7 @@ export function createParityRuntime(deps = {}) {
                 journal,
                 commit,
                 engine,
+                recovery,
             ] = await Promise.all([
                 import("../config/features.js"),
                 import("./telegram.js"),
@@ -55,6 +56,7 @@ export function createParityRuntime(deps = {}) {
                 import("./protectJournal.js"),
                 import("./parityCommit.js"),
                 import("./protectFile.js"),
+                import("./recoverFile.js"),
             ]);
             return {
                 features,
@@ -67,6 +69,7 @@ export function createParityRuntime(deps = {}) {
                 ...journal,
                 ...commit,
                 ...engine,
+                ...recovery,
             };
         });
     const setting =
@@ -123,6 +126,32 @@ export function createParityRuntime(deps = {}) {
         const journal = d.createProtectJournal({ owner, key });
         return { client, key, getSnapshot, getRecord, update, commit, journal };
     }
+    async function runRecovery(
+        recordId,
+        { signal, onProgress } = {},
+        scanOnly,
+    ) {
+        const d = await load();
+        if (!(await available(d)) || signal?.aborted) return;
+        const common = await assemble(d);
+        const coder = d.createParityCoder();
+        try {
+            const sink = d.createOpfsSink();
+            return await d.recoverFile({
+                ...common,
+                recordId,
+                store: d.createTelegramDocumentStore({ client: common.client }),
+                coder,
+                openSink: sink.open,
+                estimateFreeBytes: sink.estimateFreeBytes,
+                signal,
+                onProgress,
+                scanOnly,
+            });
+        } finally {
+            coder.terminate();
+        }
+    }
     return {
         async isAvailable() {
             return available(await load());
@@ -154,11 +183,32 @@ export function createParityRuntime(deps = {}) {
                 coder.terminate();
             }
         },
+        scan(recordId, options) {
+            return runRecovery(recordId, options, true);
+        },
+        recover(recordId, options) {
+            return runRecovery(recordId, options, false);
+        },
         async reconcile() {
             const d = await load();
             if (!(await available(d))) return;
             const { journal, getSnapshot, commit } = await assemble(d);
-            return d.reconcileProtectJobs({ journal, getSnapshot, commit });
+            const args = { journal, getSnapshot, commit };
+            const results = [];
+            for (const reconcile of [
+                d.reconcileProtectJobs,
+                d.reconcileRecoverJobs,
+            ]) {
+                try {
+                    results.push({
+                        status: "fulfilled",
+                        value: await reconcile(args),
+                    });
+                } catch (reason) {
+                    results.push({ status: "rejected", reason });
+                }
+            }
+            return results;
         },
     };
 }

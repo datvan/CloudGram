@@ -123,3 +123,69 @@ test("serial queue continues after failure", async () => {
     await second;
     assert.deepEqual(events, ["start1", "end1", "start2"]);
 });
+
+test("scan and recover forward dependencies and terminate coder", async () => {
+    const calls = [];
+    let terminated = 0;
+    const { d } = fixture({
+        createParityCoder: () => ({ terminate: () => terminated++ }),
+        recoverFile: async (args) => {
+            calls.push(args);
+            return args.scanOnly;
+        },
+    });
+    const runtime = createParityRuntime({
+        load: async () => d,
+        hasOpfs: () => true,
+    });
+    const signal = new AbortController().signal;
+    const onProgress = () => {};
+    assert.equal(await runtime.scan("file", { signal, onProgress }), true);
+    assert.equal(await runtime.recover("file", { signal, onProgress }), false);
+    for (const call of calls) {
+        assert.equal(call.recordId, "file");
+        assert.equal(call.signal, signal);
+        assert.equal(call.onProgress, onProgress);
+        assert.equal(call.key, "key");
+        for (const key of [
+            "store",
+            "coder",
+            "journal",
+            "commit",
+            "openSink",
+            "estimateFreeBytes",
+        ])
+            assert.ok(call[key]);
+    }
+    assert.equal(terminated, 2);
+    d.recoverFile = async () => {
+        throw new Error("failure");
+    };
+    await assert.rejects(runtime.scan("file"), /failure/);
+    assert.equal(terminated, 3);
+});
+
+test("reconcile invokes both jobs even if either fails", async () => {
+    for (const failing of ["protect", "recover"]) {
+        const calls = [];
+        const { d } = fixture({
+            reconcileProtectJobs: () => {
+                calls.push("protect");
+                if (failing === "protect") throw Error("failure");
+            },
+            reconcileRecoverJobs: () => {
+                calls.push("recover");
+                if (failing === "recover") throw Error("failure");
+            },
+        });
+        const result = await createParityRuntime({
+            load: async () => d,
+            hasOpfs: () => true,
+        }).reconcile();
+        assert.deepEqual(calls, ["protect", "recover"]);
+        assert.equal(
+            result.filter((item) => item.status === "rejected").length,
+            1,
+        );
+    }
+});
