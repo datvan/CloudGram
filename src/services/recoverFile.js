@@ -139,8 +139,22 @@ export async function recoverFile({
                         ordinal
                     ].id,
                     startedParts,
+                    ...(kind === "data"
+                        ? {
+                              size: record.parts[ordinal].size,
+                              enc: record.parts[ordinal].enc,
+                              partsHash: record.parts[ordinal].partsHash,
+                          }
+                        : {}),
                     fileIds: commit.affectedRecords({
                         kind,
+                        ...(kind === "data"
+                            ? {
+                                  size: record.parts[ordinal].size,
+                                  enc: record.parts[ordinal].enc,
+                                  partsHash: record.parts[ordinal].partsHash,
+                              }
+                            : {}),
                         oldId: (kind === "data" ? record.parts : parity.parts)[
                             ordinal
                         ].id,
@@ -209,6 +223,13 @@ export async function recoverFile({
                 ordinal: shard.ordinal,
                 oldId,
                 newId: uploadedShard.id,
+                ...(shard.kind === "data"
+                    ? {
+                          size: record.parts[shard.ordinal].size,
+                          enc: record.parts[shard.ordinal].enc,
+                          partsHash: record.parts[shard.ordinal].partsHash,
+                      }
+                    : {}),
             });
             uploaded.push(uploadedShard);
         }
@@ -356,6 +377,9 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
                     oldId: p.oldId,
                     newId: sent?.id,
                     ...(p.kind === "index" ? { newHash: job.indexHash } : {}),
+                    ...(p.kind === "data" && "size" in p
+                        ? { size: p.size, enc: p.enc, partsHash: p.partsHash }
+                        : {}),
                     fileIds: p.fileIds,
                 };
             });
@@ -381,7 +405,8 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
                     swaps,
                     startedParts: plan[0].startedParts,
                 });
-                job = await journal.getJob(job.jobId);
+                results.push({ jobId: job.jobId, state: "committed" });
+                continue;
             }
         }
         if (job.state !== "committed-unconfirmed") continue;
@@ -393,10 +418,7 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
         if (state === "confirmed") await journal.confirm(job.jobId);
         else if (state === "reapply") {
             await commit.reapply({ job, recordIds: outcome.recordIds });
-            state = (
-                await commit.reconcile({ job, snapshot: await getSnapshot() })
-            ).state;
-            if (state === "confirmed") await journal.confirm(job.jobId);
+            state = "reapplied";
         }
         results.push({ jobId: job.jobId, state });
     }

@@ -268,6 +268,20 @@ test("reconcile crash between commit and journal update", async () => {
                 commit: f.commit,
             })
         )[0].state,
+        "committed",
+    );
+    assert.equal(
+        (await f.journal.listOpen())[0].state,
+        "committed-unconfirmed",
+    );
+    assert.equal(
+        (
+            await reconcileRecoverJobs({
+                journal: f.journal,
+                getSnapshot: f.getSnapshot,
+                commit: f.commit,
+            })
+        )[0].state,
         "confirmed",
     );
     assert.deepEqual(f.store.deleted, []);
@@ -302,4 +316,24 @@ test("reconcile confirms committed job and abort cleans sinks", async () => {
     assert.equal(g.sink.list().length, 0);
     assert.deepEqual(f.store.deleted, []);
     assert.deepEqual(g.store.deleted, []);
+});
+
+test("reapply waits for another reconciliation before confirmation", async () => {
+    const f = await setup();
+    f.store.remove(f.record.parts[0].id);
+    f.setFailUpdate(true);
+    await assert.rejects(recoverFile(f.args));
+    f.setFailUpdate(false);
+    const args = {
+        journal: f.journal,
+        getSnapshot: f.getSnapshot,
+        commit: f.commit,
+    };
+    assert.equal((await reconcileRecoverJobs(args))[0].state, "reapplied");
+    assert.equal(
+        (await f.journal.listOpen())[0].state,
+        "committed-unconfirmed",
+    );
+    assert.equal((await reconcileRecoverJobs(args))[0].state, "confirmed");
+    assert.deepEqual(await f.journal.listOpen(), []);
 });

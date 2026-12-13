@@ -208,6 +208,11 @@ export function createParityRuntime(deps = {}) {
                     results.push({ status: "rejected", reason });
                 }
             }
+            if (results.some((result) => result.status === "rejected")) {
+                const error = new Error("reconcile failed");
+                error.results = results;
+                throw error;
+            }
             return results;
         },
     };

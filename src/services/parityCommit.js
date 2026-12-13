@@ -58,9 +58,15 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
         );
         return write(records.map((r) => [r.id, { parity }]));
     };
+    const matchesPart = (part, swap) =>
+        part.id === swap.oldId &&
+        (!("size" in swap) ||
+            (part.size === swap.size &&
+                part.enc === swap.enc &&
+                (!part.partsHash || part.partsHash === swap.partsHash)));
     const matchesSwap = (r, swap) =>
         swap.kind === "data"
-            ? r.parts?.some((p) => p.id === swap.oldId)
+            ? r.parts?.some((p) => matchesPart(p, swap))
             : validateParity(r.parity).ok &&
               (swap.kind === "index"
                   ? r.parity.indexId === swap.oldId
@@ -95,7 +101,11 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                     const targets = swap.kind === "data" ? parts : parity.parts;
                     let matched = false;
                     for (const part of targets)
-                        if (part.id === swap.oldId) {
+                        if (
+                            swap.kind === "data"
+                                ? matchesPart(part, swap)
+                                : part.id === swap.oldId
+                        ) {
                             part.id = swap.newId;
                             matched = true;
                         }

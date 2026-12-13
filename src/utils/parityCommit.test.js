@@ -333,3 +333,30 @@ test("reconcile uses baseline persisted by the real journal", async () => {
         { state: "conflict", recordIds: ["a"] },
     );
 });
+
+test("data swaps respect slice metadata", () => {
+    const b = file("b", {
+        parts: [
+            { id: 1, size: 99, enc: "key", partsHash: "digest" },
+            { id: 2, size: 8 },
+        ],
+    });
+    const t = tree([file("a", { parity: parity() }), b, file("c")]);
+    t.commitSwaps({
+        recordId: "a",
+        startedParts,
+        swaps: [
+            {
+                kind: "data",
+                ordinal: 0,
+                oldId: 1,
+                newId: 11,
+                size: 10,
+                enc: "key",
+                partsHash: "digest",
+            },
+        ],
+    });
+    assert.deepEqual(t.records[1], b);
+    assert.equal(t.records[2].parts[0].id, 11);
+});

@@ -301,21 +301,20 @@ export async function reconcileProtectJobs({ journal, getSnapshot, commit }) {
             const sharing = records.filter((r) =>
                 sameParts(r, job.startedParts),
             );
-            const conflicts = sharing.some(
-                (r) =>
-                    validateParity(r.parity).ok && r.parity.uuid !== job.uuid,
-            );
             const missing = sharing.filter((r) => !validateParity(r.parity).ok);
-            if (!sharing.length || conflicts) state = "conflict";
+            if (!sharing.length) state = "conflict";
             else {
-                if (missing.length)
+                if (missing.length) {
                     await commit.commitParity({
                         recordId: missing[0].id,
                         startedParts: job.startedParts,
                         parity: job.parity,
                     });
-                await journal.confirm(job.jobId);
-                state = "confirmed";
+                    state = "reapplied";
+                } else {
+                    await journal.confirm(job.jobId);
+                    state = "confirmed";
+                }
             }
         } else if (
             state === "started" &&

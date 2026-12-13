@@ -209,3 +209,12 @@ test("abort and concurrent failures drain reads and discard sinks", async () => 
         }
     }
 });
+
+test("changed id cannot provide missing expected hash", async () => {
+    const f = await setup();
+    f.store.remove(f.record.parts[0].id);
+    const scan = await scanShards(f);
+    delete f.record.parts[0].partsHash;
+    f.index.shards[0].id += 10000;
+    await assert.rejects(run(f, { scan }), { code: "UNVERIFIABLE" });
+});

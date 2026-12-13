@@ -47,8 +47,9 @@ export async function scanShards({
                     candidate.size !== shard.expectedSize ||
                     candidate.partHashes?.length !==
                         Math.max(1, Math.ceil(shard.expectedSize / PART)) ||
-                    (entries[i].partsHash &&
-                        candidate.partsHash !== entries[i].partsHash) ||
+                    (entries[i].partsHash
+                        ? candidate.partsHash !== entries[i].partsHash
+                        : candidate.id !== entries[i].id) ||
                     !(await tableTrusted(candidate))
                 )
                     return null;

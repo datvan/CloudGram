@@ -178,14 +178,39 @@ test("reconcile invokes both jobs even if either fails", async () => {
                 if (failing === "recover") throw Error("failure");
             },
         });
-        const result = await createParityRuntime({
-            load: async () => d,
-            hasOpfs: () => true,
-        }).reconcile();
+        let result;
+        await assert.rejects(
+            createParityRuntime({
+                load: async () => d,
+                hasOpfs: () => true,
+            }).reconcile(),
+            (error) => {
+                result = error.results;
+                return error.message === "reconcile failed";
+            },
+        );
         assert.deepEqual(calls, ["protect", "recover"]);
         assert.equal(
             result.filter((item) => item.status === "rejected").length,
             1,
         );
     }
+});
+
+test("reconcile failure remains retryable and includes results", async () => {
+    const { d } = fixture({
+        reconcileProtectJobs: async () => {
+            throw new Error("offline");
+        },
+        reconcileRecoverJobs: async () => ["ok"],
+    });
+    const runtime = createParityRuntime({
+        load: async () => d,
+        hasOpfs: () => true,
+    });
+    await assert.rejects(
+        runtime.reconcile(),
+        (e) =>
+            e.message === "reconcile failed" && e.results[1].value[0] === "ok",
+    );
 });

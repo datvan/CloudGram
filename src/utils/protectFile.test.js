@@ -228,6 +228,16 @@ test("reconcile committed crash and reapply lost parity", async (t) => {
                 commit: f.commit,
             })
         )[0].state,
+        "reapplied",
+    );
+    assert.equal(
+        (
+            await reconcileProtectJobs({
+                journal: f.journal,
+                getSnapshot: f.getSnapshot,
+                commit: f.commit,
+            })
+        )[0].state,
         "confirmed",
     );
 });
@@ -241,14 +251,16 @@ test("reconcile restores parity on a single stale link and confirms", async (t) 
         commit: f.commit,
     });
     assert.equal(f.records[1].parity.uuid, f.records[0].parity.uuid);
-    assert.equal(result[0].state, "confirmed");
-    assert.deepEqual(
-        await reconcileProtectJobs({
-            journal: f.journal,
-            getSnapshot: f.getSnapshot,
-            commit: f.commit,
-        }),
-        [],
+    assert.equal(result[0].state, "reapplied");
+    assert.equal(
+        (
+            await reconcileProtectJobs({
+                journal: f.journal,
+                getSnapshot: f.getSnapshot,
+                commit: f.commit,
+            })
+        )[0].state,
+        "confirmed",
     );
 });
 
@@ -300,9 +312,30 @@ test("verification failure and partial commit retain messages", async (t) => {
                 getSnapshot: f.getSnapshot,
                 commit: f.commit,
             });
-            assert.equal(result[0].state, "confirmed");
+            assert.equal(result[0].state, "reapplied");
             assert.equal(f.records[1].parity.uuid, f.records[0].parity.uuid);
         }
         assert.equal(f.sink.list().length, 0);
     }
+});
+
+test("reapply preserves different valid parity and confirms later", async (t) => {
+    const f = await fixture(t);
+    const { parity } = await protectFile(f.args);
+    const other = { ...parity, uuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+    f.records[0].parity = other;
+    delete f.records[1].parity;
+    const args = {
+        journal: f.journal,
+        getSnapshot: f.getSnapshot,
+        commit: f.commit,
+    };
+    assert.equal((await reconcileProtectJobs(args))[0].state, "reapplied");
+    assert.deepEqual(f.records[0].parity, other);
+    assert.deepEqual(f.records[1].parity, parity);
+    assert.equal(
+        (await f.journal.listOpen())[0].state,
+        "committed-unconfirmed",
+    );
+    assert.equal((await reconcileProtectJobs(args))[0].state, "confirmed");
 });

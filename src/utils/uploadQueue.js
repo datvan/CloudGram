@@ -461,13 +461,19 @@ export async function reconcileParityScope(
     current,
     reconcile,
     log,
+    queue = (job) => job(),
 ) {
     if (!scope || done.has(scope) || pending.has(scope)) return;
     pending.add(scope);
     try {
         if (scope !== current()) return;
-        await reconcile();
-        done.add(scope);
+        const results = await queue(() => {
+            if (scope !== current()) throw new Error("Upload account changed");
+            return reconcile();
+        });
+        if (!results?.some((result) =>
+            result.value?.some((job) => ["reapplied", "committed"].includes(job.state)),
+        )) done.add(scope);
     } catch (error) {
         done.delete(scope);
         log(error);
@@ -505,6 +511,7 @@ onClientChange((client) => {
             uploadScope,
             () => parityRuntime.reconcile(),
             (error) => console.log(error),
+            queueParity,
         );
         pump();
     }

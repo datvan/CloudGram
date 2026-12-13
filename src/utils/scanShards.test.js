@@ -217,3 +217,12 @@ test("read errors, abort, read ahead and drained failures", async () => {
         process.off("unhandledRejection", listener);
     }
 });
+
+test("changed id needs record hash to trust index table", async () => {
+    const f = await fixture();
+    f.index.shards[0].id += 10000;
+    delete f.record.parts[0].partsHash;
+    assert.equal((await scan(f)).shards[0].status, "unknown");
+    f.record.parts[0].partsHash = f.index.shards[0].partsHash;
+    assert.equal((await scan(f)).shards[0].status, "ok");
+});

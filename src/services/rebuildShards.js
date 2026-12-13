@@ -97,8 +97,9 @@ export async function rebuildShards({
                     !candidate ||
                     candidate.partHashes?.length !==
                         Math.max(1, Math.ceil(s.expectedSize / PART)) ||
-                    (entries[i].partsHash &&
-                        candidate.partsHash !== entries[i].partsHash) ||
+                    (entries[i].partsHash
+                        ? candidate.partsHash !== entries[i].partsHash
+                        : candidate.id !== entries[i].id) ||
                     !(await tableTrusted(candidate))
                 )
                     return null;
@@ -110,7 +111,8 @@ export async function rebuildShards({
             entries[i].alg === ALG && entries[i].partsHash
                 ? entries[i].partsHash
                 : s.kind === "data"
-                  ? candidates[i]?.alg === ALG &&
+                  ? candidates[i]?.id === entries[i].id &&
+                    candidates[i]?.alg === ALG &&
                     /^[0-9a-f]{64}$/.test(candidates[i]?.partsHash)
                       ? candidates[i].partsHash
                       : null
