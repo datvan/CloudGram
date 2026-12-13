@@ -92,6 +92,14 @@ not rebuild the index by itself.
 - With M=1, parity requires about 33% extra shard storage for three equally
   sized slices, or 50% for two; unequal slices and the index change the actual
   overhead. Protection also downloads the data and uploads parity.
+- Linked copies that share slices are an edge area. After a crashed recovery, a
+  stale device can still restore the old id on one linked copy before the next
+  reconcile, so that copy points at the damaged slice again until protection or
+  recovery is run on it. If a linked copy is deleted or trashed between upload
+  and commit, the job is closed and its new ids stay referenced by the main
+  record; `listOrphans({ snapshot })` hides ids that any record still uses.
+- Reading through the shared-Telegram proxy was measured at about 2 MB/s on the
+  first real test, so scanning or recovering a 2 GB file takes tens of minutes.
 
 ## Module map
 
