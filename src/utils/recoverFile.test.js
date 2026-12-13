@@ -204,6 +204,19 @@ test("missing index and data creates a new index", async () => {
     assert.ok(f.records[0].parity.retired.includes(old));
     assert.deepEqual(f.store.deleted, []);
 });
+test("metadata mismatch leaves linked record untouched and confirms recovery", async () => {
+    const f = await setup();
+    f.records[1].parts[0].enc = "different";
+    const before = structuredClone(f.records[1]);
+    f.store.remove(f.record.parts[0].id);
+    f.store.remove(f.record.parity.indexId);
+    const result = await recoverFile(f.args);
+    assert.deepEqual(result.recordIds, ["a"]);
+    assert.deepEqual(f.records[1], before);
+    const job = (await f.journal.listOpen())[0];
+    assert.ok(job.swaps.every((swap) => !swap.fileIds.includes("b")));
+    assert.equal((await reconcileRecoverJobs({ journal: f.journal, getSnapshot: f.getSnapshot, commit: f.commit }))[0].state, "confirmed");
+});
 test("unrecoverable and upload mismatch leave records intact", async () => {
     for (const mismatch of [false, true]) {
         const f = await setup();
@@ -360,7 +373,7 @@ test("recovery conflicts become orphans", async () => {
         else f.records[0].parts[0].enc = "changed";
         const result = await reconcileRecoverJobs({ journal: f.journal, getSnapshot: f.getSnapshot, commit: f.commit });
         assert.equal(result[0].state, "abandoned-conflict");
-        assert.deepEqual(await f.journal.listOrphans(), [9999]);
+        assert.deepEqual(await f.journal.listOrphans({ snapshot: f.getSnapshot() }), [9999]);
         assert.deepEqual(f.store.deleted, []);
     }
 });

@@ -32,6 +32,17 @@ const job = (jobId) => ({
 });
 const sent = (ordinal, id) => ({ ordinal, kind: "parity", id, size: 10 });
 
+test("orphan listing requires snapshot and excludes live references", async () => {
+    const journal = createProtectJournal({ owner: "alice", key: await vaultKey(), store: memoryStore() });
+    await journal.startJob(job("abandoned"));
+    await journal.markSent("abandoned", sent(0, 10));
+    await journal.markSent("abandoned", sent(1, 20));
+    await journal.abandon("abandoned");
+    await assert.rejects(journal.listOrphans(), { message: "listOrphans needs a snapshot" });
+    assert.deepEqual(await journal.listOrphans({ snapshot: { records: [{ id: "f", type: "file", file_id: 10 }] } }), [20]);
+    assert.deepEqual(await journal.listOrphansRaw(), [10, 20]);
+});
+
 test("state machine, idempotency, orphan listing and restart", async () => {
     const store = memoryStore();
     const key = await vaultKey();
@@ -55,7 +66,7 @@ test("state machine, idempotency, orphan listing and restart", async () => {
     });
     journal = createProtectJournal({ owner: "alice", key, store });
     assert.deepEqual((await journal.getJob("active")).sent, [sent(0, 10)]);
-    assert.deepEqual(await journal.listOrphans(), [10, 12, 20]);
+    assert.deepEqual(await journal.listOrphans({ snapshot: { records: [] } }), [10, 12, 20]);
     assert.equal(
         (await journal.getJob("committed")).state,
         "committed-unconfirmed",
@@ -65,7 +76,7 @@ test("state machine, idempotency, orphan listing and restart", async () => {
         (await journal.listOpen()).map((item) => item.jobId),
         ["active", "abandoned"],
     );
-    assert.deepEqual(await journal.listOrphans(), [10, 12, 20]);
+    assert.deepEqual(await journal.listOrphans({ snapshot: { records: [] } }), [10, 12, 20]);
     const rows = await store.list();
     assert.equal(JSON.stringify(rows).includes('"fileId"'), false);
 });
@@ -78,7 +89,7 @@ test("owner isolation and illegal transitions", async () => {
     await alice.startJob(job("same"));
     assert.equal(await bob.getJob("same"), null);
     assert.deepEqual(await bob.listOpen(), []);
-    assert.deepEqual(await bob.listOrphans(), []);
+    assert.deepEqual(await bob.listOrphans({ snapshot: { records: [] } }), []);
     await bob.startJob(job("same"));
     await assert.rejects(alice.startJob(job("same")), /exists/);
     await assert.rejects(alice.confirm("same"), /not committed/);
@@ -106,7 +117,7 @@ test("concurrent writes keep every sent id", async () => {
         a.markSent("job", sent(0, 1)),
         b.markSent("job", sent(1, 2)),
     ]);
-    assert.deepEqual(new Set(await a.listOrphans()), new Set([1, 2]));
+    assert.deepEqual(new Set(await a.listOrphans({ snapshot: { records: [] } })), new Set([1, 2]));
 });
 
 test("committed baseline and parity survive restart; absent fields remain undefined", async () => {

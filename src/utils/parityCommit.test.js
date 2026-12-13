@@ -375,3 +375,24 @@ test("unguarded swaps without metadata stay on main record", () => {
     t.commitSwaps({ recordId: "a", startedParts, swaps: [{ kind: "data", ordinal: 0, oldId: 1, newId: 11 }] });
     assert.equal(t.records[1].parts[0].id, 1);
 });
+
+test("one mismatched data swap excludes entire linked record during commit and reapply", () => {
+    for (const field of ["size", "enc", "partsHash"]) {
+        const a = file("a", { parity: parity() });
+        const b = file("b", { parity: parity() });
+        b.parts[0][field] = "different";
+        const before = structuredClone(b);
+        const t = tree([a, b]);
+        const swaps = [
+            { kind: "data", ordinal: 0, oldId: 1, newId: 11, size: 10, enc: "key", partsHash: "digest", fileIds: ["a", "b"] },
+            { kind: "parity", ordinal: 0, oldId: 30, newId: 31, fileIds: ["a", "b"] },
+            { kind: "index", oldId: 40, newId: 41, fileIds: ["a", "b"] },
+        ];
+        assert.deepEqual(t.commitSwaps({ recordId: "a", startedParts, swaps }), ["a"]);
+        assert.deepEqual(t.records[1], before);
+        const job = { fileId: "a", startedParts, swaps };
+        assert.deepEqual(t.reconcile({ job, snapshot: { records: t.records } }), { state: "confirmed" });
+        assert.deepEqual(t.reapply({ job, recordIds: ["b"] }), []);
+        assert.deepEqual(t.records[1], before);
+    }
+});

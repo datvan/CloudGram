@@ -64,7 +64,7 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
     const matchesPart = (part, swap) =>
         part.id === swap.oldId &&
         (!Object.hasOwn(swap, "size") || part.size === swap.size) &&
-        (!(Object.hasOwn(swap, "size") || Object.hasOwn(swap, "enc")) || part.enc === swap.enc) &&
+        (!(Object.hasOwn(swap, "size") || Object.hasOwn(swap, "enc")) || (part.enc ?? null) === (swap.enc ?? null)) &&
         (!Object.hasOwn(swap, "partsHash") || part.partsHash === swap.partsHash);
     const matchesSwap = (r, swap) =>
         swap.kind === "data"
@@ -79,9 +79,18 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
             .records.filter((r) => liveFile(r) && matchesSwap(r, swap) &&
                 (swap.kind !== "data" || hasMetadata(swap) || r.id === swap.recordId))
             .map((r) => r.id);
+    const skipped = (r, swaps, mainId) => r.id !== mainId && swaps.some((s) =>
+        s.kind === "data" && r.parts?.some((p) => p.id === s.oldId) &&
+        (!hasMetadata(s) || !r.parts.some((p) => matchesPart(p, s))),
+    );
+    const addressSwaps = (swaps, mainId) => {
+        const excluded = new Set(getSnapshot().records.filter((r) => skipped(r, swaps, mainId)).map((r) => r.id));
+        return swaps.map((s) => ({ ...s, fileIds: affectedRecords({ ...s, recordId: mainId }).filter((id) => !excluded.has(id)) }));
+    };
     const changesFor = (records, swaps, mainId) => {
         const changes = [];
         for (const r of records) {
+            if (skipped(r, swaps, mainId)) continue;
             const parts = r.parts?.map((p) => ({ ...p })) ?? [];
             const validParity = validateParity(r.parity).ok;
             const parity = validParity
@@ -185,6 +194,7 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                 conflicts.push(id);
                 continue;
             }
+            if (skipped(r, swaps, job.fileId)) continue;
             if (relevant.some((s) => s.kind === "data" &&
                 r.parts?.some((p) => p.id === s.oldId) &&
                 !r.parts.some((p) => matchesPart(p, s)))) {
@@ -222,11 +232,12 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
         if (outcome.state === "conflict") throw new CommitError("CHANGED");
         return write(changesFor(snapshot.records.filter(
             (r) => liveFile(r) && recordIds.includes(r.id),
-        ), job.swaps));
+        ), job.swaps, job.fileId));
     };
     return {
         sharingRecords,
         affectedRecords,
+        addressSwaps,
         commitParity,
         commitSwaps,
         reconcile,

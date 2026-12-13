@@ -1,4 +1,5 @@
 import { decryptJson, encryptJson } from "./crypto.js";
+import { unreferencedOrphans } from "../utils/orphans.js";
 
 const DB = "cloudgram-protect-journal";
 const STORE = "entries";
@@ -98,6 +99,12 @@ export function createProtectJournal({
         }
         return jobs;
     }
+    const listOrphansRaw = async () => {
+        const jobs = await all();
+        const ids = (job) => [...job.sent.map((item) => item.id), ...(job.indexId ? [job.indexId] : [])];
+        const committed = new Set(jobs.filter((job) => ["committed-unconfirmed", "done"].includes(job.state)).flatMap(ids));
+        return [...new Set(jobs.filter((job) => ["started", "abandoned"].includes(job.state)).flatMap(ids))].filter((id) => !committed.has(id));
+    };
     return {
         startJob: async ({
             jobId,
@@ -209,30 +216,12 @@ export function createProtectJournal({
         getJob: async (id) => (await read(id))?.job ?? null,
         listOpen: async () =>
             (await all()).filter((job) => job.state !== "done"),
-        // Every consumer must filter through unreferencedOrphans before showing
-        // or acting on these IDs. The app never deletes them automatically.
-        listOrphans: async () => {
-            const jobs = await all();
-            const ids = (job) => [
-                ...job.sent.map((item) => item.id),
-                ...(job.indexId ? [job.indexId] : []),
-            ];
-            const committed = new Set(
-                jobs
-                    .filter((job) =>
-                        ["committed-unconfirmed", "done"].includes(job.state),
-                    )
-                    .flatMap(ids),
-            );
-            return [
-                ...new Set(
-                    jobs
-                        .filter((job) =>
-                            ["started", "abandoned"].includes(job.state),
-                        )
-                        .flatMap(ids),
-                ),
-            ].filter((id) => !committed.has(id));
+        // Unsafe for any action: includes IDs still referenced by live records.
+        listOrphansRaw,
+        listOrphans: async (options) => {
+            const snapshot = options?.snapshot;
+            if (!snapshot) throw new Error("listOrphans needs a snapshot");
+            return unreferencedOrphans(await listOrphansRaw(), snapshot);
         },
     };
 }

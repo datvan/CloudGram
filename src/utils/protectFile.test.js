@@ -164,7 +164,7 @@ test("changed record leaves uploaded messages as orphans", async (t) => {
     });
     const [job] = await f.journal.listOpen();
     assert.equal(job.state, "abandoned");
-    assert.equal((await f.journal.listOrphans()).length, 2);
+    assert.equal((await f.journal.listOrphans({ snapshot: f.getSnapshot() })).length, 2);
     assert.equal(f.sink.list().length, 0);
 });
 
@@ -304,7 +304,7 @@ test("verification failure and partial commit retain messages", async (t) => {
             mode === "partial" ? "committed-unconfirmed" : "abandoned",
         );
         if (mode === "verify")
-            assert.ok((await f.journal.listOrphans()).length > 0);
+            assert.ok((await f.journal.listOrphans({ snapshot: f.getSnapshot() })).length > 0);
         else {
             f.setFailUpdate(false);
             const result = await reconcileProtectJobs({
@@ -347,7 +347,8 @@ test("superseded protection is abandoned and uploads remain orphans", async (t) 
     const result = await reconcileProtectJobs({ journal: f.journal, getSnapshot: f.getSnapshot, commit: f.commit });
     assert.equal(result[0].state, "superseded");
     assert.equal(result[0].referenced, true);
-    assert.deepEqual(new Set(await f.journal.listOrphans()), new Set([parity.indexId, ...parity.parts.map((p) => p.id)]));
+    assert.deepEqual(new Set(await f.journal.listOrphansRaw()), new Set([parity.indexId, ...parity.parts.map((p) => p.id)]));
+    assert.deepEqual(await f.journal.listOrphans({ snapshot: f.getSnapshot() }), []);
 });
 
 test("protection conflict and no-op are abandoned", async (t) => {
@@ -361,6 +362,6 @@ test("protection conflict and no-op are abandoned", async (t) => {
         const commit = mode === "noop" ? { ...f.commit, commitParity: async () => [] } : f.commit;
         const result = await reconcileProtectJobs({ journal: f.journal, getSnapshot: f.getSnapshot, commit });
         assert.equal(result[0].state, `abandoned-${mode}`);
-        assert.ok((await f.journal.listOrphans()).length);
+        assert.ok((await f.journal.listOrphansRaw()).length);
     }
 });

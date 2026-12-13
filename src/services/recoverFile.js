@@ -127,7 +127,7 @@ export async function recoverFile({
             uuid: parity.uuid,
             k: parity.k,
             m: parity.m,
-            plannedShards: [
+            plannedShards: commit.addressSwaps([
                 ...result.rebuilt.map(({ kind, ordinal, expectedSize }) => ({
                     kind,
                     ordinal,
@@ -139,7 +139,7 @@ export async function recoverFile({
                     ...(kind === "data"
                         ? {
                               size: record.parts[ordinal].size,
-                              enc: record.parts[ordinal].enc,
+                              enc: record.parts[ordinal].enc ?? null,
                               partsHash: record.parts[ordinal].partsHash,
                           }
                         : {}),
@@ -149,7 +149,7 @@ export async function recoverFile({
                         ...(kind === "data"
                             ? {
                                   size: record.parts[ordinal].size,
-                                  enc: record.parts[ordinal].enc,
+                                  enc: record.parts[ordinal].enc ?? null,
                                   partsHash: record.parts[ordinal].partsHash,
                               }
                             : {}),
@@ -172,7 +172,7 @@ export async function recoverFile({
                           },
                       ]
                     : []),
-            ],
+            ], recordId),
         });
         started = true;
         const swaps = [],
@@ -224,7 +224,7 @@ export async function recoverFile({
                 ...(shard.kind === "data"
                     ? {
                           size: record.parts[shard.ordinal].size,
-                          enc: record.parts[shard.ordinal].enc,
+                          enc: record.parts[shard.ordinal].enc ?? null,
                           partsHash: record.parts[shard.ordinal].partsHash,
                       }
                     : {}),
@@ -298,15 +298,12 @@ export async function recoverFile({
             throw new RecoverError("VERIFY_FAILED");
         }
         let recordIds;
-        const intendedSwaps = swaps.map((s) => ({
-            ...s,
-            fileIds: commit.affectedRecords({ ...s, recordId }),
-        }));
+        const intendedSwaps = commit.addressSwaps(swaps, recordId);
         try {
             recordIds = await commit.commitSwaps({
                 recordId,
                 startedParts,
-                swaps,
+                swaps: intendedSwaps,
             });
         } catch (error) {
             if (error?.name !== "CommitError") throw error;
