@@ -22,9 +22,10 @@ export const buildCaption = (kind, uuid) =>
 
 export function isRecoveryDocument(name, caption) {
     if (typeof name !== "string" || typeof caption !== "string") return null;
-    const parity = parityNamePattern.exec(name);
+    const normalizedName = name.replaceAll("_", "-");
+    const parity = parityNamePattern.exec(normalizedName);
     if (parity && caption === `${PARITY_CAPTION} ${parity[1]}`) return "parity";
-    const index = indexNamePattern.exec(name);
+    const index = indexNamePattern.exec(normalizedName);
     if (index && caption === `${INDEX_CAPTION} ${index[1]}`) return "index";
     return null;
 }

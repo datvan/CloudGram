@@ -43,7 +43,7 @@ async function load(path, extra = "") {
 test("import excludes recovery and every referenced id, preserving ordinary files and exclusions", async () => {
     const messages = [
         document(1, parity, `cgparity1 ${uuid}`),
-        document(2, index, `cgrindex1 ${uuid}`),
+        document(2, index.replaceAll("-", "_"), `cgrindex1 ${uuid}`),
         document(3, parity),
         document(4, "ordinary.bin", `cgparity1 ${uuid}`),
         document(5, "part.bin"),

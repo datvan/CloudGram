@@ -59,6 +59,29 @@ test("recovery names and captions require both matching identity and marker", ()
         assert.equal(isRecoveryDocument(name, caption), null);
 });
 
+test("recovery names accept underscore and mixed separators with exact captions", () => {
+    const index = buildIndexName(uuid).replaceAll("-", "_");
+    const parity = buildParityName(uuid, 1).replaceAll("-", "_");
+    assert.equal(
+        isRecoveryDocument(index, buildCaption("index", uuid)),
+        "index",
+    );
+    assert.equal(
+        isRecoveryDocument(parity, buildCaption("parity", uuid)),
+        "parity",
+    );
+    assert.equal(
+        isRecoveryDocument(
+            `cloudgram-recovery_index-v1_${uuid}.bin`,
+            buildCaption("index", uuid),
+        ),
+        "index",
+    );
+    assert.equal(isRecoveryDocument(index, "wrong"), null);
+    assert.equal(isRecoveryDocument(index, ""), null);
+    assert.equal(isRecoveryDocument(index, buildCaption("index", other)), null);
+});
+
 test("parity IDs include retired IDs, filter invalid values and deduplicate", () => {
     assert.deepEqual(
         parityMessageIdsOf({
