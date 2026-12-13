@@ -351,6 +351,7 @@ test("data swaps respect slice metadata", () => {
                 ordinal: 0,
                 oldId: 1,
                 newId: 11,
+                guard: true,
                 size: 10,
                 enc: "key",
                 partsHash: "digest",

@@ -92,8 +92,7 @@ test("owner isolation and illegal transitions", async () => {
     );
     await assert.rejects(alice.abandon("same"), /not started/);
     await bob.markCommitted("same", { swaps: [] });
-    await assert.rejects(bob.abandon("same"), /not started/);
-    await bob.confirm("same");
+    assert.equal((await bob.abandon("same")).state, "abandoned");
     await assert.rejects(bob.confirm("same"), /not committed/);
 });
 

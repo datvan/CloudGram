@@ -339,3 +339,27 @@ test("reapply preserves different valid parity and confirms later", async (t) =>
     );
     assert.equal((await reconcileProtectJobs(args))[0].state, "confirmed");
 });
+
+test("superseded protection is abandoned and uploads remain orphans", async (t) => {
+    const f = await fixture(t);
+    const { parity } = await protectFile(f.args);
+    for (const record of f.records) record.parity = { ...parity, uuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+    const result = await reconcileProtectJobs({ journal: f.journal, getSnapshot: f.getSnapshot, commit: f.commit });
+    assert.equal(result[0].state, "superseded");
+    assert.deepEqual(new Set(await f.journal.listOrphans()), new Set([parity.indexId, ...parity.parts.map((p) => p.id)]));
+});
+
+test("protection conflict and no-op are abandoned", async (t) => {
+    for (const mode of ["conflict", "noop"]) {
+        const f = await fixture(t);
+        await protectFile(f.args);
+        for (const record of f.records) {
+            if (mode === "conflict") record.parts[0].id = 9999;
+            else delete record.parity;
+        }
+        const commit = mode === "noop" ? { ...f.commit, commitParity: async () => [] } : f.commit;
+        const result = await reconcileProtectJobs({ journal: f.journal, getSnapshot: f.getSnapshot, commit });
+        assert.equal(result[0].state, `abandoned-${mode}`);
+        assert.ok((await f.journal.listOrphans()).length);
+    }
+});

@@ -202,7 +202,10 @@ export function createProtectJournal({
                 return { ...job, state: "done" };
             }),
         abandon: (id) =>
-            update(id, (job) => ({ ...started(job), state: "abandoned" })),
+            update(id, (job) => ({
+                ...(job?.state === "committed-unconfirmed" ? job : started(job)),
+                state: "abandoned",
+            })),
         getJob: async (id) => (await read(id))?.job ?? null,
         listOpen: async () =>
             (await all()).filter((job) => job.state !== "done"),

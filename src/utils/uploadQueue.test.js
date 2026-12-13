@@ -96,3 +96,22 @@ test("reapplied jobs retry at next client change", async () => {
     assert.equal(done.has(scope), true);
     assert.equal(calls, 2);
 });
+
+test("reconcile schedules one queued follow-up and cancels on scope change", async () => {
+    const source = await readFile(new URL("./uploadQueue.js", import.meta.url), "utf8");
+    const match = source.match(/export async function reconcileParityScope\([\s\S]*?\n}\n/);
+    const { reconcileParityScope } = await import(`data:text/javascript,${encodeURIComponent(match[0])}`);
+    for (const change of [false, true]) {
+        const scope = {}, done = new WeakSet(), pending = new WeakSet();
+        let current = scope, calls = 0, queued = 0, timer;
+        const reconcile = async () => [{ status: "fulfilled", value: [{ state: ++calls === 1 ? "reapplied" : "committed" }] }];
+        const schedule = (fn, delay) => { assert.equal(delay, 20000); timer = fn; return { unref() {} }; };
+        const queue = async (job) => { queued++; return job(); };
+        await reconcileParityScope(scope, done, pending, () => current, reconcile, () => {}, queue, schedule);
+        assert.equal(typeof timer, "function");
+        if (change) current = {};
+        await timer();
+        assert.equal(calls, change ? 1 : 2);
+        assert.equal(queued, change ? 1 : 2);
+    }
+});

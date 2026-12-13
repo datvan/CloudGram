@@ -302,15 +302,24 @@ export async function reconcileProtectJobs({ journal, getSnapshot, commit }) {
                 sameParts(r, job.startedParts),
             );
             const missing = sharing.filter((r) => !validateParity(r.parity).ok);
-            if (!sharing.length) state = "conflict";
-            else {
+            if (!sharing.length) {
+                await journal.abandon(job.jobId);
+                state = "abandoned-conflict";
+            } else {
                 if (missing.length) {
-                    await commit.commitParity({
+                    const written = await commit.commitParity({
                         recordId: missing[0].id,
                         startedParts: job.startedParts,
                         parity: job.parity,
                     });
-                    state = "reapplied";
+                    if (written.length) state = "reapplied";
+                    else {
+                        await journal.abandon(job.jobId);
+                        state = "abandoned-noop";
+                    }
+                } else if (!sharing.some((r) => r.parity.uuid === job.uuid)) {
+                    await journal.abandon(job.jobId);
+                    state = "superseded";
                 } else {
                     await journal.confirm(job.jobId);
                     state = "confirmed";

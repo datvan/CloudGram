@@ -60,7 +60,7 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
     };
     const matchesPart = (part, swap) =>
         part.id === swap.oldId &&
-        (!("size" in swap) ||
+        (swap.guard !== true ||
             (part.size === swap.size &&
                 part.enc === swap.enc &&
                 (!part.partsHash || part.partsHash === swap.partsHash)));

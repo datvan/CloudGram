@@ -90,14 +90,10 @@ export async function recoverFile({
         onProgress: (v) => onProgress?.(v * 0.3),
     });
     if (scanOnly) return { scan };
+    if (scan.verdict.unknown && scan.verdict.badShardCount === 0)
+        throw new RecoverError("UNVERIFIED");
     if (scan.verdict.ok)
-        throw new RecoverError(
-            scan.verdict.unknown
-                ? "UNVERIFIED"
-                : index
-                  ? "NOTHING_TO_DO"
-                  : "INDEX_ONLY",
-        );
+        throw new RecoverError(index ? "NOTHING_TO_DO" : "INDEX_ONLY");
     let result,
         started = false,
         sent = false,
@@ -141,6 +137,7 @@ export async function recoverFile({
                     startedParts,
                     ...(kind === "data"
                         ? {
+                              guard: true,
                               size: record.parts[ordinal].size,
                               enc: record.parts[ordinal].enc,
                               partsHash: record.parts[ordinal].partsHash,
@@ -150,6 +147,7 @@ export async function recoverFile({
                         kind,
                         ...(kind === "data"
                             ? {
+                                  guard: true,
                                   size: record.parts[ordinal].size,
                                   enc: record.parts[ordinal].enc,
                                   partsHash: record.parts[ordinal].partsHash,
@@ -225,6 +223,7 @@ export async function recoverFile({
                 newId: uploadedShard.id,
                 ...(shard.kind === "data"
                     ? {
+                          guard: true,
                           size: record.parts[shard.ordinal].size,
                           enc: record.parts[shard.ordinal].enc,
                           partsHash: record.parts[shard.ordinal].partsHash,
@@ -378,7 +377,12 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
                     newId: sent?.id,
                     ...(p.kind === "index" ? { newHash: job.indexHash } : {}),
                     ...(p.kind === "data" && "size" in p
-                        ? { size: p.size, enc: p.enc, partsHash: p.partsHash }
+                        ? {
+                              size: p.size,
+                              enc: p.enc,
+                              partsHash: p.partsHash,
+                              ...(p.guard === true ? { guard: true } : {}),
+                          }
                         : {}),
                     fileIds: p.fileIds,
                 };
@@ -416,9 +420,19 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
         });
         let state = outcome.state;
         if (state === "confirmed") await journal.confirm(job.jobId);
-        else if (state === "reapply") {
-            await commit.reapply({ job, recordIds: outcome.recordIds });
-            state = "reapplied";
+        else if (state === "conflict") {
+            await journal.abandon(job.jobId);
+            state = "abandoned-conflict";
+        } else if (state === "reapply") {
+            const written = await commit.reapply({
+                job,
+                recordIds: outcome.recordIds,
+            });
+            if (written.length) state = "reapplied";
+            else {
+                await journal.abandon(job.jobId);
+                state = "abandoned-noop";
+            }
         }
         results.push({ jobId: job.jobId, state });
     }

@@ -182,6 +182,7 @@ export async function scanShards({
         }
         checkAbort();
         const badShardCount = shards.filter((s) => s.status === "bad").length;
+        const unknown = shards.some((s) => s.status === "unknown");
         const unrecoverableParts = [];
         let worst = { part: 0, count: 0 };
         for (let p = 0; p < nParts; p++) {
@@ -198,8 +199,8 @@ export async function scanShards({
         return {
             shards,
             verdict: {
-                ok: badShardCount === 0,
-                unknown: shards.some((s) => s.status === "unknown"),
+                ok: badShardCount === 0 && !unknown,
+                unknown,
                 recoverable:
                     badShardCount > 0 && unrecoverableParts.length === 0,
                 badShardCount,

@@ -159,7 +159,9 @@ test("truncation, parity corruption, fallback and unknown", async () => {
     result = await scan(old, { index: null });
     assert.equal(result.shards[0].status, "unknown");
     assert.equal(result.verdict.unknown, true);
-    assert.equal(result.verdict.ok, true);
+    assert.equal(result.verdict.ok, false);
+    assert.equal(result.verdict.recoverable, false);
+    assert.equal(result.verdict.badShardCount, 0);
 });
 
 test("untrusted or mismatched table falls back to shard hash", async () => {

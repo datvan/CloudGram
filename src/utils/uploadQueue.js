@@ -453,6 +453,8 @@ const queueParity = createSerialQueue();
 const reconciledScopes = new WeakSet();
 const reconcilingScopes = new WeakSet();
 let offlineCheck = null;
+let parityFollowUp = null;
+let parityFollowUpScope = null;
 
 export async function reconcileParityScope(
     scope,
@@ -462,8 +464,13 @@ export async function reconcileParityScope(
     reconcile,
     log,
     queue = (job) => job(),
+    schedule = setTimeout,
 ) {
     if (!scope || done.has(scope) || pending.has(scope)) return;
+    const needsFollowUp = (results) => results?.some((result) =>
+        ["reapplied", "committed"].includes(result.state) ||
+        result.value?.some((job) => ["reapplied", "committed"].includes(job.state)),
+    );
     pending.add(scope);
     try {
         if (scope !== current()) return;
@@ -471,9 +478,23 @@ export async function reconcileParityScope(
             if (scope !== current()) throw new Error("Upload account changed");
             return reconcile();
         });
-        if (!results?.some((result) =>
-            result.value?.some((job) => ["reapplied", "committed"].includes(job.state)),
-        )) done.add(scope);
+        if (scope !== current()) return;
+        if (needsFollowUp(results)) {
+            const timer = schedule(async () => {
+                if (scope !== current()) return;
+                try {
+                    const followUp = await queue(() => {
+                        if (scope !== current()) return;
+                        return reconcile();
+                    });
+                    if (scope === current() && !needsFollowUp(followUp)) done.add(scope);
+                } catch (error) {
+                    done.delete(scope);
+                    log(error);
+                }
+            }, 20000);
+            timer?.unref?.();
+        } else done.add(scope);
     } catch (error) {
         done.delete(scope);
         log(error);
@@ -484,6 +505,11 @@ export async function reconcileParityScope(
 
 // back to work as soon as the session is live here again
 onClientChange((client) => {
+    if (parityFollowUpScope !== uploadScope()) {
+        clearTimeout(parityFollowUp);
+        parityFollowUp = null;
+        parityFollowUpScope = uploadScope();
+    }
     {
         for (const job of jobs.values()) {
             if (owns(job)) continue;
@@ -512,6 +538,12 @@ onClientChange((client) => {
             () => parityRuntime.reconcile(),
             (error) => console.log(error),
             queueParity,
+            (callback, delay) => {
+                clearTimeout(parityFollowUp);
+                parityFollowUpScope = scope;
+                parityFollowUp = setTimeout(callback, delay);
+                return parityFollowUp;
+            },
         );
         pump();
     }

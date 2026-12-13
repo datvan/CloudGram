@@ -337,3 +337,30 @@ test("reapply waits for another reconciliation before confirmation", async () =>
     assert.equal((await reconcileRecoverJobs(args))[0].state, "confirmed");
     assert.deepEqual(await f.journal.listOpen(), []);
 });
+
+test("legacy swaps reapply despite size and confirm", async () => {
+    const f = await setup();
+    const oldId = f.records[0].parts[0].id;
+    await f.journal.startJob({ jobId: "legacy", fileId: "a", kind: "recover", uuid: "old", k: 3, m: 1, plannedShards: [] });
+    await f.journal.markSent("legacy", { kind: "data", ordinal: 0, id: 9999, size: 60 });
+    await f.journal.markCommitted("legacy", { startedParts: f.records[0].parts.map(({id, size}) => ({id, size})), swaps: [{kind: "data", oldId, newId: 9999, size: 60, fileIds: ["a"]}] });
+    const args = { journal: f.journal, getSnapshot: f.getSnapshot, commit: f.commit };
+    assert.equal((await reconcileRecoverJobs(args))[0].state, "reapplied");
+    assert.equal((await reconcileRecoverJobs(args))[0].state, "confirmed");
+});
+
+test("recovery conflicts and guarded no-op become orphans", async () => {
+    for (const mode of ["conflict", "noop"]) {
+        const f = await setup();
+        const oldId = f.records[0].parts[0].id;
+        await f.journal.startJob({ jobId: mode, fileId: "a", kind: "recover", uuid: "u", k: 3, m: 1, plannedShards: [] });
+        await f.journal.markSent(mode, { kind: "data", ordinal: 0, id: 9999, size: 60 });
+        await f.journal.markCommitted(mode, { startedParts: f.records[0].parts.map(({id, size}) => ({id, size})), swaps: [{kind: "data", oldId, newId: 9999, guard: true, size: 60, enc: f.records[0].parts[0].enc, partsHash: f.records[0].parts[0].partsHash, fileIds: ["a"]}] });
+        if (mode === "conflict") f.records[0].parts[0].id = 8888;
+        else f.records[0].parts[0].enc = "changed";
+        const result = await reconcileRecoverJobs({ journal: f.journal, getSnapshot: f.getSnapshot, commit: f.commit });
+        assert.equal(result[0].state, `abandoned-${mode}`);
+        assert.deepEqual(await f.journal.listOrphans(), [9999]);
+        assert.deepEqual(f.store.deleted, []);
+    }
+});
