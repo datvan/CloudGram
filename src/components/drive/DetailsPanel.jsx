@@ -179,10 +179,22 @@ export default function DetailsPanel({ items, folderName, onClose }) {
                                 }
                             />
                         )}
-                        {SLICE_INTEGRITY && single.type === "file" && single.parts?.length > 1 && (
-                            <IntegrityRow key={single.id} record={single} />
-                        )}
-                        {SLICE_INTEGRITY && single.type === "file" && single.parts?.length > 1 && <ProtectionRow key={single.id} record={single} />}
+                        {SLICE_INTEGRITY &&
+                            single.type === "file" &&
+                            single.parts?.length > 1 && (
+                                <IntegrityRow
+                                    key={`integrity-${single.id}`}
+                                    record={single}
+                                />
+                            )}
+                        {SLICE_INTEGRITY &&
+                            single.type === "file" &&
+                            single.parts?.length > 1 && (
+                                <ProtectionRow
+                                    key={`protection-${single.id}`}
+                                    record={single}
+                                />
+                            )}
                     </>
                 )}
             </Box>
