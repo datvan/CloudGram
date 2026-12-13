@@ -208,6 +208,7 @@ export async function scanShards({
                 unrecoverableParts,
             },
             usedIndex: tables.some(Boolean),
+            indexMissing: !index,
         };
     } catch (error) {
         await Promise.allSettled(pending);

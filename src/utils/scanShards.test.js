@@ -99,6 +99,14 @@ async function fixture(m = 1, columns = 11) {
 }
 const scan = (f, extra = {}) => scanShards({ ...f, ...extra });
 
+test("missing index leaves intact shard verdict unchanged", async () => {
+    const f = await fixture(1, 3);
+    assert.equal((await scan(f)).indexMissing, false);
+    const result = await scan(f, { index: null });
+    assert.equal(result.verdict.ok, true);
+    assert.equal(result.indexMissing, true);
+});
+
 for (const m of [1, 2])
     test(`healthy unequal shards, ${m} parity, 40+ columns`, async () => {
         const f = await fixture(m, 41);
