@@ -11,6 +11,7 @@ security exposure.
 | `VITE_FEATURE_DIAG_LOG`               | Frontend build environment | `0` disables browser diagnostic collection, listeners and sending; rebuild and reload tabs                                                                                        |
 | `VITE_FEATURE_FILE_ENCRYPTION`        | Frontend build environment | `0` disables encryption for new uploads; existing encrypted files still require their keys                                                                                        |
 | `VITE_FEATURE_SLICE_INTEGRITY`        | Frontend build environment | Default on; only `0` disables per-slice `partsHash` at upload, quick checks after split uploads, whole-file download hash checks and on-demand quick/deep checks in Details         |
+| `VITE_FEATURE_PARITY`                 | Frontend build environment | Default on; only `0` disables automatic protection, recovery operations and the protection UI for split files                                                                    |
 | `VITE_SECURITY_STREAM_GUARD`          | Frontend build environment | Stream requests require a requesting tab and audio/video destination; responses carry restrictive CSP and nosniff, with passive MIME fallback                                     |
 | `VITE_SECURITY_UPLOAD_OWNER`          | Frontend build environment | Queued, retrying and in-flight uploads remain bound to their original account session; stale dialogs, resume and Dropbox producers stop before enqueuing into a different account |
 | `VITE_SECURITY_LOG_OWNER`             | Frontend build environment | Pending upload-log batches capture owner and key before logout; reads discard results after an account switch                                                                     |
@@ -44,6 +45,12 @@ existing upload and upload-log rollback behavior is unchanged.
 Set `VITE_FEATURE_SLICE_INTEGRITY=0` and rebuild to stop recording new hashes
 and running checks and remove the Details panel row. Existing hashes stay in
 records and are ignored. Close existing app tabs and reopen after the change.
+
+Set `VITE_FEATURE_PARITY=0` and rebuild to disable automatic protection,
+recovery and the protection UI. Reopen app tabs. Existing records behave as
+before; parity metadata and stored messages are not deleted. Remove the override
+or set it to `1`, then rebuild and reload to restore the feature. See
+[parity recovery](parity-recovery.md).
 
 Set the affected `VITE_SECURITY_*` value to `0` in the build environment and
 rebuild with `npm run build`. Publish the resulting frontend using the normal
@@ -140,6 +147,10 @@ switch/resume and service-worker rollback still need browser validation.
    both branches and rebuild and reload tabs after changing it.
 8. After touching upload, download or the Details panel integrity row, run
    `node --test src/utils/*.test.js`, `npm run lint` and `npm run build`.
+9. Verify parity with the flag enabled and with `VITE_FEATURE_PARITY=0`: when
+   off, no automatic protection runs, no protection row appears, and old
+   records behave as before. Rollback is setting the flag to `0`, rebuilding
+   and reloading; it deletes no stored metadata or messages.
 
 ## Playing in an outside player (VPS relay)
 
