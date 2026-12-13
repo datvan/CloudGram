@@ -6,9 +6,10 @@ import { createParityCoder } from "../services/parityWorker.js";
 import { createProtectJournal } from "../services/protectJournal.js";
 import { createParityCommit } from "../services/parityCommit.js";
 import { recoverFile, reconcileRecoverJobs } from "../services/recoverFile.js";
+import { pieceName } from "./splitPlan.js";
 
-async function setup(m = 1, sizes = [60, 48, 50]) {
-    const f = await protectedFixture({ sizes, m });
+async function setup(m = 1, sizes = [60, 48, 50], enc = false) {
+    const f = await protectedFixture({ sizes, m, enc });
     const records = ["a", "b"].map((id) => ({
         ...structuredClone(f.record),
         id,
@@ -66,6 +67,22 @@ async function setup(m = 1, sizes = [60, 48, 50]) {
         },
     };
 }
+
+test("missing data uses a private name for encrypted records", async () => {
+    for (const mode of ["part", "record", "plain"]) {
+        const f = await setup(1, [60, 48, 50], mode === "part");
+        if (mode === "record") f.records[0].enc = { v: 1 };
+        f.store.remove(f.records[0].parts[0].id);
+        await recoverFile(f.args);
+        const upload = f.store.calls.find((call) => call.op === "uploadDocument");
+        if (mode === "plain") {
+            assert.equal(upload.args.name, pieceName(f.records[0].name, 0));
+        } else {
+            assert.match(upload.args.name, /^cg-[0-9a-f]{16}\.bin$/);
+            assert.ok(!upload.args.name.includes(f.records[0].name));
+        }
+    }
+});
 
 test("recover missing data and linked copy; preserve bytes and old id", async () => {
     const f = await setup();

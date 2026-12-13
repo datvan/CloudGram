@@ -1,4 +1,5 @@
 import { PART } from "./documentStore.js";
+import { isEncrypted } from "./fileCrypto.js";
 import { scanShards } from "./scanShards.js";
 import { rebuildShards } from "./rebuildShards.js";
 import { decodeIndex, encodeIndex, indexHash } from "./recoveryIndex.js";
@@ -23,6 +24,11 @@ export class RecoverError extends Error {
 const abort = (signal) => {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
 };
+
+const randomName = () =>
+    `cg-${Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) =>
+        b.toString(16).padStart(2, "0"),
+    ).join("")}.bin`;
 
 export async function recoverFile({
     recordId,
@@ -189,7 +195,9 @@ export async function recoverFile({
                     old?.name ??
                     (shard.kind === "parity"
                         ? buildParityName(parity.uuid, shard.ordinal + 1)
-                        : pieceName(record.name, shard.ordinal)),
+                        : record.parts[shard.ordinal].enc || isEncrypted(record)
+                          ? randomName()
+                          : pieceName(record.name, shard.ordinal)),
                 mime: "application/octet-stream",
                 caption:
                     old?.caption ??
