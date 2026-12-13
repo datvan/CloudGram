@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import { protectErrorMessage } from "./protectMessages.js";
 
 test("maps all protection and recovery errors", () => {
+    assert.equal(
+        protectErrorMessage({ code: "UNVERIFIED" }),
+        "Chưa đủ mã băm để chứng minh dữ liệu nguyên vẹn.",
+    );
     const codes =
         "DISABLED NOT_SPLIT BAD_LEVEL TOO_MANY ALREADY NO_SPACE SOURCE_DAMAGED OFFLINE MISSING UPLOAD_MISMATCH VERIFY_FAILED SHAPE COMMIT_FAILED NO_PARITY NOTHING_TO_DO INDEX_ONLY UNKNOWN UNRECOVERABLE UNVERIFIABLE SOURCE_CHANGED REBUILD_MISMATCH".split(
             " ",

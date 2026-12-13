@@ -80,7 +80,6 @@ export async function rebuildShards({
                     (t) =>
                         t.kind === s.kind &&
                         t.ordinal === s.ordinal &&
-                        t.id === s.id &&
                         t.size === s.expectedSize,
                 ),
             );
@@ -98,8 +97,7 @@ export async function rebuildShards({
                     !candidate ||
                     candidate.partHashes?.length !==
                         Math.max(1, Math.ceil(s.expectedSize / PART)) ||
-                    (entries[i].alg === ALG &&
-                        entries[i].partsHash &&
+                    (entries[i].partsHash &&
                         candidate.partsHash !== entries[i].partsHash) ||
                     !(await tableTrusted(candidate))
                 )
@@ -150,6 +148,7 @@ export async function rebuildShards({
             readFailed = false;
         const erased = (i, p) =>
             scan.shards[i].status === "bad" &&
+            p * PART < shards[i].expectedSize &&
             (scan.shards[i].whole || scan.shards[i].badParts.includes(p));
         const fillWindow = () => {
             while (

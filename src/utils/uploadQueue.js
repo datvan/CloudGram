@@ -451,7 +451,30 @@ export function retryUpload(id) {
 const parityRuntime = createParityRuntime();
 const queueParity = createSerialQueue();
 const reconciledScopes = new WeakSet();
+const reconcilingScopes = new WeakSet();
 let offlineCheck = null;
+
+export async function reconcileParityScope(
+    scope,
+    done,
+    pending,
+    current,
+    reconcile,
+    log,
+) {
+    if (!scope || done.has(scope) || pending.has(scope)) return;
+    pending.add(scope);
+    try {
+        if (scope !== current()) return;
+        await reconcile();
+        done.add(scope);
+    } catch (error) {
+        done.delete(scope);
+        log(error);
+    } finally {
+        pending.delete(scope);
+    }
+}
 
 // back to work as soon as the session is live here again
 onClientChange((client) => {
@@ -475,15 +498,14 @@ onClientChange((client) => {
     }
     if (client) {
         const scope = uploadScope();
-        if (scope && !reconciledScopes.has(scope)) {
-            reconciledScopes.add(scope);
-            void Promise.resolve()
-                .then(() => {
-                    if (scope === uploadScope())
-                        return parityRuntime.reconcile();
-                })
-                .catch((error) => console.log(error));
-        }
+        void reconcileParityScope(
+            scope,
+            reconciledScopes,
+            reconcilingScopes,
+            uploadScope,
+            () => parityRuntime.reconcile(),
+            (error) => console.log(error),
+        );
         pump();
     }
 });

@@ -7,8 +7,8 @@ import { createProtectJournal } from "../services/protectJournal.js";
 import { createParityCommit } from "../services/parityCommit.js";
 import { recoverFile, reconcileRecoverJobs } from "../services/recoverFile.js";
 
-async function setup(m = 1) {
-    const f = await protectedFixture({ sizes: [60, 48, 50], m });
+async function setup(m = 1, sizes = [60, 48, 50]) {
+    const f = await protectedFixture({ sizes, m });
     const records = ["a", "b"].map((id) => ({
         ...structuredClone(f.record),
         id,
@@ -17,11 +17,14 @@ async function setup(m = 1) {
     }));
     const getRecord = (id) => records.find((r) => r.id === id);
     const getSnapshot = () => ({ records });
+    let failUpdate = false;
     const commit = createParityCommit({
         getSnapshot,
         getRecord,
-        update: (id, fields) =>
-            Object.assign(getRecord(id), structuredClone(fields)),
+        update: (id, fields) => {
+            if (id === "b" && failUpdate) throw new Error("update failed");
+            return Object.assign(getRecord(id), structuredClone(fields));
+        },
     });
     const rows = new Map();
     const journal = createProtectJournal({
@@ -50,7 +53,18 @@ async function setup(m = 1) {
         commit,
         key: f.key,
     };
-    return { ...f, records, args, journal, commit, getSnapshot, sink };
+    return {
+        ...f,
+        records,
+        args,
+        journal,
+        commit,
+        getSnapshot,
+        sink,
+        setFailUpdate: (value) => {
+            failUpdate = value;
+        },
+    };
 }
 
 test("recover missing data and linked copy; preserve bytes and old id", async () => {
@@ -69,6 +83,78 @@ test("recover missing data and linked copy; preserve bytes and old id", async ()
     );
     assert.deepEqual(result.recordIds, ["a", "b"]);
     assert.deepEqual(f.store.deleted, []);
+});
+test("old index localizes subsequent damage after a swap", async () => {
+    const part = 524288;
+    const f = await setup(1, [part * 2 + 10, part * 2 + 10, part * 2 + 10]);
+    f.store.remove(f.records[0].parts[0].id);
+    await recoverFile(f.args);
+    f.store.flipByte(f.records[0].parts[0].id, 1);
+    f.store.flipByte(f.records[0].parts[1].id, part + 1);
+    await recoverFile(f.args);
+    assert.equal(
+        (await recoverFile({ ...f.args, scanOnly: true })).scan.verdict.ok,
+        true,
+    );
+});
+test("missing short shard is zero padded beyond its size", async () => {
+    const part = 524288;
+    const f = await setup(1, [part, part * 4, part * 4]);
+    const short = f.records[0].parts[0].id;
+    const long = f.records[0].parts[1].id;
+    const shortBytes = f.bytesOf(short),
+        longBytes = f.bytesOf(long);
+    f.store.remove(short);
+    f.store.flipByte(long, part * 3 + 1);
+    await recoverFile(f.args);
+    assert.deepEqual(f.bytesOf(f.records[0].parts[0].id), shortBytes);
+    assert.deepEqual(f.bytesOf(f.records[0].parts[1].id), longBytes);
+});
+test("partial recovery remains available for reconciliation", async () => {
+    const f = await setup();
+    f.store.remove(f.record.parts[0].id);
+    f.setFailUpdate(true);
+    await assert.rejects(recoverFile(f.args), {
+        code: "COMMIT_FAILED",
+        cause: "PARTIAL",
+    });
+    assert.equal(
+        (await f.journal.listOpen())[0].state,
+        "committed-unconfirmed",
+    );
+    f.setFailUpdate(false);
+    await reconcileRecoverJobs({
+        journal: f.journal,
+        getSnapshot: f.getSnapshot,
+        commit: f.commit,
+    });
+    await reconcileRecoverJobs({
+        journal: f.journal,
+        getSnapshot: f.getSnapshot,
+        commit: f.commit,
+    });
+    assert.equal(f.records[1].parts[0].id, f.records[0].parts[0].id);
+    assert.deepEqual(await f.journal.listOpen(), []);
+    assert.deepEqual(f.store.deleted, []);
+});
+test("partial recovery reconciles a partly shared unprotected record", async () => {
+    const f = await setup();
+    delete f.records[1].parity;
+    f.records[1].parts[1].id = 999;
+    f.store.remove(f.record.parts[0].id);
+    f.setFailUpdate(true);
+    await assert.rejects(recoverFile(f.args), {
+        code: "COMMIT_FAILED",
+        cause: "PARTIAL",
+    });
+    f.setFailUpdate(false);
+    const result = await reconcileRecoverJobs({
+        journal: f.journal,
+        getSnapshot: f.getSnapshot,
+        commit: f.commit,
+    });
+    assert.notEqual(result[0].state, "conflict");
+    assert.equal(f.records[1].parts[0].id, f.records[0].parts[0].id);
 });
 test("recover parity and two damaged shards", async () => {
     for (const m of [1, 2]) {
@@ -100,6 +186,12 @@ test("scan only, nothing to do, missing index only", async () => {
         0,
     );
     assert.deepEqual(f.store.deleted, []);
+});
+test("unverified healthy-looking shards do not report nothing to do", async () => {
+    const f = await setup();
+    f.store.remove(f.record.parity.indexId);
+    delete f.records[0].parts[0].partsHash;
+    await assert.rejects(recoverFile(f.args), { code: "UNVERIFIED" });
 });
 test("missing index and data creates a new index", async () => {
     const f = await setup();

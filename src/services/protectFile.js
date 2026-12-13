@@ -242,7 +242,15 @@ export async function protectFile({
             });
         } catch (error) {
             if (error?.name !== "CommitError") throw error;
-            await abandon();
+            if (error.code === "PARTIAL") {
+                committed = true;
+                await journal.markCommitted(jobId, {
+                    recordUpdatedAt: record.updatedAt,
+                    swaps: [],
+                    startedParts,
+                    parity,
+                });
+            } else await abandon();
             const failure = new ProtectError("COMMIT_FAILED");
             failure.cause = error.code;
             failure.written = error.written;
@@ -293,26 +301,22 @@ export async function reconcileProtectJobs({ journal, getSnapshot, commit }) {
             const sharing = records.filter((r) =>
                 sameParts(r, job.startedParts),
             );
-            if (
-                sharing.some(
-                    (r) =>
-                        validateParity(r.parity).ok &&
-                        r.parity.uuid === job.uuid,
-                )
-            ) {
+            const conflicts = sharing.some(
+                (r) =>
+                    validateParity(r.parity).ok && r.parity.uuid !== job.uuid,
+            );
+            const missing = sharing.filter((r) => !validateParity(r.parity).ok);
+            if (!sharing.length || conflicts) state = "conflict";
+            else {
+                if (missing.length)
+                    await commit.commitParity({
+                        recordId: missing[0].id,
+                        startedParts: job.startedParts,
+                        parity: job.parity,
+                    });
                 await journal.confirm(job.jobId);
                 state = "confirmed";
-            } else if (
-                sharing.length &&
-                sharing.every((r) => !validateParity(r.parity).ok)
-            ) {
-                await commit.commitParity({
-                    recordId: sharing[0].id,
-                    startedParts: job.startedParts,
-                    parity: job.parity,
-                });
-                state = "reapplied";
-            } else state = "conflict";
+            }
         } else if (
             state === "started" &&
             job.indexId &&

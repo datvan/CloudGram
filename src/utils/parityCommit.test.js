@@ -54,6 +54,20 @@ function tree(records, failId) {
 }
 const errorCode = (code) => (error) => error.code === code;
 
+test("protecting one link preserves another link's existing parity", () => {
+    const existing = {
+        ...parity(),
+        uuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        retired: [99],
+    };
+    const t = tree([file("b")]);
+    t.commitParity({ recordId: "b", startedParts, parity: existing });
+    const before = structuredClone(t.records[0]);
+    t.records.unshift(file("a"));
+    t.commitParity({ recordId: "a", startedParts, parity: parity() });
+    assert.deepEqual(t.records[1], before);
+});
+
 test("commit parity to plain and linked files, including trash but excluding deleted", () => {
     for (const records of [
         [file("a")],
@@ -112,7 +126,8 @@ test("partial write reports completed ids", () => {
         () => t.commitParity({ recordId: "a", startedParts, parity: parity() }),
         (e) =>
             e.code === "PARTIAL" &&
-            assert.deepEqual(e.written, ["a"]) === undefined,
+            assert.deepEqual(e.written, ["a"]) === undefined &&
+            assert.deepEqual(e.intended, ["a", "b"]) === undefined,
     );
     assert.equal(t.records[0].parity.indexId, 40);
     assert.equal(t.records[1].parity, undefined);
@@ -149,6 +164,21 @@ test("data swaps preserve metadata across links and deduplicate retired ids", ()
                 c.options.preserveModifiedAt && c.options.preserveContentHash,
         ),
     );
+});
+test("data swaps update partially shared slices", () => {
+    const b = file("b", {
+        parts: [
+            { id: 1, size: 10, enc: "other" },
+            { id: 9, size: 8 },
+        ],
+    });
+    const t = tree([file("a", { parity: parity() }), b]);
+    t.commitSwaps({
+        recordId: "a",
+        startedParts,
+        swaps: [{ kind: "data", ordinal: 0, oldId: 1, newId: 11 }],
+    });
+    assert.deepEqual(t.records[1].parts[0], { id: 11, size: 10, enc: "other" });
 });
 test("parity swap and wrong old id", () => {
     const t = tree([

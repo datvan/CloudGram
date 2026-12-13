@@ -16,6 +16,7 @@ const messages = {
     NOTHING_TO_DO: "Không có phần nào cần phục hồi.",
     INDEX_ONLY: "Chỉ thiếu chỉ mục phục hồi; không có phần nào cần phục hồi.",
     UNKNOWN: "Không thể xác định tình trạng vì thiếu mã băm.",
+    UNVERIFIED: "Chưa đủ mã băm để chứng minh dữ liệu nguyên vẹn.",
     UNRECOVERABLE: "Hư hỏng vượt quá khả năng phục hồi của dữ liệu dự phòng.",
     UNVERIFIABLE: "Không thể xác minh dữ liệu đã phục hồi.",
     SOURCE_CHANGED: "Tệp đã thay đổi trong khi xử lý.",

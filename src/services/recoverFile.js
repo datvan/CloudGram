@@ -91,7 +91,13 @@ export async function recoverFile({
     });
     if (scanOnly) return { scan };
     if (scan.verdict.ok)
-        throw new RecoverError(index ? "NOTHING_TO_DO" : "INDEX_ONLY");
+        throw new RecoverError(
+            scan.verdict.unknown
+                ? "UNVERIFIED"
+                : index
+                  ? "NOTHING_TO_DO"
+                  : "INDEX_ONLY",
+        );
     let result,
         started = false,
         sent = false,
@@ -117,7 +123,6 @@ export async function recoverFile({
             onProgress: (v) => onProgress?.(0.3 + v * 0.4),
         });
         abort(signal);
-        const fileIds = commit.sharingRecords(record).map((r) => r.id);
         await journal.startJob({
             jobId,
             fileId: record.id,
@@ -134,7 +139,12 @@ export async function recoverFile({
                         ordinal
                     ].id,
                     startedParts,
-                    fileIds,
+                    fileIds: commit.affectedRecords({
+                        kind,
+                        oldId: (kind === "data" ? record.parts : parity.parts)[
+                            ordinal
+                        ].id,
+                    }),
                 })),
                 ...(!index
                     ? [
@@ -143,7 +153,10 @@ export async function recoverFile({
                               ordinal: 0,
                               oldId: parity.indexId,
                               startedParts,
-                              fileIds,
+                              fileIds: commit.affectedRecords({
+                                  kind: "index",
+                                  oldId: parity.indexId,
+                              }),
                           },
                       ]
                     : []),
@@ -266,6 +279,10 @@ export async function recoverFile({
             throw new RecoverError("VERIFY_FAILED");
         }
         let recordIds;
+        const intendedSwaps = swaps.map((s) => ({
+            ...s,
+            fileIds: commit.affectedRecords(s),
+        }));
         try {
             recordIds = await commit.commitSwaps({
                 recordId,
@@ -274,7 +291,19 @@ export async function recoverFile({
             });
         } catch (error) {
             if (error?.name !== "CommitError") throw error;
-            await abandon();
+            if (error.code === "PARTIAL") {
+                committed = true;
+                await journal.markCommitted(jobId, {
+                    recordUpdatedAt: record.updatedAt,
+                    swaps: intendedSwaps.map((s) => ({
+                        ...s,
+                        fileIds: s.fileIds.filter((id) =>
+                            error.intended.includes(id),
+                        ),
+                    })),
+                    startedParts,
+                });
+            } else await abandon();
             const failure = new RecoverError("COMMIT_FAILED");
             failure.cause = error.code;
             failure.written = error.written;
@@ -283,7 +312,7 @@ export async function recoverFile({
         committed = true;
         await journal.markCommitted(jobId, {
             recordUpdatedAt: record.updatedAt,
-            swaps: swaps.map((s) => ({ ...s, fileIds: recordIds })),
+            swaps: intendedSwaps,
             startedParts,
         });
         onProgress?.(1);
@@ -363,18 +392,11 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
         let state = outcome.state;
         if (state === "confirmed") await journal.confirm(job.jobId);
         else if (state === "reapply") {
-            await commit.commitSwaps({
-                recordId: outcome.recordIds[0],
-                startedParts: job.startedParts,
-                swaps: job.swaps.map((swap) => ({
-                    kind: swap.kind,
-                    ordinal: swap.ordinal,
-                    oldId: swap.oldId,
-                    newId: swap.newId,
-                    ...(swap.kind === "index" ? { newHash: swap.newHash } : {}),
-                })),
-            });
-            state = "reapplied";
+            await commit.reapply({ job, recordIds: outcome.recordIds });
+            state = (
+                await commit.reconcile({ job, snapshot: await getSnapshot() })
+            ).state;
+            if (state === "confirmed") await journal.confirm(job.jobId);
         }
         results.push({ jobId: job.jobId, state });
     }

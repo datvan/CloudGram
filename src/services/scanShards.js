@@ -44,7 +44,6 @@ export async function scanShards({
                 );
                 if (
                     !candidate ||
-                    candidate.id !== shard.id ||
                     candidate.size !== shard.expectedSize ||
                     candidate.partHashes?.length !==
                         Math.max(1, Math.ceil(shard.expectedSize / PART)) ||
@@ -187,7 +186,9 @@ export async function scanShards({
         for (let p = 0; p < nParts; p++) {
             const count = shards.filter(
                 (s) =>
-                    s.status === "bad" && (s.whole || s.badParts.includes(p)),
+                    s.status === "bad" &&
+                    p * PART < s.expectedSize &&
+                    (s.whole || s.badParts.includes(p)),
             ).length;
             if (count > worst.count) worst = { part: p, count };
             if (count > m && unrecoverableParts.length < 20)

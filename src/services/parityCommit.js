@@ -2,11 +2,12 @@ import { messagesOf } from "../utils/splitPlan.js";
 import { validateParity } from "../utils/recoveryIds.js";
 
 export class CommitError extends Error {
-    constructor(code, written = []) {
+    constructor(code, written = [], intended = []) {
         super(code);
         this.name = "CommitError";
         this.code = code;
         this.written = written;
+        this.intended = intended;
     }
 }
 
@@ -37,7 +38,11 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
                     throw new Error("Record missing");
                 written.push(id);
             } catch {
-                throw new CommitError("PARTIAL", written);
+                throw new CommitError(
+                    "PARTIAL",
+                    written,
+                    changes.map(([id]) => id),
+                );
             }
         }
         return written;
@@ -48,59 +53,93 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
             throw new CommitError("CHANGED");
         if (validateParity(record.parity).ok) throw new CommitError("ALREADY");
         if (!validateParity(parity).ok) throw new CommitError("SHAPE");
-        const records = sharingRecords(record).filter((r) =>
-            sameParts(r, startedParts),
+        const records = sharingRecords(record).filter(
+            (r) => sameParts(r, startedParts) && !validateParity(r.parity).ok,
         );
         return write(records.map((r) => [r.id, { parity }]));
+    };
+    const matchesSwap = (r, swap) =>
+        swap.kind === "data"
+            ? r.parts?.some((p) => p.id === swap.oldId)
+            : validateParity(r.parity).ok &&
+              (swap.kind === "index"
+                  ? r.parity.indexId === swap.oldId
+                  : swap.kind === "parity" &&
+                    r.parity.parts.some((p) => p.id === swap.oldId));
+    const affectedRecords = (swap) =>
+        getSnapshot()
+            .records.filter((r) => liveFile(r) && matchesSwap(r, swap))
+            .map((r) => r.id);
+    const changesFor = (records, swaps) => {
+        const changes = [];
+        for (const r of records) {
+            const parts = r.parts?.map((p) => ({ ...p })) ?? [];
+            const validParity = validateParity(r.parity).ok;
+            const parity = validParity
+                ? {
+                      ...r.parity,
+                      parts: r.parity.parts.map((p) => ({ ...p })),
+                  }
+                : null;
+            const retired = [];
+            for (const swap of swaps) {
+                if (swap.fileIds && !swap.fileIds.includes(r.id)) continue;
+                if (swap.kind === "index" && parity?.indexId === swap.oldId) {
+                    parity.indexId = swap.newId;
+                    parity.indexHash = swap.newHash;
+                    retired.push(swap.oldId);
+                } else if (
+                    swap.kind === "data" ||
+                    (swap.kind === "parity" && parity)
+                ) {
+                    const targets = swap.kind === "data" ? parts : parity.parts;
+                    let matched = false;
+                    for (const part of targets)
+                        if (part.id === swap.oldId) {
+                            part.id = swap.newId;
+                            matched = true;
+                        }
+                    if (matched) retired.push(swap.oldId);
+                }
+            }
+            if (!retired.length) continue;
+            if (parity)
+                parity.retired = [
+                    ...new Set([...(parity.retired ?? []), ...retired]),
+                ];
+            changes.push([r.id, parity ? { parts, parity } : { parts }]);
+        }
+        return changes;
     };
     const commitSwaps = ({ recordId, startedParts, swaps }) => {
         const record = getRecord(recordId);
         if (!liveFile(record) || !sameParts(record, startedParts))
             throw new CommitError("CHANGED");
-        const records = sharingRecords(record);
-        const changes = records.map((r) => {
-            if (
-                !sameParts(r, startedParts) ||
-                !validateParity(r.parity).ok ||
-                swaps.some((swap) => {
-                    if (swap.kind === "index")
-                        return r.parity.indexId !== swap.oldId;
-                    const parts =
-                        swap.kind === "data"
-                            ? r.parts
-                            : swap.kind === "parity"
-                              ? r.parity?.parts
-                              : null;
-                    return (
-                        !Number.isInteger(swap.ordinal) ||
-                        swap.ordinal < 0 ||
-                        parts?.[swap.ordinal]?.id !== swap.oldId
-                    );
-                })
-            )
-                throw new CommitError("CHANGED");
-            const parts = r.parts.map((p) => ({ ...p }));
-            const parity = {
-                ...r.parity,
-                parts: r.parity.parts.map((p) => ({ ...p })),
-            };
-            for (const swap of swaps) {
-                if (swap.kind === "index") {
-                    parity.indexId = swap.newId;
-                    parity.indexHash = swap.newHash;
-                } else
-                    (swap.kind === "data" ? parts : parity.parts)[
-                        swap.ordinal
-                    ].id = swap.newId;
-            }
-            parity.retired = [
-                ...new Set([
-                    ...(parity.retired ?? []),
-                    ...swaps.map((s) => s.oldId),
-                ]),
-            ];
-            return [r.id, { parts, parity }];
-        });
+        const r = record;
+        if (
+            !sameParts(r, startedParts) ||
+            !validateParity(r.parity).ok ||
+            swaps.some((swap) => {
+                if (swap.kind === "index")
+                    return r.parity.indexId !== swap.oldId;
+                const parts =
+                    swap.kind === "data"
+                        ? r.parts
+                        : swap.kind === "parity"
+                          ? r.parity?.parts
+                          : null;
+                return (
+                    !Number.isInteger(swap.ordinal) ||
+                    swap.ordinal < 0 ||
+                    parts?.[swap.ordinal]?.id !== swap.oldId
+                );
+            })
+        )
+            throw new CommitError("CHANGED");
+        const changes = changesFor(
+            getSnapshot().records.filter(liveFile),
+            swaps,
+        );
         return write(changes);
     };
     const reconcile = ({ job, snapshot }) => {
@@ -140,7 +179,10 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
             )
                 conflicts.push(id);
             else if (relevant.some((s) => !owned.includes(s.newId))) {
-                if (!baseline || !sameParts(normalize(r), baseline))
+                if (
+                    (!job.fileId || r.id === job.fileId) &&
+                    (!baseline || !sameParts(normalize(r), baseline))
+                )
                     conflicts.push(id);
                 else stale.push(id);
             }
@@ -150,5 +192,21 @@ export function createParityCommit({ getSnapshot, getRecord, update }) {
         if (stale.length) return { state: "reapply", recordIds: stale };
         return { state: "confirmed" };
     };
-    return { sharingRecords, commitParity, commitSwaps, reconcile };
+    const reapply = ({ job, recordIds }) =>
+        write(
+            changesFor(
+                getSnapshot().records.filter(
+                    (r) => liveFile(r) && recordIds.includes(r.id),
+                ),
+                job.swaps,
+            ),
+        );
+    return {
+        sharingRecords,
+        affectedRecords,
+        commitParity,
+        commitSwaps,
+        reconcile,
+        reapply,
+    };
 }

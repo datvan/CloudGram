@@ -58,7 +58,9 @@ async function fixture(t, m = 1) {
     ];
     const getSnapshot = () => ({ records });
     const getRecord = (id) => records.find((r) => r.id === id);
+    let failUpdate = false;
     const update = (id, changes) => {
+        if (id === "copy" && failUpdate) throw new Error("update failed");
         Object.assign(getRecord(id), changes);
         return true;
     };
@@ -88,7 +90,19 @@ async function fixture(t, m = 1) {
         openSink: sink.open,
         estimateFreeBytes: async () => Infinity,
     };
-    return { args, records, store, journal, commit, sink, getSnapshot, key };
+    return {
+        args,
+        records,
+        store,
+        journal,
+        commit,
+        sink,
+        getSnapshot,
+        key,
+        setFailUpdate: (value) => {
+            failUpdate = value;
+        },
+    };
 }
 
 for (const m of [1, 2])
@@ -214,17 +228,27 @@ test("reconcile committed crash and reapply lost parity", async (t) => {
                 commit: f.commit,
             })
         )[0].state,
-        "reapplied",
-    );
-    assert.equal(
-        (
-            await reconcileProtectJobs({
-                journal: f.journal,
-                getSnapshot: f.getSnapshot,
-                commit: f.commit,
-            })
-        )[0].state,
         "confirmed",
+    );
+});
+test("reconcile restores parity on a single stale link and confirms", async (t) => {
+    const f = await fixture(t);
+    await protectFile(f.args);
+    delete f.records[1].parity;
+    const result = await reconcileProtectJobs({
+        journal: f.journal,
+        getSnapshot: f.getSnapshot,
+        commit: f.commit,
+    });
+    assert.equal(f.records[1].parity.uuid, f.records[0].parity.uuid);
+    assert.equal(result[0].state, "confirmed");
+    assert.deepEqual(
+        await reconcileProtectJobs({
+            journal: f.journal,
+            getSnapshot: f.getSnapshot,
+            commit: f.commit,
+        }),
+        [],
     );
 });
 
@@ -254,15 +278,7 @@ test("verification failure and partial commit retain messages", async (t) => {
             f.store.getDocuments = async (ids) =>
                 ++calls === 2 ? ids.map(() => null) : getDocuments(ids);
         } else {
-            const commit = f.commit.commitParity;
-            f.commit.commitParity = (args) => {
-                commit(args);
-                throw Object.assign(new Error("PARTIAL"), {
-                    name: "CommitError",
-                    code: "PARTIAL",
-                    written: ["file"],
-                });
-            };
+            f.setFailUpdate(true);
         }
         await assert.rejects(protectFile(f.args), (error) =>
             mode === "verify"
@@ -271,8 +287,22 @@ test("verification failure and partial commit retain messages", async (t) => {
                   error.cause === "PARTIAL" &&
                   error.written[0] === "file",
         );
-        assert.equal((await f.journal.listOpen())[0].state, "abandoned");
-        assert.ok((await f.journal.listOrphans()).length > 0);
+        assert.equal(
+            (await f.journal.listOpen())[0].state,
+            mode === "partial" ? "committed-unconfirmed" : "abandoned",
+        );
+        if (mode === "verify")
+            assert.ok((await f.journal.listOrphans()).length > 0);
+        else {
+            f.setFailUpdate(false);
+            const result = await reconcileProtectJobs({
+                journal: f.journal,
+                getSnapshot: f.getSnapshot,
+                commit: f.commit,
+            });
+            assert.equal(result[0].state, "confirmed");
+            assert.equal(f.records[1].parity.uuid, f.records[0].parity.uuid);
+        }
         assert.equal(f.sink.list().length, 0);
     }
 });
