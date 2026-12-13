@@ -209,6 +209,8 @@ export function createProtectJournal({
         getJob: async (id) => (await read(id))?.job ?? null,
         listOpen: async () =>
             (await all()).filter((job) => job.state !== "done"),
+        // Every consumer must filter through unreferencedOrphans before showing
+        // or acting on these IDs. The app never deletes them automatically.
         listOrphans: async () => {
             const jobs = await all();
             const ids = (job) => [

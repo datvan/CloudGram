@@ -4,6 +4,7 @@ import { rebuildShards } from "./rebuildShards.js";
 import { decodeIndex, encodeIndex, indexHash } from "./recoveryIndex.js";
 import { ALG, combineParts, hashPart } from "../utils/sliceIntegrity.js";
 import { pieceName } from "../utils/splitPlan.js";
+import { unreferencedOrphans } from "../utils/orphans.js";
 import {
     buildCaption,
     buildIndexName,
@@ -137,7 +138,6 @@ export async function recoverFile({
                     startedParts,
                     ...(kind === "data"
                         ? {
-                              guard: true,
                               size: record.parts[ordinal].size,
                               enc: record.parts[ordinal].enc,
                               partsHash: record.parts[ordinal].partsHash,
@@ -145,9 +145,9 @@ export async function recoverFile({
                         : {}),
                     fileIds: commit.affectedRecords({
                         kind,
+                        recordId,
                         ...(kind === "data"
                             ? {
-                                  guard: true,
                                   size: record.parts[ordinal].size,
                                   enc: record.parts[ordinal].enc,
                                   partsHash: record.parts[ordinal].partsHash,
@@ -223,7 +223,6 @@ export async function recoverFile({
                 newId: uploadedShard.id,
                 ...(shard.kind === "data"
                     ? {
-                          guard: true,
                           size: record.parts[shard.ordinal].size,
                           enc: record.parts[shard.ordinal].enc,
                           partsHash: record.parts[shard.ordinal].partsHash,
@@ -301,7 +300,7 @@ export async function recoverFile({
         let recordIds;
         const intendedSwaps = swaps.map((s) => ({
             ...s,
-            fileIds: commit.affectedRecords(s),
+            fileIds: commit.affectedRecords({ ...s, recordId }),
         }));
         try {
             recordIds = await commit.commitSwaps({
@@ -381,7 +380,6 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
                               size: p.size,
                               enc: p.enc,
                               partsHash: p.partsHash,
-                              ...(p.guard === true ? { guard: true } : {}),
                           }
                         : {}),
                     fileIds: p.fileIds,
@@ -424,17 +422,24 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
             await journal.abandon(job.jobId);
             state = "abandoned-conflict";
         } else if (state === "reapply") {
-            const written = await commit.reapply({
-                job,
-                recordIds: outcome.recordIds,
-            });
-            if (written.length) state = "reapplied";
-            else {
+            let written;
+            try {
+                written = await commit.reapply({ job, recordIds: outcome.recordIds });
+            } catch (error) {
+                if (error?.code !== "CHANGED") throw error;
+                await journal.abandon(job.jobId);
+                state = "abandoned-conflict";
+            }
+            if (written?.length) state = "reapplied";
+            else if (state !== "abandoned-conflict") {
                 await journal.abandon(job.jobId);
                 state = "abandoned-noop";
             }
         }
-        results.push({ jobId: job.jobId, state });
+        const ids = [...job.sent.map((item) => item.id), ...(job.indexId ? [job.indexId] : [])];
+        const referenced = state.startsWith("abandoned-") &&
+            unreferencedOrphans(ids, await getSnapshot()).length < ids.length;
+        results.push({ jobId: job.jobId, state, ...(referenced ? { referenced: true } : {}) });
     }
     return results;
 }

@@ -84,15 +84,18 @@ test("reconcile waits behind parity work", async () => {
     assert.equal(ran, true);
 });
 
-test("reapplied jobs retry at next client change", async () => {
+test("reapplied jobs wait for scheduled follow-up", async () => {
     const source = await readFile(new URL("./uploadQueue.js", import.meta.url), "utf8");
     const match = source.match(/export async function reconcileParityScope\([\s\S]*?\n}\n/);
     const { reconcileParityScope } = await import(`data:text/javascript,${encodeURIComponent(match[0])}`);
     const scope = {}, done = new WeakSet(), pending = new WeakSet(); let calls = 0;
     const reconcile = async () => [{ status: "fulfilled", value: [{ state: ++calls === 1 ? "reapplied" : "confirmed" }] }];
-    await reconcileParityScope(scope, done, pending, () => scope, reconcile, () => {});
+    let timer;
+    await reconcileParityScope(scope, done, pending, () => scope, reconcile, () => {}, undefined, (fn) => { timer = fn; });
     assert.equal(done.has(scope), false);
     await reconcileParityScope(scope, done, pending, () => scope, reconcile, () => {});
+    assert.equal(calls, 1);
+    await timer();
     assert.equal(done.has(scope), true);
     assert.equal(calls, 2);
 });
@@ -114,4 +117,25 @@ test("reconcile schedules one queued follow-up and cancels on scope change", asy
         assert.equal(calls, change ? 1 : 2);
         assert.equal(queued, change ? 1 : 2);
     }
+});
+
+test("follow-ups stop after three delays and use serial queue", async () => {
+    const source = await readFile(new URL("./uploadQueue.js", import.meta.url), "utf8");
+    const match = source.match(/export async function reconcileParityScope\([\s\S]*?\n}\n/);
+    const { reconcileParityScope } = await import(`data:text/javascript,${encodeURIComponent(match[0])}`);
+    const scope = {}, done = new WeakSet(), pending = new WeakSet(), timers = [];
+    let calls = 0, queued = 0;
+    await reconcileParityScope(scope, done, pending, () => scope,
+        async () => { calls++; return [{ state: "reapplied" }]; }, () => {},
+        async (job) => { queued++; return job(); },
+        (fn, delay) => { timers.push({ fn, delay }); });
+    for (const delay of [20000, 60000, 180000]) {
+        const timer = timers.shift();
+        assert.equal(timer.delay, delay);
+        await timer.fn();
+    }
+    assert.equal(timers.length, 0);
+    assert.equal(calls, 4);
+    assert.equal(queued, 4);
+    assert.equal(pending.has(scope), false);
 });

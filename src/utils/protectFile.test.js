@@ -346,6 +346,7 @@ test("superseded protection is abandoned and uploads remain orphans", async (t) 
     for (const record of f.records) record.parity = { ...parity, uuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
     const result = await reconcileProtectJobs({ journal: f.journal, getSnapshot: f.getSnapshot, commit: f.commit });
     assert.equal(result[0].state, "superseded");
+    assert.equal(result[0].referenced, true);
     assert.deepEqual(new Set(await f.journal.listOrphans()), new Set([parity.indexId, ...parity.parts.map((p) => p.id)]));
 });
 

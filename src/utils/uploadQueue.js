@@ -473,40 +473,51 @@ export async function reconcileParityScope(
     );
     pending.add(scope);
     try {
-        if (scope !== current()) return;
+        if (scope !== current()) { pending.delete(scope); return; }
         const results = await queue(() => {
             if (scope !== current()) throw new Error("Upload account changed");
             return reconcile();
         });
-        if (scope !== current()) return;
+        if (scope !== current()) { pending.delete(scope); return; }
         if (needsFollowUp(results)) {
-            const timer = schedule(async () => {
-                if (scope !== current()) return;
+            const delays = [20000, 60000, 180000];
+            const follow = (index) => {
+              const timer = schedule(async () => {
+                if (scope !== current()) { pending.delete(scope); return; }
                 try {
                     const followUp = await queue(() => {
                         if (scope !== current()) return;
                         return reconcile();
                     });
-                    if (scope === current() && !needsFollowUp(followUp)) done.add(scope);
+                    if (scope !== current()) pending.delete(scope);
+                    else if (!needsFollowUp(followUp)) {
+                        done.add(scope);
+                        pending.delete(scope);
+                    } else if (index + 1 < delays.length) follow(index + 1);
+                    else pending.delete(scope);
                 } catch (error) {
                     done.delete(scope);
+                    pending.delete(scope);
                     log(error);
                 }
-            }, 20000);
+            }, delays[index]);
             timer?.unref?.();
+            };
+            follow(0);
+            return;
         } else done.add(scope);
     } catch (error) {
         done.delete(scope);
         log(error);
-    } finally {
-        pending.delete(scope);
     }
+    pending.delete(scope);
 }
 
 // back to work as soon as the session is live here again
 onClientChange((client) => {
     if (parityFollowUpScope !== uploadScope()) {
         clearTimeout(parityFollowUp);
+        if (parityFollowUpScope) reconcilingScopes.delete(parityFollowUpScope);
         parityFollowUp = null;
         parityFollowUpScope = uploadScope();
     }

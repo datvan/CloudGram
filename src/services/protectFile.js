@@ -1,4 +1,5 @@
 import { PART } from "./documentStore.js";
+import { unreferencedOrphans } from "../utils/orphans.js";
 import { runProtectPass, ProtectError } from "./protectPass.js";
 import { encodeIndex, indexHash } from "./recoveryIndex.js";
 import { ALG, combineParts, hashPart } from "../utils/sliceIntegrity.js";
@@ -357,7 +358,10 @@ export async function reconcileProtectJobs({ journal, getSnapshot, commit }) {
                 state = "committed";
             }
         }
-        results.push({ jobId: job.jobId, state });
+        const ids = [...job.sent.map((item) => item.id), ...(job.indexId ? [job.indexId] : [])];
+        const referenced = (state.startsWith("abandoned-") || state === "superseded") &&
+            unreferencedOrphans(ids, getSnapshot()).length < ids.length;
+        results.push({ jobId: job.jobId, state, ...(referenced ? { referenced: true } : {}) });
     }
     return results;
 }

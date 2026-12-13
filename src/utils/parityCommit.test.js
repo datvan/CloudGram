@@ -143,7 +143,7 @@ test("data swaps preserve metadata across links and deduplicate retired ids", ()
         t.commitSwaps({
             recordId: "a",
             startedParts,
-            swaps: [{ kind: "data", ordinal: 0, oldId: 1, newId: 11 }],
+            swaps: [{ kind: "data", ordinal: 0, oldId: 1, newId: 11, size: 10, enc: "key", partsHash: "digest" }],
         }),
         ["a", "b"],
     );
@@ -178,7 +178,7 @@ test("data swaps update partially shared slices", () => {
         startedParts,
         swaps: [{ kind: "data", ordinal: 0, oldId: 1, newId: 11 }],
     });
-    assert.deepEqual(t.records[1].parts[0], { id: 11, size: 10, enc: "other" });
+    assert.deepEqual(t.records[1].parts[0], { id: 1, size: 10, enc: "other" });
 });
 test("parity swap and wrong old id", () => {
     const t = tree([
@@ -351,7 +351,6 @@ test("data swaps respect slice metadata", () => {
                 ordinal: 0,
                 oldId: 1,
                 newId: 11,
-                guard: true,
                 size: 10,
                 enc: "key",
                 partsHash: "digest",
@@ -360,4 +359,19 @@ test("data swaps respect slice metadata", () => {
     });
     assert.deepEqual(t.records[1], b);
     assert.equal(t.records[2].parts[0].id, 11);
+});
+
+test("metadata mismatch on main record rejects all swaps before writing", () => {
+    const t = tree([file("a", { parity: parity() })]);
+    assert.throws(() => t.commitSwaps({ recordId: "a", startedParts, swaps: [
+        { kind: "data", ordinal: 0, oldId: 1, newId: 11, size: 10, enc: "wrong", partsHash: "digest" },
+        { kind: "index", oldId: 40, newId: 41 },
+    ] }), errorCode("CHANGED"));
+    assert.equal(t.calls.length, 0);
+});
+
+test("unguarded swaps without metadata stay on main record", () => {
+    const t = tree([file("a", { parity: parity() }), file("b")]);
+    t.commitSwaps({ recordId: "a", startedParts, swaps: [{ kind: "data", ordinal: 0, oldId: 1, newId: 11 }] });
+    assert.equal(t.records[1].parts[0].id, 1);
 });
