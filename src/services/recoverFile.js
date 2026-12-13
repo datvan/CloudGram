@@ -382,6 +382,19 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
                     fileIds: p.fileIds,
                 };
             });
+            const current = commit.addressSwaps(swaps, job.fileId);
+            const appliedRecords = commit.addressSwaps(
+                swaps.map((s) => ({ ...s, oldId: s.newId })),
+                job.fileId,
+            );
+            for (let i = 0; i < swaps.length; i++) {
+                if (!Array.isArray(swaps[i].fileIds)) continue;
+                swaps[i].fileIds = [...new Set([
+                    ...swaps[i].fileIds,
+                    ...current[i].fileIds,
+                    ...appliedRecords[i].fileIds,
+                ])];
+            }
             const snapshot = await getSnapshot();
             const applied =
                 swaps.every(

@@ -299,6 +299,36 @@ test("reconcile crash between commit and journal update", async () => {
     );
     assert.deepEqual(f.store.deleted, []);
 });
+test("reconcile discovers a linked record eligible only during commit", async () => {
+    for (const revert of [false, true]) {
+        const f = await setup();
+        const original = structuredClone(f.records[1]);
+        f.records[1].parts[0].enc = "different";
+        f.store.remove(f.record.parts[0].id);
+        const upload = f.store.uploadDocument;
+        f.store.uploadDocument = async (args) => {
+            const result = await upload(args);
+            f.records[1].parts[0].enc = original.parts[0].enc;
+            return result;
+        };
+        await assert.rejects(recoverFile({
+            ...f.args,
+            journal: { ...f.journal, markCommitted: async () => { throw new Error("crash"); } },
+        }), /crash/);
+        const job = (await f.journal.listOpen())[0];
+        assert.ok(!job.plannedShards[0].fileIds.includes("b"));
+        assert.equal(f.records[1].parts[0].id, f.records[0].parts[0].id);
+        if (revert) Object.assign(f.records[1], original);
+        const args = { journal: f.journal, getSnapshot: f.getSnapshot, commit: f.commit };
+        assert.equal((await reconcileRecoverJobs(args))[0].state, "committed");
+        assert.ok((await f.journal.listOpen())[0].swaps[0].fileIds.includes("b"));
+        if (revert) {
+            assert.equal((await reconcileRecoverJobs(args))[0].state, "reapplied");
+            assert.equal(f.records[1].parts[0].id, f.records[0].parts[0].id);
+        }
+        assert.equal((await reconcileRecoverJobs(args))[0].state, "confirmed");
+    }
+});
 test("reconcile confirms committed job and abort cleans sinks", async () => {
     const f = await setup();
     f.store.remove(f.record.parts[0].id);
