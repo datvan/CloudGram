@@ -33,6 +33,8 @@ import {
     plainRangeToCipher,
 } from "../services/fileCrypto";
 import { decryptFileChunk } from "../services/decryptWorkers";
+import { SLICE_INTEGRITY } from "../config/features";
+import { ALG, hashPart, combineParts, compareSlices } from "./sliceIntegrity";
 
 const KB = 1024;
 const MB = 1024 * KB;
@@ -193,6 +195,29 @@ function lanes(inflight, lane) {
 
 const sentMeter = rateMeter();
 
+export function partIntegrity(count, saved = []) {
+    const hashes = Array.from({ length: count }, (_, i) => {
+        const hex = saved[i];
+        return typeof hex === "string" && /^[0-9a-f]{64}$/.test(hex)
+            ? Uint8Array.from(hex.match(/../g), (byte) => parseInt(byte, 16))
+            : undefined;
+    });
+    return {
+        async record(index, bytes) {
+            const hash = await hashPart(bytes);
+            hashes[index] = hash;
+            return Array.from(hash, (byte) =>
+                byte.toString(16).padStart(2, "0"),
+            ).join("");
+        },
+        async result() {
+            if (hashes.some((hash) => !hash))
+                return { partsHash: undefined, alg: ALG };
+            return { partsHash: await combineParts(hashes), alg: ALG };
+        },
+    };
+}
+
 /**
  * Bytes a second Telegram confirmed receiving lately, all uploads together.
  * Measured here rather than added up per file: a file whose parts are all
@@ -215,8 +240,13 @@ export async function uploadParts(client, file, options = {}) {
     const size = file.size;
     const parts = Math.max(1, Math.ceil(size / partSize));
     const big = size > BIG_FILE;
+    const hashing = SLICE_INTEGRITY && partSize === UPLOAD_DEFAULTS.partSize;
+    if (!resume.fileId && hashing) resume.partHashes = [];
     const fileId = (resume.fileId ??= helpers.generateRandomLong());
     const done = (resume.done ??= new Set());
+    const integrity = hashing
+        ? partIntegrity(parts, resume.partHashes)
+        : null;
     const dcId = client.session.dcId;
     const partBytes = (index) => Math.min(partSize, size - index * partSize);
     let next = 0;
@@ -253,6 +283,9 @@ export async function uploadParts(client, file, options = {}) {
         const start = index * partSize;
         const blob = file.slice(start, Math.min(size, start + partSize));
         const bytes = Buffer.from(await blob.arrayBuffer());
+        const partHash = integrity
+            ? await integrity.record(index, bytes)
+            : undefined;
         const request = big
             ? new Api.upload.SaveBigFilePart({
                   fileId,
@@ -266,6 +299,7 @@ export async function uploadParts(client, file, options = {}) {
                   bytes,
               });
         await call(client, request, dcId, stats, onRetry);
+        if (integrity) (resume.partHashes ??= [])[index] = partHash;
         done.add(index);
         sentMeter.add(bytes.length);
         // This attempt already gave up and the queue sends the file again.
@@ -277,9 +311,11 @@ export async function uploadParts(client, file, options = {}) {
     }
 
     const name = file.name;
-    return big
+    const result = big
         ? new Api.InputFileBig({ id: fileId, parts, name })
         : new Api.InputFile({ id: fileId, parts, name, md5Checksum: "" });
+    if (integrity) Object.assign(result, await integrity.result());
+    return result;
 }
 
 // ----- download -------------------------------------------------------------
@@ -289,11 +325,75 @@ export async function uploadParts(client, file, options = {}) {
 const downloadTurns = turns(DOWNLOAD_DEFAULTS.inflight);
 const receivedMeter = rateMeter();
 
+export async function pooledFilePart(client, target, index, partSize = DOWNLOAD_DEFAULTS.partSize) {
+    await downloadTurns.take();
+    try {
+        return await filePart(client, target, index, partSize);
+    } finally {
+        downloadTurns.give();
+    }
+}
+
+// Only complete, aligned stored parts can be authenticated. Repeated blocks
+// occur when adjacent encrypted ranges overlap; hash each stored part once.
+export function downloadIntegrity(record, size, slice, total) {
+    if (!SLICE_INTEGRITY || !record?.partsHash || record.alg !== ALG)
+        return null;
+    const partSize = 512 * KB;
+    if (!Number.isSafeInteger(size) || size < 0) return null;
+    const hashes = new Array(Math.max(1, Math.ceil(size / partSize)));
+    let valid = true;
+    return {
+        async add(bytes, offset) {
+            if (
+                !valid ||
+                offset % partSize ||
+                offset < 0 ||
+                offset + bytes.length > size
+            ) {
+                valid = false;
+                return;
+            }
+            for (let at = 0; at < bytes.length; at += partSize) {
+                const index = (offset + at) / partSize;
+                const length = Math.min(partSize, size - offset - at);
+                if (bytes.length - at < length) {
+                    valid = false;
+                    return;
+                }
+                if (!hashes[index])
+                    hashes[index] = await hashPart(
+                        bytes.subarray(at, at + length),
+                    );
+            }
+        },
+        async finish() {
+            if (!size && valid) hashes[0] = await hashPart(new Uint8Array());
+            if (!valid || Array.from(hashes).some((hash) => !hash)) return;
+            const partsHash = await combineParts(hashes);
+            if (
+                !compareSlices(
+                    [{ ...record, size }],
+                    [{ index: 0, size, partsHash }],
+                ).ok
+            ) {
+                const error = new Error(
+                    `Slice ${slice} of ${total} is damaged (hash mismatch)`,
+                );
+                error.code = "SLICE_HASH_MISMATCH";
+                error.slice = slice;
+                error.total = total;
+                throw error;
+            }
+        },
+    };
+}
+
 /** Bytes a second arriving lately, all downloads together. */
 export const downloadRate = () => receivedMeter.rate();
 
 /** Read and authenticate whole encrypted chunks before returning a plaintext range. */
-export async function encryptedRange(client, file, enc, start, end) {
+export async function encryptedRange(client, file, enc, start, end, integrity) {
     if ((file.cipherSize ?? file.size) !== encryptedSize(enc.size))
         throw new Error("Encrypted file size mismatch");
     const range = enc.size
@@ -306,6 +406,10 @@ export async function encryptedRange(client, file, enc, start, end) {
             filePart(client, file, firstBlock + i, MB),
         ),
     );
+    if (integrity) {
+        for (const [i, block] of blocks.entries())
+            await integrity.add(block, (firstBlock + i) * MB);
+    }
     const cipher = new Uint8Array(blocks.reduce((n, b) => n + b.length, 0));
     let offset = 0;
     for (const block of blocks) {
@@ -388,7 +492,7 @@ export async function downloadParts(
     options = {},
 ) {
     const { partSize, inflight } = { ...DOWNLOAD_DEFAULTS, ...options };
-    const { onProgress, stats = newStats(), write } = options;
+    const { onProgress, stats = newStats(), write, integrity } = options;
     // the bench measures settings one at a time, outside the shared pool
     const pool = options.inflight ? null : downloadTurns;
     if (MB % partSize !== 0) throw new Error("Part size must divide 1 MB");
@@ -439,6 +543,7 @@ export async function downloadParts(
                 const expected = Math.min(partSize, size - index * partSize);
                 if (bytes.length !== expected)
                     throw new Error(`Part ${index} came back short`);
+                if (integrity) await integrity.add(bytes, index * partSize);
                 receivedMeter.add(bytes.length);
                 if (write) await write(bytes, index * partSize);
                 else out.set(bytes, index * partSize);

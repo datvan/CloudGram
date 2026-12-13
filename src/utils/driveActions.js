@@ -27,6 +27,7 @@ import { TAB, liveTabs, readEntries, uploadScope } from "../services/uploadLog";
 import { UPLOAD_OWNER } from "../config/security";
 import { SPLIT_RAW } from "../config/features";
 import { messagesOf } from "./splitPlan";
+import { allMessageIdsOf } from "./recoveryIds";
 import { uploadLimit } from "./uploadLimit";
 import { dropShares } from "../services/shares";
 import { getClient } from "../services/telegram";
@@ -634,7 +635,7 @@ export function linksOutside(records, ids) {
     for (const id of ids) {
         const subtree = subtreeOf(records, id);
         recordIdsOf(subtree).forEach((x) => inside.add(x));
-        messageIdsOf(subtree).forEach((x) => messages.add(x));
+        subtree.files.flatMap(messagesOf).forEach((x) => messages.add(x));
     }
     return records.filter(
         (r) =>
@@ -674,7 +675,7 @@ export async function deleteForever(ids, { withLinks = false } = {}) {
     // a linked copy (linkFile) left elsewhere still needs its message
     for (const r of records)
         if (!recordIds.has(r.id))
-            messagesOf(r).forEach((x) => messageIds.delete(x));
+            allMessageIdsOf(r).forEach((x) => messageIds.delete(x));
 
     cancelUploads([...recordIds]);
     // a file deleted for good must not stay downloadable through its link;
@@ -742,13 +743,7 @@ export async function deleteForever(ids, { withLinks = false } = {}) {
                 ...remaining,
             ].some(
                 (other) =>
-                    !other.deleted &&
-                    [
-                        other.thumbnail,
-                        other.thumbnailBlob?.message,
-                        other.storyboard?.message,
-                        ...messagesOf(other),
-                    ].includes(cover),
+                    !other.deleted && allMessageIdsOf(other).includes(cover),
             );
         if (safe) messageIds.add(cover);
         else messageIds.delete(cover);

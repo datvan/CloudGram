@@ -3,7 +3,8 @@ import { Buffer } from "buffer/";
 import * as proxy from "./tgProxy";
 import { api } from "./api";
 import { browserId } from "./keystore";
-import { PLAY_DIRECT } from "../config/features";
+import { PLAY_DIRECT, SLICE_INTEGRITY } from "../config/features";
+import { partIntegrity } from "../utils/transfer";
 import { diag } from "./diag";
 import { ApiError } from "./api";
 
@@ -65,6 +66,7 @@ export function createProxyClient() {
                 : controller.signal;
             signal?.throwIfAborted();
             const parts = Math.ceil(file.size / PART);
+            const integrity = SLICE_INTEGRITY ? partIntegrity(parts) : null;
             const { uploadId, directKey } = await withLease(
                 () => proxy.startUpload(file.size, parts, signal),
                 signal,
@@ -90,6 +92,18 @@ export function createProxyClient() {
                                 )
                                 .arrayBuffer(),
                         );
+                        signal?.throwIfAborted();
+                        if (integrity) {
+                            for (
+                                let offset = 0;
+                                offset < bytes.length;
+                                offset += PART
+                            )
+                                await integrity.record(
+                                    index + offset / PART,
+                                    bytes.subarray(offset, offset + PART),
+                                );
+                        }
                         signal?.throwIfAborted();
                         let attempt = 0;
                         let rateWait = 0;
@@ -220,6 +234,7 @@ export function createProxyClient() {
                     uploadId,
                     name: file.name,
                     mime: file.type || "application/octet-stream",
+                    ...(integrity ? await integrity.result() : {}),
                 };
             } catch (error) {
                 if (!controller.signal.aborted)

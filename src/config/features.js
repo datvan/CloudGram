@@ -14,6 +14,11 @@ export const SHARED_TELEGRAM =
 export const FILE_ENCRYPTION =
     import.meta.env.VITE_FEATURE_FILE_ENCRYPTION !== "0";
 
+export const SLICE_INTEGRITY =
+    import.meta.env.VITE_FEATURE_SLICE_INTEGRITY !== "0";
+
+export const PARITY = import.meta.env.VITE_FEATURE_PARITY !== "0";
+
 // VITE_FEATURE_SPLIT_RAW=0 and a rebuild: a file over the limit is stopped
 // again (the dialog above), instead of going up as several messages that
 // the drive shows and plays as one file. Files already sent that way keep

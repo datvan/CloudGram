@@ -36,7 +36,7 @@ import {
     uploadScope,
 } from "./uploadLog";
 import { UPLOAD_OWNER } from "../config/security";
-import { messagesOf } from "../utils/splitPlan";
+import { allMessageIdsOf, isRecoveryDocument } from "../utils/recoveryIds";
 import { encryptedSize } from "./fileCrypto";
 import { isHidden, pathTo } from "../utils/tree";
 import { fileOpener } from "../utils/pickers";
@@ -162,6 +162,13 @@ const ATTEMPTS = 4;
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function isRecoveryMessage(message) {
+    const name = message.media?.document?.attributes?.find(
+        (attribute) => attribute.fileName != null,
+    )?.fileName;
+    return isRecoveryDocument(name, message.message);
+}
+
 /** A failure the banner can put in words and offer "Tiếp tục" again for. */
 export class ResumeScanError extends Error {
     constructor(message, cause) {
@@ -268,7 +275,8 @@ async function sentFinder(entries, onLooked) {
             onWait,
         );
         for (const m of messages)
-            if (m && !isQuickDocument(m)) byId.set(m.id, m);
+            if (m && !isQuickDocument(m) && !isRecoveryMessage(m))
+                byId.set(m.id, m);
         progress.checked = Math.min(noted.length, i + 100);
         say();
     }
@@ -313,7 +321,8 @@ async function sentFinder(entries, onLooked) {
                     break;
                 }
                 progress.looked += 1;
-                if (!isQuickDocument(m)) recent.push(m);
+                if (!isQuickDocument(m) && !isRecoveryMessage(m))
+                    recent.push(m);
                 offsetId = m.id;
                 offsetDate = m.date;
             }
@@ -322,7 +331,7 @@ async function sentFinder(entries, onLooked) {
         if (cutShort) break;
     }
 
-    const used = new Set(getSnapshot().records.flatMap(messagesOf));
+    const used = new Set(getSnapshot().records.flatMap(allMessageIdsOf));
     const find = (entry) => {
         const own = byId.get(entry.messageId);
         if (own) {

@@ -403,6 +403,12 @@ export async function newRecoveryCode(password) {
     return made.code;
 }
 
+// Non-exportable CryptoKey used only for the encrypted protect journal and recovery index.
+export function recoveryKey() {
+    if (!dek) throw new Error("Vault is locked");
+    return dek;
+}
+
 // Derive a domain-separated HMAC key without exporting the vault DEK.
 export async function treeBackupCrypto() {
     if (!dek) throw new Error("Vault is locked");

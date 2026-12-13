@@ -13,6 +13,7 @@ import {
     flush,
     getRecord,
     trash,
+    update,
 } from "../services/drive";
 import { getClient, isOnline, onClientChange } from "../services/telegram";
 import {
@@ -26,7 +27,15 @@ import {
 } from "../services/uploadLog";
 import { hashBlob } from "../services/fileHash.js";
 import { UPLOAD_OWNER } from "../config/security";
-import { FILE_ENCRYPTION } from "../config/features";
+import { FILE_ENCRYPTION, SLICE_INTEGRITY } from "../config/features";
+import { quickVerify } from "../services/verifySlices";
+import {
+    createParityRuntime,
+    createSerialQueue,
+    parityLevelOf,
+    paritySettingKey,
+    shouldAutoProtect,
+} from "../services/parityRuntime.js";
 import { Store } from "../redux/store";
 import {
     batchProgress,
@@ -169,6 +178,7 @@ const saveResume = (resume) => {
         pieces: resume.pieces,
         fileId: resume.fileId?.toString(),
         done: resume.done ? [...resume.done] : undefined,
+        ...(resume.partHashes ? { partHashes: [...resume.partHashes] } : {}),
     };
 };
 const loadResume = (saved) => {
@@ -438,10 +448,79 @@ export function retryUpload(id) {
     pump();
 }
 
+const parityRuntime = createParityRuntime();
+const queueParity = createSerialQueue();
+const reconciledScopes = new WeakSet();
+const reconcilingScopes = new WeakSet();
 let offlineCheck = null;
+let parityFollowUp = null;
+let parityFollowUpScope = null;
+
+export async function reconcileParityScope(
+    scope,
+    done,
+    pending,
+    current,
+    reconcile,
+    log,
+    queue = (job) => job(),
+    schedule = setTimeout,
+) {
+    if (!scope || done.has(scope) || pending.has(scope)) return;
+    const needsFollowUp = (results) => results?.some((result) =>
+        ["reapplied", "committed"].includes(result.state) ||
+        result.value?.some((job) => ["reapplied", "committed"].includes(job.state)),
+    );
+    pending.add(scope);
+    try {
+        if (scope !== current()) { pending.delete(scope); return; }
+        const results = await queue(() => {
+            if (scope !== current()) throw new Error("Upload account changed");
+            return reconcile();
+        });
+        if (scope !== current()) { pending.delete(scope); return; }
+        if (needsFollowUp(results)) {
+            const delays = [20000, 60000, 180000];
+            const follow = (index) => {
+              const timer = schedule(async () => {
+                if (scope !== current()) { pending.delete(scope); return; }
+                try {
+                    const followUp = await queue(() => {
+                        if (scope !== current()) return;
+                        return reconcile();
+                    });
+                    if (scope !== current()) pending.delete(scope);
+                    else if (!needsFollowUp(followUp)) {
+                        done.add(scope);
+                        pending.delete(scope);
+                    } else if (index + 1 < delays.length) follow(index + 1);
+                    else pending.delete(scope);
+                } catch (error) {
+                    done.delete(scope);
+                    pending.delete(scope);
+                    log(error);
+                }
+            }, delays[index]);
+            timer?.unref?.();
+            };
+            follow(0);
+            return;
+        } else done.add(scope);
+    } catch (error) {
+        done.delete(scope);
+        log(error);
+    }
+    pending.delete(scope);
+}
 
 // back to work as soon as the session is live here again
 onClientChange((client) => {
+    if (parityFollowUpScope !== uploadScope()) {
+        clearTimeout(parityFollowUp);
+        if (parityFollowUpScope) reconcilingScopes.delete(parityFollowUpScope);
+        parityFollowUp = null;
+        parityFollowUpScope = uploadScope();
+    }
     {
         for (const job of jobs.values()) {
             if (owns(job)) continue;
@@ -460,7 +539,25 @@ onClientChange((client) => {
                 if (kept.scope !== uploadScope()) keptJobs.delete(id);
             }
     }
-    if (client) pump();
+    if (client) {
+        const scope = uploadScope();
+        void reconcileParityScope(
+            scope,
+            reconciledScopes,
+            reconcilingScopes,
+            uploadScope,
+            () => parityRuntime.reconcile(),
+            (error) => console.log(error),
+            queueParity,
+            (callback, delay) => {
+                clearTimeout(parityFollowUp);
+                parityFollowUpScope = scope;
+                parityFollowUp = setTimeout(callback, delay);
+                return parityFollowUp;
+            },
+        );
+        pump();
+    }
 });
 
 function pump() {
@@ -767,6 +864,12 @@ async function run(job, release) {
     // failure here is also not offered as a retry, for the same reason.
     try {
         const outcome = await settle(id, result, job.replaces, job);
+        if (
+            outcome === "stored" &&
+            SLICE_INTEGRITY &&
+            result.changes?.parts?.length > 1
+        )
+            verifyUploadedSlices(client, id, result.changes.parts, job.scope);
         if (job.tracked) job.tracked.outcome = outcome ?? "save-failed";
         if (job.scope !== uploadScope() || !owns(job)) return forget(job);
         // while the file is still at hand, for the player's seek bar
@@ -787,6 +890,96 @@ async function run(job, release) {
             errorProgress(id, error?.message ?? "Could not save the file id"),
         );
     }
+}
+
+function verifyUploadedSlices(client, id, parts, scope) {
+    void Promise.resolve()
+        .then(() => {
+            if (!scope || scope !== uploadScope()) return;
+            const signal = uploadScopeSignal(scope);
+            return quickVerify(client, { parts }, { signal }).then(
+                (result) => ({
+                    result,
+                    signal,
+                }),
+            );
+        })
+        .then((verified) => {
+            if (!verified) return;
+            const { result, signal } = verified;
+            if (
+                signal.aborted ||
+                scope !== uploadScope() ||
+                result.state === "unknown"
+            )
+                return;
+            const record = getRecord(id);
+            if (
+                !record ||
+                record.parts?.length !== parts.length ||
+                record.parts.some(
+                    (part, index) =>
+                        part.id !== parts[index].id ||
+                        part.size !== parts[index].size,
+                )
+            )
+                return;
+            if (
+                !(
+                    record.integrity &&
+                    (record.integrity.level === "deep" ||
+                        record.integrity.checkedAt >= result.checkedAt)
+                )
+            ) {
+                const { state, checkedAt, level, badSlices } = result;
+                update(
+                    id,
+                    {
+                        integrity: {
+                            state,
+                            checkedAt,
+                            level,
+                            ...(badSlices.length ? { badSlices } : {}),
+                        },
+                    },
+                    { preserveModifiedAt: true, preserveContentHash: true },
+                );
+            }
+            if (result.state !== "quick-ok") return;
+            void queueParity(async () => {
+                if (signal.aborted || scope !== uploadScope()) return;
+                let setting;
+                try {
+                    setting = localStorage.getItem(paritySettingKey);
+                } catch {
+                    setting = null;
+                }
+                const level = parityLevelOf(setting);
+                const available = await parityRuntime.isAvailable();
+                if (signal.aborted || scope !== uploadScope()) return;
+                const current = getRecord(id);
+                if (
+                    !current ||
+                    current.parts?.length !== parts.length ||
+                    current.parts.some(
+                        (part, index) =>
+                            part.id !== parts[index].id ||
+                            part.size !== parts[index].size,
+                    )
+                )
+                    return;
+                if (
+                    shouldAutoProtect({
+                        record: current,
+                        level,
+                        available,
+                        quickVerifyOk: true,
+                    })
+                )
+                    await parityRuntime.protect(id, { signal, m: level });
+            }).catch((error) => console.log(error));
+        })
+        .catch(() => {});
 }
 
 /**

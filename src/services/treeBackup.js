@@ -14,7 +14,7 @@ import {
     update,
 } from "./drive";
 import { fetchFile, locate } from "../utils/downloadFile";
-import { messagesOf } from "../utils/splitPlan";
+import { allMessageIdsOf, isRecoveryDocument } from "../utils/recoveryIds";
 import { uploadParts } from "../utils/transfer";
 
 export const BACKUP_PREFIX = "cloudgram-cay-thu-muc-";
@@ -190,9 +190,7 @@ function guessName(message, file) {
  * `onProgress(scanned, added)` is called as it goes.
  */
 export async function importFromTelegram(onProgress) {
-    const known = new Set(getSnapshot().records.flatMap(messagesOf));
-    for (const r of getSnapshot().records)
-        if (r.storyboard) known.add(r.storyboard.message);
+    const known = new Set(getSnapshot().records.flatMap(allMessageIdsOf));
     let folder = null;
     let scanned = 0;
     let added = 0;
@@ -209,6 +207,7 @@ export async function importFromTelegram(onProgress) {
             name === "cloudgram-thumbnail-v1.bin" ||
             name?.startsWith(BACKUP_PREFIX) ||
             /^cgb-[0-9a-f]{16}-.*\.bin$/.test(name ?? "") ||
+            isRecoveryDocument(name, message.message) ||
             isQuickDocument(message)
         )
             continue;
