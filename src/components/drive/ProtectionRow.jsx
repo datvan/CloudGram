@@ -190,7 +190,9 @@ export default function ProtectionRow({ record }) {
                     found.verdict.unknown
                         ? `${bad ? `Phát hiện hỏng: ${bad}. ` : ""}Không thể kết luận vì một số phần không có mã băm.`
                         : found.verdict.ok
-                          ? "Các phần đều nguyên vẹn."
+                          ? found.indexMissing
+                              ? "Các phần đều nguyên vẹn, nhưng thiếu chỉ mục phục hồi."
+                              : "Các phần đều nguyên vẹn."
                           : `Phát hiện hỏng: ${bad}. ${found.verdict.recoverable ? "Có thể phục hồi." : "Không thể phục hồi."}`,
                 );
             } else {
@@ -255,7 +257,10 @@ export default function ProtectionRow({ record }) {
                             disabled={
                                 Boolean(running) ||
                                 !connected ||
-                                !scan?.verdict.recoverable ||
+                                !(
+                                    scan?.verdict.recoverable ||
+                                    (scan?.verdict.ok && scan?.indexMissing)
+                                ) ||
                                 scan?.verdict.unknown
                             }
                             onClick={() => setDialog("recover")}
@@ -316,6 +321,11 @@ export default function ProtectionRow({ record }) {
                                 />
                             </RadioGroup>
                         </>
+                    ) : scan?.verdict.ok && scan?.indexMissing ? (
+                        <Typography>
+                            Sẽ đọc lại các phần để tạo lại chỉ mục phục hồi nhỏ
+                            và tải lên. Không thay đổi hoặc xóa dữ liệu hiện có.
+                        </Typography>
                     ) : (
                         <Typography>
                             Sẽ tải xuống dữ liệu cần thiết và tải lại {bad}

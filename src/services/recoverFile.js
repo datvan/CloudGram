@@ -99,8 +99,7 @@ export async function recoverFile({
     if (scanOnly) return { scan };
     if (scan.verdict.unknown && scan.verdict.badShardCount === 0)
         throw new RecoverError("UNVERIFIED");
-    if (scan.verdict.ok)
-        throw new RecoverError(index ? "NOTHING_TO_DO" : "INDEX_ONLY");
+    if (scan.verdict.ok && index) throw new RecoverError("NOTHING_TO_DO");
     let result,
         started = false,
         sent = false,
@@ -113,18 +112,66 @@ export async function recoverFile({
         }
     };
     try {
-        result = await rebuildShards({
-            record,
-            store,
-            coder,
-            openSink,
-            scan,
-            index,
-            signal,
-            estimateFreeBytes,
-            readAhead,
-            onProgress: (v) => onProgress?.(0.3 + v * 0.4),
-        });
+        if (scan.verdict.ok) {
+            const entries = [...record.parts, ...parity.parts];
+            const shards = [];
+            for (let i = 0; i < entries.length; i++) {
+                const shard = scan.shards[i];
+                const partHashes = [];
+                for (
+                    let offset = 0;
+                    offset < shard.expectedSize;
+                    offset += PART
+                ) {
+                    abort(signal);
+                    let bytes;
+                    try {
+                        bytes = await store.readPart(shard.id, offset / PART, {
+                            signal,
+                        });
+                    } catch (error) {
+                        abort(signal);
+                        if (
+                            error?.name === "AbortError" ||
+                            error?.code === "ABORTED"
+                        )
+                            throw error;
+                        throw new RecoverError("SOURCE_DAMAGED");
+                    }
+                    if (
+                        bytes.length !==
+                        Math.min(PART, shard.expectedSize - offset)
+                    )
+                        throw new RecoverError("SOURCE_DAMAGED");
+                    partHashes.push(await hashPart(bytes));
+                }
+                if (!shard.expectedSize)
+                    partHashes.push(await hashPart(new Uint8Array()));
+                const partsHash = await combineParts(partHashes);
+                if (!entries[i].partsHash || partsHash !== entries[i].partsHash)
+                    throw new RecoverError("SOURCE_DAMAGED");
+                shards.push({
+                    kind: shard.kind,
+                    ordinal: shard.ordinal,
+                    partsHash,
+                    alg: ALG,
+                    partHashes,
+                });
+            }
+            result = { rebuilt: [], shards };
+        } else
+            result = await rebuildShards({
+                record,
+                store,
+                coder,
+                openSink,
+                scan,
+                index,
+                signal,
+                estimateFreeBytes,
+                readAhead,
+                onProgress: (v) => onProgress?.(0.3 + v * 0.4),
+            });
         abort(signal);
         await journal.startJob({
             jobId,
@@ -133,52 +180,60 @@ export async function recoverFile({
             uuid: parity.uuid,
             k: parity.k,
             m: parity.m,
-            plannedShards: commit.addressSwaps([
-                ...result.rebuilt.map(({ kind, ordinal, expectedSize }) => ({
-                    kind,
-                    ordinal,
-                    size: expectedSize,
-                    oldId: (kind === "data" ? record.parts : parity.parts)[
-                        ordinal
-                    ].id,
-                    startedParts,
-                    ...(kind === "data"
-                        ? {
-                              size: record.parts[ordinal].size,
-                              enc: record.parts[ordinal].enc ?? null,
-                              partsHash: record.parts[ordinal].partsHash,
-                          }
-                        : {}),
-                    fileIds: commit.affectedRecords({
-                        kind,
-                        recordId,
-                        ...(kind === "data"
-                            ? {
-                                  size: record.parts[ordinal].size,
-                                  enc: record.parts[ordinal].enc ?? null,
-                                  partsHash: record.parts[ordinal].partsHash,
-                              }
-                            : {}),
-                        oldId: (kind === "data" ? record.parts : parity.parts)[
-                            ordinal
-                        ].id,
-                    }),
-                })),
-                ...(!index
-                    ? [
-                          {
-                              kind: "index",
-                              ordinal: 0,
-                              oldId: parity.indexId,
-                              startedParts,
-                              fileIds: commit.affectedRecords({
+            plannedShards: commit.addressSwaps(
+                [
+                    ...result.rebuilt.map(
+                        ({ kind, ordinal, expectedSize }) => ({
+                            kind,
+                            ordinal,
+                            size: expectedSize,
+                            oldId: (kind === "data"
+                                ? record.parts
+                                : parity.parts)[ordinal].id,
+                            startedParts,
+                            ...(kind === "data"
+                                ? {
+                                      size: record.parts[ordinal].size,
+                                      enc: record.parts[ordinal].enc ?? null,
+                                      partsHash:
+                                          record.parts[ordinal].partsHash,
+                                  }
+                                : {}),
+                            fileIds: commit.affectedRecords({
+                                kind,
+                                recordId,
+                                ...(kind === "data"
+                                    ? {
+                                          size: record.parts[ordinal].size,
+                                          enc:
+                                              record.parts[ordinal].enc ?? null,
+                                          partsHash:
+                                              record.parts[ordinal].partsHash,
+                                      }
+                                    : {}),
+                                oldId: (kind === "data"
+                                    ? record.parts
+                                    : parity.parts)[ordinal].id,
+                            }),
+                        }),
+                    ),
+                    ...(!index
+                        ? [
+                              {
                                   kind: "index",
+                                  ordinal: 0,
                                   oldId: parity.indexId,
-                              }),
-                          },
-                      ]
-                    : []),
-            ], recordId),
+                                  startedParts,
+                                  fileIds: commit.affectedRecords({
+                                      kind: "index",
+                                      oldId: parity.indexId,
+                                  }),
+                              },
+                          ]
+                        : []),
+                ],
+                recordId,
+            ),
         });
         started = true;
         const swaps = [],
@@ -397,11 +452,13 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
             );
             for (let i = 0; i < swaps.length; i++) {
                 if (!Array.isArray(swaps[i].fileIds)) continue;
-                swaps[i].fileIds = [...new Set([
-                    ...swaps[i].fileIds,
-                    ...current[i].fileIds,
-                    ...appliedRecords[i].fileIds,
-                ])];
+                swaps[i].fileIds = [
+                    ...new Set([
+                        ...swaps[i].fileIds,
+                        ...current[i].fileIds,
+                        ...appliedRecords[i].fileIds,
+                    ]),
+                ];
             }
             const snapshot = await getSnapshot();
             const applied =
@@ -442,7 +499,10 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
         } else if (state === "reapply") {
             let written;
             try {
-                written = await commit.reapply({ job, recordIds: outcome.recordIds });
+                written = await commit.reapply({
+                    job,
+                    recordIds: outcome.recordIds,
+                });
             } catch (error) {
                 if (error?.code !== "CHANGED") throw error;
                 await journal.abandon(job.jobId);
@@ -454,10 +514,18 @@ export async function reconcileRecoverJobs({ journal, getSnapshot, commit }) {
                 state = "abandoned-noop";
             }
         }
-        const ids = [...job.sent.map((item) => item.id), ...(job.indexId ? [job.indexId] : [])];
-        const referenced = state.startsWith("abandoned-") &&
+        const ids = [
+            ...job.sent.map((item) => item.id),
+            ...(job.indexId ? [job.indexId] : []),
+        ];
+        const referenced =
+            state.startsWith("abandoned-") &&
             unreferencedOrphans(ids, await getSnapshot()).length < ids.length;
-        results.push({ jobId: job.jobId, state, ...(referenced ? { referenced: true } : {}) });
+        results.push({
+            jobId: job.jobId,
+            state,
+            ...(referenced ? { referenced: true } : {}),
+        });
     }
     return results;
 }
