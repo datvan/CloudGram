@@ -7,6 +7,8 @@ import { enqueueTrackedUpload } from "../../utils/uploadQueue";
 import { fetchArchiveSource } from "./archiveSource";
 import { createArchiveStaging } from "./staging";
 import { createZipReader } from "./zipReader";
+import { createHelperReader, formatOf } from "./helperReader";
+import { probeExtractHelper } from "../extractHelper";
 import { planArchiveEntries } from "./extractPlan";
 import { validBasename } from "../duplicateDecisions";
 
@@ -17,7 +19,11 @@ const defaults = {
             signal,
         }).then(([result]) => result),
     fetchSource: fetchArchiveSource,
-    createReader: createZipReader,
+    probeHelper: (_format, options) => probeExtractHelper(options),
+    createReader: (blob, options) =>
+        options.format
+            ? createHelperReader({ blob }, options)
+            : createZipReader(blob),
     createStaging: createArchiveStaging,
     createFolder,
     enqueueTracked: enqueueTrackedUpload,
@@ -84,6 +90,26 @@ export async function extractArchive(
             });
     };
     assertCurrent();
+    const format = /\.(?:7z|rar)$/i.test(record.name)
+        ? formatOf(record.name)
+        : null;
+    if (format) {
+        onProgress?.({ phase: "helper-check" });
+        const probe = await d.probeHelper(format, { signal });
+        assertCurrent();
+        const code =
+            probe.status === "unreachable"
+                ? "helper_missing"
+                : probe.status === "outdated"
+                ? "helper_outdated"
+                : probe.status === "no_extractor" ||
+                  (probe.formats && !probe.formats[format])
+                ? "no_extractor"
+                : probe.busy
+                ? "helper_busy"
+                : null;
+        if (code) throw Object.assign(new Error(code), { code });
+    }
     const original = JSON.stringify(record);
     const sourceUnchanged = () => {
         const current = d.getRecord(record.id);
@@ -182,7 +208,13 @@ export async function extractArchive(
     try {
         check();
         onProgress?.({ phase: "read" });
-        reader = d.createReader(source.blob);
+        reader = d.createReader(source.blob, {
+            name: record.name,
+            format,
+            password,
+            signal,
+            onProgress,
+        });
         const entries = await reader.list({ password, signal });
         if (!password && entries.some((entry) => entry.encrypted))
             throw Object.assign(new Error("zip_password"), {

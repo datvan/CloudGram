@@ -10,7 +10,7 @@ export function formatOf(name) {
 
 export function createHelperReader(
     source,
-    { name, format, password, signal, deps = {} },
+    { name, format, password, signal, onProgress, deps = {} },
 ) {
     let job;
     let pending;
@@ -31,12 +31,19 @@ export function createHelperReader(
                     }
                     await job.upload(source.blob, {
                         signal: options.signal || signal,
+                        onProgress: (progress) =>
+                            onProgress?.({ phase: "helper-send", ...progress }),
                     });
                     await job.run(options.password ?? password, {
                         signal: options.signal || signal,
                     });
                     const entries = await job.waitReady({
                         signal: options.signal || signal,
+                        onProgress: (progress) =>
+                            onProgress?.({
+                                phase: "helper-extract",
+                                ...progress,
+                            }),
                     });
                     return entries.map((entry) => ({
                         id: entry.id,
