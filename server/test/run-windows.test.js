@@ -106,7 +106,8 @@ for (const contentType of ["application/octet-stream", "text/plain", "text/plain
             const vbs = path.join(f.install, "cloudgram-helper-run.vbs");
             fs.writeFileSync(lnk, "old"); fs.writeFileSync(vbs, "old");
             server.listen(0, "127.0.0.1"); await once(server, "listening");
-            proc = launch("powershell.exe", ["-NoProfile", "-Command", `irm http://127.0.0.1:${server.address().port}/run.ps1 | iex`], f.env);
+            proc = launch("powershell.exe", ["-NoProfile", "-Command", "-"], f.env);
+            proc.child.stdin.end(`irm http://127.0.0.1:${server.address().port}/run.ps1 | iex\n`);
             const result = await finish(proc);
             assert.equal(result.code, 0, result.output);
             assert.match(result.output, /CloudGram Helper dang chay\./);
