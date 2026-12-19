@@ -8,6 +8,7 @@ import {
     formatOf,
 } from "../../src/services/archive/helperReader.js";
 import { probeExtractHelper } from "../../src/services/extractHelper.js";
+import { createArchiveStaging } from "../../src/services/archive/staging.js";
 
 const load = (file) =>
     fs
@@ -109,7 +110,6 @@ test("format routing and probe ordering", async () => {
         ["a.rar", "rar"],
         ["a.zip", null],
         ["a.txt", null],
-        ["a.part2.rar", null],
     ]) {
         const f = fixture(name);
         f.deps.probeHelper = async (format) => {
@@ -126,6 +126,64 @@ test("format routing and probe ordering", async () => {
         assert.equal(phases[0], expected ? "helper-check" : "download");
         assert.equal(f.events.filter((v) => v === "close").length, 1);
     }
+});
+
+test("multi-volume names are rejected before probing or downloading", async () => {
+    for (const name of [
+        "a.part1.rar",
+        "a.part01.RAR",
+        "a.part2.rar",
+        "a.r00",
+        "a.R99",
+        "a.7z.001",
+        "a.ZIP.123",
+        "a.z01",
+    ]) {
+        const f = fixture(name);
+        f.deps.probeHelper = () => {
+            throw new Error("unexpected probe");
+        };
+        await assert.rejects(f.run(), { code: "archive_multivolume" });
+        assert.deepEqual(f.events, []);
+    }
+});
+
+test("archive folder names strip one supported extension", () => {
+    const folderName = vm.runInContext("archiveFolderName", context);
+    for (const [name, expected] of [
+        ["abc.zip", "abc"],
+        ["abc.7z", "abc"],
+        ["archive.tar.7z", "archive.tar"],
+        ["A.RAR", "A"],
+        ["archive.zip.rar", "archive.zip"],
+        ["archive.tar", "archive.tar"],
+    ])
+        assert.equal(folderName(name, []), expected);
+});
+
+test("truncated helper stream fails real staging and retains the source", async () => {
+    const f = fixture("x.7z");
+    const root = {
+        getDirectoryHandle: async () => ({}),
+        removeEntry: async () => {},
+    };
+    f.deps.createStaging = (options) =>
+        createArchiveStaging({
+            ...options,
+            storage: { getDirectory: async () => root },
+            locks: {},
+        });
+    f.deps.createReader = () => ({
+        list: async () => [{ ...one[0], size: 2 }],
+        extract: () => new Blob(["a"]).stream(),
+        close: () => f.events.push("close"),
+    });
+    await assert.rejects(f.run({ trashOriginal: true }), {
+        message: "archive_staging_size_mismatch",
+    });
+    assert.deepEqual(f.uploaded, []);
+    assert.ok(!f.events.includes("trash"));
+    assert.ok(f.events.includes("close"));
 });
 
 test("default reader selects ZIP or helper", async () => {

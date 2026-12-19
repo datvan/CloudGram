@@ -4,8 +4,7 @@ export function formatOf(name) {
     if (/\.7z$/i.test(name)) return "7z";
     if (!/\.rar$/i.test(name)) return null;
     // Multi-volume archives need all volumes and are not supported.
-    const part = /\.part(\d+)\.rar$/i.exec(name);
-    return part && !/^0*1$/.test(part[1]) ? null : "rar";
+    return /\.part\d+\.rar$/i.test(name) ? null : "rar";
 }
 
 export function createHelperReader(

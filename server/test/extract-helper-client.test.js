@@ -7,6 +7,7 @@ import {
     createExtractJob,
     probeExtractHelper,
     HelperError,
+    ExtractJob,
 } from "../../src/services/extractHelper.js";
 import {
     createHelperReader,
@@ -106,13 +107,60 @@ test("format detection", () => {
         ["a.7Z", "7z"],
         ["a.RAR", "rar"],
         ["a.r00", null],
-        ["a.part1.rar", "rar"],
-        ["a.part01.rar", "rar"],
+        ["a.part1.rar", null],
+        ["a.part01.rar", null],
         ["a.part2.rar", null],
         ["a.part00.rar", null],
         ["a.zip", null],
     ])
         assert.equal(formatOf(name), value, name);
+});
+
+test("close retries busy and network errors and is idempotent", async () => {
+    for (const [responses, expected, waits] of [
+        [[409, 409, 204], 3, [200, 400]],
+        [[404], 1, []],
+        [["network", 204], 2, [200]],
+        [[409, 409, 409, 409, 409, 409], 6, [200, 400, 800, 1600, 3200]],
+    ]) {
+        let calls = 0;
+        const delays = [];
+        const job = new ExtractJob(
+            { jobId: "id", token: "token" },
+            {
+                fetch: async () => {
+                    const response = responses[calls++];
+                    if (response === "network") throw new Error("offline");
+                    return { status: response };
+                },
+                setTimeout: (fn, ms) => {
+                    if (ms !== 6300) {
+                        delays.push(ms);
+                        return setTimeout(fn, 0);
+                    }
+                    return setTimeout(fn, ms);
+                },
+                clearTimeout,
+            },
+        );
+        await job.close();
+        await job.close();
+        assert.equal(calls, expected);
+        assert.deepEqual(delays, waits);
+    }
+});
+
+test("close respects its deadline when fetch never settles", async () => {
+    const job = new ExtractJob(
+        { jobId: "id", token: "token" },
+        {
+            fetch: () => new Promise(() => {}),
+            setTimeout: (fn) => setTimeout(fn, 0),
+            clearTimeout,
+        },
+    );
+    await job.close();
+    await job.close();
 });
 
 test("real error responses and idempotent close", async () => {

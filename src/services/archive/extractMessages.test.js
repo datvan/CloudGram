@@ -67,6 +67,13 @@ test("helper errors and password prompts have their specified text", () => {
     }
 });
 
+test("multi-volume archives have a specific message", () => {
+    assert.equal(
+        messageFor({ code: "archive_multivolume" }),
+        "File nén nhiều phần (.part01.rar, .7z.001, ...) chưa được hỗ trợ. Hãy gộp/giải nén bằng chương trình trên máy.",
+    );
+});
+
 test("helper help is offered only for setup errors", () => {
     for (const code of Object.keys(helperMessages)) {
         assert.equal(

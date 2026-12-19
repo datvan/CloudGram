@@ -284,10 +284,47 @@ export class ExtractJob {
     async close() {
         if (this.closed) return;
         this.closed = true;
+        const controller = new AbortController();
+        const t = timers(this.deps);
+        let timer;
+        const deadline = new Promise((resolve) => {
+            timer = t.set(() => {
+                controller.abort();
+                resolve();
+            }, 6300);
+        });
+        const cleanup = async () => {
+            for (const delay of [200, 400, 800, 1600, 3200, 0]) {
+                try {
+                    const response = await request(
+                        `/extract/jobs/${encodeURIComponent(this.id)}`,
+                        {
+                            method: "DELETE",
+                            headers: { "X-Job-Token": this.token },
+                        },
+                        this.deps,
+                        controller.signal,
+                    );
+                    if (response.status !== 409) return;
+                } catch {
+                    if (controller.signal.aborted) return;
+                }
+                if (!delay) return;
+                try {
+                    await pause(delay, controller.signal, this.deps);
+                } catch {
+                    return;
+                }
+            }
+        };
+        // Cleanup is best effort; the helper TTL sweeps leftover jobs.
         try {
-            await this.call("", { method: "DELETE" }, null);
+            await Promise.race([cleanup(), deadline]);
         } catch {
-            /* Best effort. */
+            /* Never fail extraction cleanup. */
+        } finally {
+            controller.abort();
+            t.clear(timer);
         }
     }
 }

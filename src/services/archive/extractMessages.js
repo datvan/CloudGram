@@ -5,6 +5,8 @@ const ERRORS = {
     zip_entries_limit: "File ZIP có quá nhiều mục để giải nén an toàn.",
     zip_deadline: "Giải nén quá lâu nên đã dừng.",
     archive_empty: "Không có mục nào giải nén được an toàn.",
+    archive_multivolume:
+        "File nén nhiều phần (.part01.rar, .7z.001, ...) chưa được hỗ trợ. Hãy gộp/giải nén bằng chương trình trên máy.",
     archive_scope_changed: "Tài khoản đã thay đổi nên đã dừng giải nén.",
     archive_staging_no_space: "Không đủ dung lượng trống trên máy để giải nén.",
     archive_staging_unsupported:

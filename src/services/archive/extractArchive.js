@@ -57,7 +57,7 @@ const fold = (name) => name.normalize("NFC").toLowerCase();
 export function archiveFolderName(fileName, taken) {
     const base =
         fileName
-            .replace(/\.zip$/i, "")
+            .replace(/\.(?:zip|rar|7z)$/i, "")
             .trim()
             .replace(/[\\/]/g, "_") || "Giải nén";
     const used = new Set(taken.map(fold));
@@ -90,6 +90,13 @@ export async function extractArchive(
             });
     };
     assertCurrent();
+    if (
+        /\.part\d+\.rar$/i.test(record.name) ||
+        /\.(?:r\d{2}|7z\.\d{3}|zip\.\d{3}|z\d{2})$/i.test(record.name)
+    )
+        throw Object.assign(new Error("archive_multivolume"), {
+            code: "archive_multivolume",
+        });
     const format = /\.(?:7z|rar)$/i.test(record.name)
         ? formatOf(record.name)
         : null;
