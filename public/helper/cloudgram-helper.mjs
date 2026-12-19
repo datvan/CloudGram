@@ -401,7 +401,10 @@ async function handle(req, res, state) {
     if (!ORIGINS.has(origin)) return deny("origin");
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE");
+    res.setHeader(
+        "Access-Control-Allow-Methods",
+        "GET, HEAD, POST, PUT, DELETE",
+    );
     res.setHeader(
         "Access-Control-Allow-Headers",
         "Content-Type, X-CloudGram, X-Job-Token, Range",
@@ -1033,6 +1036,16 @@ function activeJob(job) {
 
 async function stopJob(job) {
     job.controller?.abort(new Error("aborted"));
+    await Promise.all(
+        [...(job.streams || [])].map(({ stream, res }) => {
+            res.destroy();
+            return new Promise((resolve) => {
+                if (stream.closed) return resolve();
+                stream.once("close", resolve);
+                stream.destroy();
+            });
+        }),
+    );
     if (job.task) {
         let timer;
         try {
@@ -1200,6 +1213,88 @@ async function runJob(job, password, state) {
     }
 }
 
+function serveExtractFile(req, res, job, id) {
+    if (job.state !== "ready") return extractError(res, 409, "not_ready");
+    if (!/^(0|[1-9]\d*)$/.test(id)) return extractError(res, 404, "not_found");
+    const entry = job.entries[Number(id)];
+    if (!entry || entry.isDir || String(entry.id) !== id)
+        return extractError(res, 404, "not_found");
+    const file = Object.entries(job.files).find(
+        ([name]) => name.toLowerCase() === entry.path.toLowerCase(),
+    )?.[1];
+    if (!file) return extractError(res, 404, "not_found");
+    let fd;
+    try {
+        const before = fs.lstatSync(file.abs);
+        if (
+            !before.isFile() ||
+            before.isSymbolicLink() ||
+            before.nlink > 1 ||
+            before.size !== entry.size
+        )
+            throw new Error("changed");
+        fd = fs.openSync(file.abs, "r");
+        const after = fs.fstatSync(fd);
+        if (
+            !after.isFile() ||
+            after.nlink > 1 ||
+            after.size !== entry.size ||
+            after.dev !== before.dev ||
+            after.ino !== before.ino
+        )
+            throw new Error("changed");
+    } catch {
+        if (fd !== undefined) fs.closeSync(fd);
+        return extractError(res, 409, "changed");
+    }
+    const size = entry.size;
+    let start = 0;
+    let end = size - 1;
+    let status = 200;
+    if (req.headers.range !== undefined) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+        if (!match || (!match[1] && !match[2])) {
+            fs.closeSync(fd);
+            res.writeHead(416, { "Content-Range": `bytes */${size}` });
+            return res.end();
+        }
+        if (match[1] === "") start = Math.max(0, size - Number(match[2]));
+        else {
+            start = Number(match[1]);
+            if (match[2] !== "") end = Math.min(end, Number(match[2]));
+        }
+        if (start > end || start >= size) {
+            fs.closeSync(fd);
+            res.writeHead(416, { "Content-Range": `bytes */${size}` });
+            return res.end();
+        }
+        status = 206;
+    }
+    res.writeHead(status, {
+        "Content-Length": end - start + 1,
+        "Accept-Ranges": "bytes",
+        "Content-Type": "application/octet-stream",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "attachment",
+        ...(status === 206
+            ? { "Content-Range": `bytes ${start}-${end}/${size}` }
+            : {}),
+    });
+    if (req.method === "HEAD" || size === 0) {
+        fs.closeSync(fd);
+        return res.end();
+    }
+    const stream = fs.createReadStream(file.abs, { fd, start, end });
+    const active = { stream, res };
+    job.streams.add(active);
+    stream.on("close", () => job.streams.delete(active));
+    stream.on("error", () => res.destroy());
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
+    return undefined;
+}
+
 async function handleExtract(req, res, url, route, state) {
     const { jobs: entries, deps, extractors } = state;
     if (req.method === "GET" && url.pathname === "/extract/capabilities")
@@ -1282,6 +1377,7 @@ async function handleExtract(req, res, url, route, state) {
             created,
             lastSeen: created,
             uploading: false,
+            streams: new Set(),
             state: "uploading",
             format: body.format,
         };
@@ -1294,7 +1390,7 @@ async function handleExtract(req, res, url, route, state) {
             expiresAt: created + EXTRACT_IDLE,
         });
     }
-    if (route[1] !== "jobs" || !route[2] || route.length > 4)
+    if (route[1] !== "jobs" || !route[2] || route.length > 5)
         return extractError(res, 404, "not_found");
     const job = entries.get(route[2]);
     if (!job) return extractError(res, 404, "not_found");
@@ -1305,7 +1401,10 @@ async function handleExtract(req, res, url, route, state) {
     )
         return extractError(res, 403, "token");
     job.lastSeen = deps.now();
-    if (req.method === "DELETE" && route.length === 3) {
+    if (
+        (req.method === "DELETE" && route.length === 3) ||
+        (req.method === "POST" && route.length === 4 && route[3] === "done")
+    ) {
         if (job.uploading) return extractError(res, 409, "busy");
         entries.delete(route[2]);
         await stopJob(job);
@@ -1313,6 +1412,12 @@ async function handleExtract(req, res, url, route, state) {
         res.writeHead(204);
         return res.end();
     }
+    if (
+        (req.method === "GET" || req.method === "HEAD") &&
+        route.length === 5 &&
+        route[3] === "files"
+    )
+        return serveExtractFile(req, res, job, route[4]);
     if (req.method === "GET" && route.length === 3)
         return reply(res, 200, {
             state: job.state,
@@ -1469,7 +1574,7 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
                     now - job.created >= STALE_MS)
             ) {
                 state.jobs.delete(id);
-                if (job.task)
+                if (job.task || job.streams.size)
                     void stopJob(job).then(() => removeJobDir(job.root));
                 else removeJobDir(job.root);
             }

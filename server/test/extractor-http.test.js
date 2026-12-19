@@ -508,3 +508,219 @@ test("real extractor fixture integration", async (t) => {
         });
     }
 });
+
+async function download(server, job, id, options = {}) {
+    return fetch(
+        `http://127.0.0.1:${server.address().port}/extract/jobs/${
+            job.jobId
+        }/files/${id}`,
+        {
+            ...options,
+            headers: {
+                Origin: "https://cloudgram.test",
+                "X-CloudGram": "1",
+                "X-Job-Token": job.token,
+                ...options.headers,
+            },
+        },
+    );
+}
+
+async function readyFake() {
+    let outDir;
+    const server = await startFake(async (spec, options) => {
+        if (spec.args[0] === "l") return { code: 0, stdout: listingText };
+        outDir = options.outDir;
+        fs.mkdirSync(path.join(outDir, "sub"));
+        fs.writeFileSync(path.join(outDir, "a.txt"), "1234567");
+        fs.writeFileSync(path.join(outDir, "sub", "b.txt"), "1234567890");
+        return { code: 0, stdout: "" };
+    });
+    const job = await uploaded(server);
+    assert.equal((await download(server, job, 1)).status, 409);
+    await action(server, job, "/run", "POST", {});
+    assert.equal((await finished(server, job)).state, "ready");
+    return { server, job, outDir };
+}
+
+test("verified files support downloads, ranges, HEAD and authorization", async () => {
+    const { server, job } = await readyFake();
+    const full = await download(server, job, 1);
+    assert.equal(full.status, 200);
+    assert.equal(await full.text(), "1234567");
+    for (const [name, value] of Object.entries({
+        "content-length": "7",
+        "accept-ranges": "bytes",
+        "content-type": "application/octet-stream",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "content-disposition": "attachment",
+    }))
+        assert.equal(full.headers.get(name), value);
+    for (const [range, expected, contentRange] of [
+        ["bytes=2-5", "3456", "bytes 2-5/7"],
+        ["bytes=-3", "567", "bytes 4-6/7"],
+        ["bytes=3-", "4567", "bytes 3-6/7"],
+    ]) {
+        const response = await download(server, job, 1, {
+            headers: { Range: range },
+        });
+        assert.equal(response.status, 206);
+        assert.equal(response.headers.get("content-range"), contentRange);
+        assert.equal(
+            response.headers.get("content-length"),
+            String(expected.length),
+        );
+        assert.equal(await response.text(), expected);
+    }
+    for (const range of [
+        "bytes=100-",
+        "bytes=0-1,3-4",
+        "bytes=-",
+        "bytes=-0",
+    ]) {
+        const response = await download(server, job, 1, {
+            headers: { Range: range },
+        });
+        assert.equal(response.status, 416);
+        assert.equal(response.headers.get("content-range"), "bytes */7");
+    }
+    const head = await download(server, job, 1, {
+        method: "HEAD",
+        headers: { Range: "bytes=2-5" },
+    });
+    assert.equal(head.status, 206);
+    assert.equal(head.headers.get("content-length"), "4");
+    assert.equal(await head.text(), "");
+    for (const id of ["0", "100", "01", "1.5", "-1"])
+        assert.equal((await download(server, job, id)).status, 404);
+    for (const token of ["wrong", ""])
+        assert.equal(
+            (
+                await download(server, job, 1, {
+                    headers: { "X-Job-Token": token },
+                })
+            ).status,
+            403,
+        );
+    const missingToken = await fetch(
+        `http://127.0.0.1:${server.address().port}/extract/jobs/${
+            job.jobId
+        }/files/1`,
+        { headers: { Origin: "https://cloudgram.test", "X-CloudGram": "1" } },
+    );
+    assert.equal(missingToken.status, 403);
+    assert.equal(
+        (
+            await request(server, `/extract/jobs/${job.jobId}/done`, {
+                method: "POST",
+            })
+        ).status,
+        403,
+    );
+    await action(server, job, "", "DELETE");
+});
+
+test("changed files and symlinks are refused", async (t) => {
+    const { server, job, outDir } = await readyFake();
+    const file = path.join(outDir, "a.txt");
+    fs.writeFileSync(file, "larger than verified");
+    assert.equal((await download(server, job, 1)).status, 409);
+    await t.test("symlink replacement", async (t) => {
+        fs.unlinkSync(file);
+        try {
+            fs.symlinkSync(path.join(outDir, "sub", "b.txt"), file);
+        } catch (error) {
+            if (["EPERM", "EACCES", "ENOSYS"].includes(error.code))
+                return t.skip("symlinks unavailable");
+            throw error;
+        }
+        assert.equal((await download(server, job, 1)).status, 409);
+    });
+    const dir = path.dirname(outDir);
+    assert.equal((await action(server, job, "/done", "POST")).status, 204);
+    assert.equal(fs.existsSync(dir), false);
+});
+
+test("deleting during a download leaves the helper responsive", async () => {
+    const size = 16 * 1024 * 1024;
+    const text = listingText.replace("Size = 7", `Size = ${size}`);
+    const server = await startFake(async (spec, options) => {
+        if (spec.args[0] === "l") return { code: 0, stdout: text };
+        fs.mkdirSync(path.join(options.outDir, "sub"));
+        fs.writeFileSync(
+            path.join(options.outDir, "a.txt"),
+            Buffer.alloc(size),
+        );
+        fs.writeFileSync(
+            path.join(options.outDir, "sub", "b.txt"),
+            "1234567890",
+        );
+        return { code: 0, stdout: "" };
+    });
+    const job = await uploaded(server);
+    await action(server, job, "/run", "POST", {});
+    assert.equal((await finished(server, job)).state, "ready");
+    const response = await download(server, job, 1);
+    assert.equal(response.status, 200);
+    assert.equal((await action(server, job, "", "DELETE")).status, 204);
+    await response.arrayBuffer().catch(() => {});
+    assert.equal((await request(server, "/extract/capabilities")).status, 200);
+});
+
+test("real fixture file downloads", async (t) => {
+    const extractors = await findExtractors();
+    if (!extractors.some((item) => item.canList))
+        return t.skip("7-Zip unavailable");
+    const server = await start(extractors);
+    for (const name of ["test.7z", "test.rar"]) {
+        await t.test(name, async () => {
+            const data = fs.readFileSync(
+                `server/test/fixtures/extractor/${name}`,
+            );
+            const before = new Set(fs.readdirSync(root()));
+            const { body: job } = await request(server, "/extract/jobs", {
+                method: "POST",
+                body: JSON.stringify({
+                    name,
+                    size: data.length,
+                    format: name.slice(-2) === "7z" ? "7z" : "rar",
+                }),
+            });
+            const dir = path.join(
+                root(),
+                fs.readdirSync(root()).find((item) => !before.has(item)),
+            );
+            const split = Math.floor(data.length / 2);
+            await put(server, job.jobId, job.token, 0, data.subarray(0, split));
+            await put(
+                server,
+                job.jobId,
+                job.token,
+                split,
+                data.subarray(split),
+            );
+            await action(server, job, "/run", "POST", {});
+            const result = await finished(server, job);
+            assert.equal(result.state, "ready");
+            for (const entry of result.entries.filter((item) => !item.isDir)) {
+                const response = await download(server, job, entry.id);
+                assert.equal(response.status, 200);
+                assert.equal(
+                    (await response.text()).trim(),
+                    entry.path.endsWith("a.txt") ? "hello" : "xin chao",
+                );
+                const ranged = await download(server, job, entry.id, {
+                    headers: { Range: "bytes=0-1" },
+                });
+                assert.equal(ranged.status, 206);
+                assert.equal(
+                    await ranged.text(),
+                    entry.path.endsWith("a.txt") ? "he" : "xi",
+                );
+            }
+            assert.equal((await action(server, job, "", "DELETE")).status, 204);
+            assert.equal(fs.existsSync(dir), false);
+        });
+    }
+});
