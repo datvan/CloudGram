@@ -112,6 +112,284 @@ async function finished(server, job) {
     throw new Error("job did not finish");
 }
 
+test("disk reserve after listing stops extraction", async () => {
+    let calls = 0;
+    const server = await startHelper({
+        port: 0,
+        deps: {
+            jobBase: base,
+            extractors: [extractor],
+            statfs: () => ({
+                bavail: ++calls === 1 ? 2 * 1024 ** 3 : 1024 ** 3,
+                bsize: 1,
+            }),
+            runExtractor: async () => ({ code: 0, stdout: listingText }),
+        },
+    });
+    servers.push(server);
+    const job = await uploaded(server);
+    await action(server, job, "/run", "POST", {});
+    const result = await finished(server, job);
+    assert.equal(result.error.code, "too_large");
+    assert.equal(result.error.message, "not enough free disk space");
+    assert.equal(calls, 2);
+});
+
+test("directory flood aborts an active extractor at the traversal limit", async () => {
+    let aborted = false;
+    const server = await startHelper({
+        port: 0,
+        deps: {
+            jobBase: base,
+            extractors: [extractor],
+            statfs: () => ({ bavail: 100 * 1024 ** 3, bsize: 1 }),
+            opendir: async (dir) => ({
+                path: dir,
+                async *[Symbol.asyncIterator]() {
+                    for (let i = 0; i < 20001; i++) yield { name: String(i) };
+                },
+            }),
+            lstat: async () => ({
+                isDirectory: () => false,
+                isFile: () => true,
+                size: 0,
+            }),
+            runExtractor: async (spec, options) => {
+                if (spec.args[0] === "l")
+                    return { code: 0, stdout: listingText };
+                return new Promise((resolve, reject) => {
+                    options.signal.addEventListener(
+                        "abort",
+                        () => {
+                            aborted = true;
+                            reject(options.signal.reason);
+                        },
+                        { once: true },
+                    );
+                });
+            },
+        },
+    });
+    servers.push(server);
+    const job = await uploaded(server);
+    await action(server, job, "/run", "POST", {});
+    assert.equal((await finished(server, job)).error.code, "too_large");
+    assert.equal(aborted, true);
+});
+
+test("run rejects password framing characters", async () => {
+    let calls = 0;
+    const server = await startFake(async () => {
+        calls++;
+    });
+    const job = await uploaded(server);
+    const response = await action(server, job, "/run", "POST", {
+        password: "a\nb",
+    });
+    assert.equal(response.status, 400);
+    assert.equal(response.body.error.code, "password_chars");
+    assert.equal(calls, 0);
+});
+
+test("stale extraction directories are recovered without removing fresh ones", async () => {
+    fs.mkdirSync(root(), { recursive: true });
+    const old = path.join(root(), "old-recovery");
+    const fresh = path.join(root(), "fresh-recovery");
+    fs.mkdirSync(old);
+    fs.mkdirSync(fresh);
+    const past = new Date(Date.now() - 11 * 60000);
+    fs.utimesSync(old, past, past);
+    await start();
+    assert.equal(fs.existsSync(old), false);
+    assert.equal(fs.existsSync(fresh), true);
+    fs.rmSync(fresh, { recursive: true, force: true });
+});
+
+test("delete while a run body is streaming cannot restart the job", async () => {
+    let calls = 0;
+    const server = await startFake(async () => {
+        calls++;
+    });
+    const before = new Set(fs.readdirSync(root()));
+    const job = await uploaded(server);
+    const dirs = fs.readdirSync(root()).filter((dir) => !before.has(dir));
+    let finishBody;
+    let started;
+    const startedPromise = new Promise((resolve) => {
+        started = resolve;
+    });
+    const response = new Promise((resolve, reject) => {
+        const req = http.request(
+            {
+                host: "127.0.0.1",
+                port: server.address().port,
+                path: `/extract/jobs/${job.jobId}/run`,
+                method: "POST",
+                headers: {
+                    Origin: "https://cloudgram.test",
+                    "X-CloudGram": "1",
+                    "X-Job-Token": job.token,
+                    "Content-Length": "2",
+                },
+            },
+            (res) => {
+                res.resume();
+                res.on("end", () => resolve(res.statusCode));
+            },
+        );
+        req.on("error", reject);
+        req.write("{", started);
+        finishBody = () => req.end("}");
+    });
+    await startedPromise;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal((await action(server, job, "", "DELETE")).status, 204);
+    finishBody();
+    assert.equal(await response, 404);
+    assert.equal(calls, 0);
+    for (const dir of dirs)
+        assert.equal(fs.existsSync(path.join(root(), dir)), false);
+});
+
+test("stalled uploads expire, release slots and allow retry", async () => {
+    const server = await startHelper({
+        port: 0,
+        deps: {
+            jobBase: base,
+            extractors: [extractor],
+            statfs: () => ({ bavail: 100 * 1024 ** 3, bsize: 1 }),
+            putIdleMs: 50,
+            putMaxMs: 500,
+        },
+    });
+    servers.push(server);
+    const jobs = [];
+    for (let i = 0; i < 3; i++) jobs.push((await create(server, 4)).body);
+    const stalled = jobs.map(
+        (job) =>
+            new Promise((resolve) => {
+                const req = http.request(
+                    {
+                        host: "127.0.0.1",
+                        port: server.address().port,
+                        path: `/extract/jobs/${job.jobId}/source?offset=0`,
+                        method: "PUT",
+                        headers: {
+                            Origin: "https://cloudgram.test",
+                            "X-CloudGram": "1",
+                            "X-Job-Token": job.token,
+                            "Content-Length": "4",
+                        },
+                    },
+                    (res) => {
+                        res.resume();
+                        res.on("end", resolve);
+                    },
+                );
+                req.on("error", resolve);
+                req.write("ab");
+            }),
+    );
+    await Promise.all(stalled);
+    for (const job of jobs) {
+        assert.equal((await action(server, job)).body.received, 0);
+        assert.equal(
+            (await put(server, job.jobId, job.token, 0, "abcd")).status,
+            200,
+        );
+        assert.equal((await action(server, job, "", "DELETE")).status, 204);
+    }
+    assert.equal((await create(server, 4)).status, 201);
+});
+
+test("sweeper reclaims three stuck uploads after fifteen minutes", async () => {
+    let now = Date.now();
+    const server = await startHelper({
+        port: 0,
+        deps: {
+            jobBase: base,
+            extractors: [extractor],
+            statfs: () => ({ bavail: 100 * 1024 ** 3, bsize: 1 }),
+            now: () => now,
+            putIdleMs: 60000,
+        },
+    });
+    servers.push(server);
+    const jobs = [];
+    for (let i = 0; i < 3; i++) jobs.push((await create(server, 4)).body);
+    const requests = jobs.map(
+        (job) =>
+            new Promise((resolve) => {
+                const req = http.request(
+                    {
+                        host: "127.0.0.1",
+                        port: server.address().port,
+                        path: `/extract/jobs/${job.jobId}/source?offset=0`,
+                        method: "PUT",
+                        headers: {
+                            Origin: "https://cloudgram.test",
+                            "X-CloudGram": "1",
+                            "X-Job-Token": job.token,
+                            "Content-Length": "4",
+                        },
+                    },
+                    (res) => {
+                        res.resume();
+                        res.on("end", resolve);
+                    },
+                );
+                req.on("error", resolve);
+                req.write("ab");
+            }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    now += 15 * 60000;
+    server.sweepExtractJobs();
+    await Promise.all(requests);
+    assert.equal((await create(server, 4)).status, 201);
+});
+
+test("synchronous shutdown kills a running extractor and removes its directory", async () => {
+    let childReady;
+    const ready = new Promise((resolve) => {
+        childReady = resolve;
+    });
+    const child = { pid: 12345 };
+    let kills = 0;
+    const server = await startHelper({
+        port: 0,
+        deps: {
+            jobBase: base,
+            extractors: [extractor],
+            statfs: () => ({ bavail: 100 * 1024 ** 3, bsize: 1 }),
+            killExtractor: (value) => {
+                assert.equal(value, child);
+                kills++;
+            },
+            runExtractor: (spec, options) =>
+                new Promise((resolve, reject) => {
+                    options.onChild(child);
+                    options.signal.addEventListener(
+                        "abort",
+                        () => reject(options.signal.reason),
+                        { once: true },
+                    );
+                    childReady();
+                }),
+        },
+    });
+    servers.push(server);
+    const before = new Set(fs.readdirSync(root()));
+    const job = await uploaded(server);
+    await action(server, job, "/run", "POST", {});
+    await ready;
+    const dirs = fs.readdirSync(root()).filter((dir) => !before.has(dir));
+    server.cleanupExtractJobs();
+    assert.equal(kills, 1);
+    for (const dir of dirs)
+        assert.equal(fs.existsSync(path.join(root(), dir)), false);
+});
+
 test("fake extraction reaches ready without exposing password", async () => {
     const specs = [];
     let outDir;

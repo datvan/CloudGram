@@ -231,6 +231,49 @@ for (const name of ["test.7z", "test.rar", "solid.7z", "enc.7z"])
         );
     });
 
+test("PATH discovery ignores relative entries and stores absolute paths", async () => {
+    const directory = path.resolve("trusted-extractor-path");
+    const seen = [];
+    const found = await findExtractors(
+        { PATH: [".", "relative", directory].join(path.delimiter) },
+        {
+            statSync: (file) => ({
+                isFile: () =>
+                    path.dirname(file) === directory &&
+                    /^7z(?:\.exe)?$/.test(path.basename(file)),
+            }),
+            execFile: (file, args, options, cb) => {
+                seen.push(file);
+                cb(
+                    null,
+                    "7-Zip\nFormats:\n 0 C...F w...0  7z       7z\nCodecs:\n",
+                    "",
+                );
+            },
+        },
+    );
+    assert.equal(found.length, 1);
+    assert.ok(path.isAbsolute(found[0].path));
+    assert.deepEqual(seen, [found[0].path]);
+});
+
+test("extractor rejects framed passwords before spawning", async () => {
+    let spawned = false;
+    await assert.rejects(
+        runExtractor(
+            { command: "unused", args: [] },
+            { password: "a\nb" },
+            {
+                spawn: () => {
+                    spawned = true;
+                },
+            },
+        ),
+        /unsupported characters/,
+    );
+    assert.equal(spawned, false);
+});
+
 test("integration wrong and missing passwords", { skip: !seven }, async (t) => {
     const job = makeJobDir();
     t.after(() => removeJobDir(job.root));
