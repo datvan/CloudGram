@@ -19,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { pipeline } from "node:stream/promises";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, execFile } from "node:child_process";
 
 const PORT = Number(process.env.CLOUDGRAM_HELPER_PORT) || 47633;
 // the page that may talk to this program; add more with CLOUDGRAM_ORIGINS=a,b
@@ -249,14 +249,16 @@ const safeName = (name) =>
         .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
         .slice(0, 200) || "video";
 
-setInterval(() => {
-    for (const [token, session] of sessions)
-        if (
-            Date.now() - session.seen > SILENT_MS ||
-            (!session.playing && Date.now() - session.lastPlay > IDLE_MS)
-        )
-            closeSession(token);
-}, 30000).unref();
+function startSessionSweep() {
+    setInterval(() => {
+        for (const [token, session] of sessions)
+            if (
+                Date.now() - session.seen > SILENT_MS ||
+                (!session.playing && Date.now() - session.lastPlay > IDLE_MS)
+            )
+                closeSession(token);
+    }, 30000).unref();
+}
 
 function sweep() {
     fs.mkdirSync(ROOT, { recursive: true });
@@ -574,19 +576,445 @@ const server = http.createServer((req, res) =>
 // a file of several GB takes longer than Node's default 5 minutes to arrive
 server.requestTimeout = 0;
 
-sweep();
-server.listen(PORT, "127.0.0.1", () => {
-    console.log(`CloudGram helper dang chay tai 127.0.0.1:${PORT}`);
-    console.log(
-        `ffmpeg: ${has(FFMPEG) ? "co" : "CHUA CAI"}, ffprobe: ${
-            has(FFPROBE) ? "co" : "CHUA CAI"
-        }`,
-    );
-    console.log("Giu cua so nay mo trong luc tai len. Bam Ctrl+C de tat.");
-});
-const bye = () => {
-    rm(ROOT);
-    process.exit(0);
+if (process.env.CLOUDGRAM_HELPER_NO_START !== "1") {
+    startSessionSweep();
+    sweep();
+    server.listen(PORT, "127.0.0.1", () => {
+        console.log(`CloudGram helper dang chay tai 127.0.0.1:${PORT}`);
+        console.log(
+            `ffmpeg: ${has(FFMPEG) ? "co" : "CHUA CAI"}, ffprobe: ${
+                has(FFPROBE) ? "co" : "CHUA CAI"
+            }`,
+        );
+        console.log("Giu cua so nay mo trong luc tai len. Bam Ctrl+C de tat.");
+    });
+    const bye = () => {
+        rm(ROOT);
+        process.exit(0);
+    };
+    process.on("SIGINT", bye);
+    process.on("SIGTERM", bye);
+}
+
+// Archive tools are discovered only from these fixed locations and PATH names.
+export async function findExtractors(env = process.env, deps = {}) {
+    const execute = deps.execFile || execFile;
+    const candidates = [];
+    const add = (id, executable, args, formats) => {
+        if (executable) candidates.push({ id, executable, args, formats });
+    };
+    for (const root of [env.ProgramFiles, env["ProgramFiles(x86)"]])
+        if (root)
+            add("7z", path.join(root, "7-Zip", "7z.exe"), ["i"], ["7z", "rar"]);
+    for (const name of ["7z", "7zz", "7za"])
+        add("7z", name, ["i"], ["7z", "rar"]);
+    if (env.ProgramFiles)
+        add(
+            "unrar",
+            path.join(env.ProgramFiles, "WinRAR", "UnRAR.exe"),
+            [],
+            ["rar"],
+        );
+    add("unrar", "unrar", [], ["rar"]);
+    if (env.SystemRoot)
+        add(
+            "bsdtar",
+            path.join(env.SystemRoot, "System32", "tar.exe"),
+            ["--version"],
+            ["rar"],
+        );
+    add("bsdtar", "tar", ["--version"], ["rar"]);
+    const found = [];
+    for (const candidate of candidates) {
+        const result = await new Promise((resolve) => {
+            execute(
+                candidate.executable,
+                candidate.args,
+                { timeout: 3000, windowsHide: true, shell: false, env },
+                (error, stdout, stderr) =>
+                    resolve({
+                        error,
+                        text: String(stdout || "") + String(stderr || ""),
+                    }),
+            );
+        });
+        if (
+            result.error &&
+            !(
+                candidate.id === "unrar" &&
+                typeof result.error.code === "number" &&
+                /unrar|winrar/i.test(result.text)
+            )
+        )
+            continue;
+        if (candidate.id === "bsdtar" && !/libarchive/i.test(result.text))
+            continue;
+        let formats = candidate.formats;
+        if (candidate.id === "7z") {
+            const section =
+                result.text
+                    .split(/^Formats:\s*$/m)[1]
+                    ?.split(/^Codecs:\s*$/m)[0] || "";
+            const names = [
+                ...section.matchAll(
+                    /^[ \t]*\d+[ \t]+[^\r\n]*?[ \t]{2,}(\S+)[ \t]{2,}/gm,
+                ),
+            ].map((match) => match[1].toLowerCase());
+            formats = [
+                ...new Set(
+                    names.map((name) => (name === "rar5" ? "rar" : name)),
+                ),
+            ];
+            if (!formats.length) continue;
+        }
+        const version =
+            result.text.split(/\r?\n/).find((line) => line.trim()) || "";
+        found.push({
+            id: candidate.id,
+            path: candidate.executable,
+            version,
+            formats,
+        });
+    }
+    return found;
+}
+
+export function pickExtractor(extractors, format) {
+    return extractors.find((item) => item.formats.includes(format)) || null;
+}
+
+export function parseListing(text) {
+    const [header = "", body = ""] = text.split(/^----------\s*$/m);
+    const fields = (block) =>
+        Object.fromEntries(
+            block
+                .split(/\r?\n/)
+                .map((line) => {
+                    const at = line.indexOf(" = ");
+                    return at < 0
+                        ? null
+                        : [line.slice(0, at), line.slice(at + 3)];
+                })
+                .filter(Boolean),
+        );
+    const info = fields(header);
+    const entries = body
+        .trim()
+        .split(/\r?\n\s*\r?\n/)
+        .filter(Boolean)
+        .map((block) => {
+            const f = fields(block);
+            const rawPath = f.Path || "";
+            const attributes = f.Attributes || "";
+            return {
+                path: rawPath.replaceAll("\\", "/"),
+                rawPath,
+                size: Number(f.Size || 0),
+                packedSize: f["Packed Size"] ? Number(f["Packed Size"]) : 0,
+                isDir:
+                    f.Folder === "+" ||
+                    /^(?:D|[^ ]*D[^ ]*)(?:\s|$)/.test(attributes),
+                encrypted: f.Encrypted === "+",
+                isSymlink:
+                    Boolean(f["Symbolic Link"]) ||
+                    /^l/.test(attributes) ||
+                    /^[A-Z]*L[A-Z]*(?:\s|$)/.test(attributes),
+                isHardlink: Boolean(f["Hard Link"] || f["Copy Link"]),
+                isAlternateStream:
+                    f["Alternate Stream"] === "+" || rawPath.includes(":"),
+                attributes,
+            };
+        });
+    return {
+        type: info.Type || "",
+        solid: info.Solid === "+",
+        headerEncrypted: false,
+        entries,
+    };
+}
+
+const EXTRACT_LIMITS = {
+    entries: 5000,
+    totalSize: 4 * 1024 ** 3,
+    ratio: 200,
+    ratioThreshold: 64 * 1024 ** 2,
+    depth: 32,
 };
-process.on("SIGINT", bye);
-process.on("SIGTERM", bye);
+const failure = (code) => ({
+    ok: false,
+    code,
+    message: code.replaceAll("_", " "),
+});
+
+export function validateListing(
+    listing,
+    { archiveSize, password, limits = {} } = {},
+) {
+    const cap = { ...EXTRACT_LIMITS, ...limits };
+    if (listing.entries.length > cap.entries)
+        return failure("too_many_entries");
+    let total = 0;
+    const seen = new Set();
+    for (const entry of listing.entries) {
+        const name = entry.path;
+        const raw = entry.rawPath ?? name;
+        const segments = typeof name === "string" ? name.split("/") : [];
+        if (
+            !name ||
+            !raw ||
+            /^[\\/]/.test(raw) ||
+            /^[a-z]:/i.test(raw) ||
+            /[\\\x00-\x1f\x7f-\x9f]/.test(name) ||
+            /[\x00-\x1f\x7f-\x9f]/.test(raw) ||
+            raw.replaceAll("\\", "/") !== name ||
+            segments.some(
+                (part) =>
+                    !part ||
+                    part === "." ||
+                    part === ".." ||
+                    /[. ]$/.test(part) ||
+                    /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part),
+            )
+        )
+            return failure("unsafe_path");
+        if (segments.length > cap.depth) return failure("too_deep");
+        if (entry.isSymlink || entry.isHardlink) return failure("link");
+        if (entry.isAlternateStream || name.includes(":"))
+            return failure("stream");
+        if (entry.encrypted && !password) return failure("needs_password");
+        const key = name.toLowerCase();
+        if (seen.has(key)) return failure("duplicate_path");
+        seen.add(key);
+        if (!Number.isSafeInteger(entry.size) || entry.size < 0)
+            return failure("too_large");
+        total += entry.size;
+        if (total > cap.totalSize) return failure("too_large");
+    }
+    if (
+        total > cap.ratioThreshold &&
+        (!(archiveSize > 0) || total / archiveSize > cap.ratio)
+    )
+        return failure("ratio");
+    return { ok: true };
+}
+
+export function buildExtractArgs(extractor, { archivePath, outDir }) {
+    if (extractor.id === "7z")
+        return {
+            command: extractor.path,
+            args: [
+                "x",
+                "-y",
+                "-bso0",
+                "-bsp0",
+                `-o${outDir}`,
+                "--",
+                archivePath,
+            ],
+            passwordViaStdin: true,
+        };
+    if (extractor.id === "unrar")
+        return {
+            command: extractor.path,
+            args: [
+                "x",
+                "-y",
+                "-o+",
+                "-idq",
+                "--",
+                archivePath,
+                outDir + path.sep,
+            ],
+            passwordViaStdin: true,
+        };
+    if (extractor.id === "bsdtar")
+        return {
+            command: extractor.path,
+            args: ["-xf", archivePath, "-C", outDir],
+            passwordViaStdin: true,
+        };
+    throw new Error("Unknown extractor");
+}
+
+export function buildListArgs(extractor, { archivePath }) {
+    if (extractor.id === "7z")
+        return {
+            command: extractor.path,
+            args: ["l", "-slt", "--", archivePath],
+            passwordViaStdin: true,
+        };
+    if (extractor.id === "unrar")
+        return {
+            command: extractor.path,
+            args: ["lt", "-idq", "--", archivePath],
+            passwordViaStdin: true,
+        };
+    if (extractor.id === "bsdtar")
+        return {
+            command: extractor.path,
+            args: ["-tvf", archivePath],
+            passwordViaStdin: true,
+        };
+    throw new Error("Unknown extractor");
+}
+
+export function runExtractor(
+    spec,
+    {
+        password,
+        timeoutMs = 30000,
+        signal,
+        maxOutputBytes = 8 * 1024 * 1024,
+    } = {},
+    deps = {},
+) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted)
+            return reject(signal.reason || new Error("Aborted"));
+        const child = (deps.spawn || spawn)(spec.command, spec.args, {
+            shell: false,
+            windowsHide: true,
+            stdio: [password ? "pipe" : "ignore", "pipe", "pipe"],
+        });
+        let stdout = "",
+            stderr = "",
+            bytes = 0,
+            stopped;
+        const stop = (error) => {
+            stopped ||= error;
+            child.kill();
+        };
+        const capture = (which, chunk) => {
+            bytes += chunk.length;
+            if (bytes > maxOutputBytes)
+                return stop(new Error("Extractor output limit exceeded"));
+            if (which === "out") stdout += chunk.toString();
+            else stderr += chunk.toString();
+        };
+        child.stdout.on("data", (chunk) => capture("out", chunk));
+        child.stderr.on("data", (chunk) => capture("err", chunk));
+        const abort = () => stop(signal.reason || new Error("Aborted"));
+        signal?.addEventListener("abort", abort, { once: true });
+        const timer = setTimeout(
+            () => stop(new Error("Extractor timed out")),
+            timeoutMs,
+        );
+        if (password) {
+            child.stdin.on("error", () => {});
+            child.stdin.end(`${password}\n`);
+        }
+        child.on("error", (error) => {
+            stopped ||= error;
+        });
+        child.on("close", (code) => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+            if (stopped) reject(stopped);
+            else resolve({ code, stdout, stderr });
+        });
+    });
+}
+
+export function classifyFailure({ code, stderr = "", stdout = "" }) {
+    stderr = `${stderr}\n${stdout}`;
+    if (/wrong password|password is incorrect/i.test(stderr))
+        return "wrong_password";
+    if (
+        /enter password|break signaled|encrypted headers|password required/i.test(
+            stderr,
+        )
+    )
+        return "needs_password";
+    if (/unsupported|not supported/i.test(stderr)) return "unsupported";
+    if (
+        /corrupt|data error|crc failed|unexpected end|cannot open.*archive|is not archive/i.test(
+            stderr,
+        )
+    )
+        return "corrupt";
+    return "unknown";
+}
+
+export function verifyExtracted(outDir, listing, limits = {}) {
+    const cap = { ...EXTRACT_LIMITS, ...limits };
+    const expected = new Map(
+        listing.entries.map((entry) => [entry.path.toLowerCase(), entry]),
+    );
+    const files = Object.create(null);
+    const dirs = [];
+    let total = 0;
+    try {
+        const root = fs.realpathSync(outDir);
+        function walk(dir, prefix = "") {
+            for (const name of fs.readdirSync(dir)) {
+                const relative = prefix ? `${prefix}/${name}` : name;
+                const abs = path.join(dir, name);
+                const stat = fs.lstatSync(abs);
+                if (stat.isSymbolicLink()) throw new Error("link");
+                const real = fs.realpathSync(abs);
+                const inside = path.relative(root, real);
+                if (
+                    !inside ||
+                    inside === ".." ||
+                    inside.startsWith(`..${path.sep}`) ||
+                    path.isAbsolute(inside)
+                )
+                    throw new Error("outside");
+                const entry = expected.get(relative.toLowerCase());
+                if (stat.isDirectory()) {
+                    if (entry && !entry.isDir) throw new Error("type");
+                    if (
+                        !entry &&
+                        !listing.entries.some((item) =>
+                            item.path
+                                .toLowerCase()
+                                .startsWith(`${relative.toLowerCase()}/`),
+                        )
+                    )
+                        throw new Error("extra");
+                    dirs.push(relative);
+                    walk(abs, relative);
+                } else if (stat.isFile()) {
+                    if (stat.nlink > 1) throw new Error("link");
+                    if (!entry || entry.isDir) throw new Error("extra");
+                    if (stat.size !== entry.size) throw new Error("size");
+                    total += stat.size;
+                    if (total > cap.totalSize) throw new Error("too_large");
+                    files[relative] = { abs, size: stat.size };
+                } else throw new Error("type");
+            }
+        }
+        walk(root);
+        for (const entry of listing.entries)
+            if (
+                !entry.isDir &&
+                !Object.keys(files).some(
+                    (name) => name.toLowerCase() === entry.path.toLowerCase(),
+                )
+            )
+                throw new Error("missing");
+        return { ok: true, files, dirs };
+    } catch (error) {
+        return { ok: false, code: error.message, message: error.message };
+    }
+}
+
+const jobRoots = new Set();
+export function makeJobDir(baseTmp = os.tmpdir()) {
+    const base = path.join(baseTmp, "cloudgram-helper-extract");
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+    const root = fs.mkdtempSync(path.join(base, "job-"));
+    fs.chmodSync(root, 0o700);
+    const outDir = path.join(root, "out");
+    fs.mkdirSync(outDir, { mode: 0o700 });
+    jobRoots.add(path.resolve(root));
+    return { root, archivePath: path.join(root, "archive"), outDir };
+}
+
+export function removeJobDir(root) {
+    const resolved = path.resolve(root);
+    if (!jobRoots.has(resolved))
+        throw new Error("Not an extractor job directory");
+    fs.rmSync(resolved, { recursive: true, force: true });
+    jobRoots.delete(resolved);
+}

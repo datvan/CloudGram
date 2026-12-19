@@ -1,0 +1,1 @@
+Real archives (password for enc.7z and enchdr.7z is 1234) and the real `7z l -slt` output of 7-Zip 26.06, used by the extractor tests. Each archive contains src/a.txt (7 bytes) and src/sub/b.txt (10 bytes) as entries a.txt and sub/b.txt (rar keeps the src\ prefix).
