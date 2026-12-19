@@ -52,6 +52,7 @@ import {
 } from "../../services/storyboardPrefetch";
 import { uploadScope } from "../../services/uploadLog";
 import { onClientChange } from "../../services/telegram";
+import { isReadOnlyRecord } from "../../utils/readOnlyPreview";
 
 // GramJS buffers the whole file in memory, so the preview stays within what a
 // tab can comfortably hold; anything larger is offered as a download instead.
@@ -164,6 +165,7 @@ export default function PreviewDialog({
     const { byId } = useDrive();
     // the star and name change while the dialog is open
     const live = item ? byId.get(item.id) ?? item : null;
+    const readOnly = isReadOnlyRecord(live, byId);
     const [loaded, setLoaded] = useState({ id: null, status: "idle" });
     const [percent, setPercent] = useState(null);
     const [size, setSize] = useState(null);
@@ -252,6 +254,7 @@ export default function PreviewDialog({
         let cancelled = false;
         setLoaded({ id, status: "loading" });
         loadPreview(item, kind, {
+            readOnly,
             onConvert: (p) => !cancelled && setConverting(p),
         })
             .then(
@@ -273,7 +276,7 @@ export default function PreviewDialog({
         // the record object changes on every star or rename; only a new file
         // means new bytes
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [item?.id, item?.file_id, kind, tooLarge, streaming]);
+    }, [item?.id, item?.file_id, kind, tooLarge, streaming, readOnly]);
 
     // the pictures either side are fetched while this one is looked at, so
     // moving on shows them at once
@@ -286,9 +289,12 @@ export default function PreviewDialog({
                 near.file_id != null &&
                 fitsPreview(near, nearKind)
             )
-                loadPreview(near, nearKind, { quiet: true }).catch(() => {});
+                loadPreview(near, nearKind, {
+                    quiet: true,
+                    readOnly: isReadOnlyRecord(byId.get(near.id) ?? near, byId),
+                }).catch(() => {});
         }
-    }, [state.status, isImage, next, prev]);
+    }, [state.status, isImage, next, prev, byId]);
 
     const scope = uploadScope();
     const groupedVideo = Boolean(group);
@@ -297,7 +303,11 @@ export default function PreviewDialog({
         started: activeVideo,
         streaming,
         grouped: groupedVideo,
-        neighbours: [prevVideo, nextVideo],
+        neighbours: readOnly
+            ? []
+            : [prevVideo, nextVideo].filter(
+                  (r) => !r || !isReadOnlyRecord(byId.get(r.id) ?? r, byId),
+              ),
         siblings,
         connection: navigator.connection,
     });
@@ -320,6 +330,7 @@ export default function PreviewDialog({
     useEffect(() => {
         if (
             !activeVideo ||
+            readOnly ||
             !streaming ||
             groupedVideo ||
             decision.ask ||
@@ -347,6 +358,10 @@ export default function PreviewDialog({
                     () => streamUrl(latest, { quiet: true }),
                     {
                         ...options,
+                        readOnly: isReadOnlyRecord(
+                            byId.get(latest.id) ?? latest,
+                            byId,
+                        ),
                         scope,
                         canStart: () =>
                             neighbours.current.some((r) => r.id === latest.id),
@@ -364,12 +379,14 @@ export default function PreviewDialog({
     }, [
         item?.id,
         activeVideo,
+        readOnly,
         streaming,
         groupedVideo,
         decision.ask,
         scope,
         prevVideo?.id,
         nextVideo?.id,
+        byId,
     ]);
 
     function consentPrefetch(allowed) {
@@ -555,8 +572,8 @@ export default function PreviewDialog({
                     </Typography>
                     <Typography variant="caption" sx={{ opacity: 0.7 }}>
                         Trình duyệt không mở được .{item.name.split(".").pop()}{" "}
-                        nên cần chuyển trước. Tệp gốc không bị đổi, bản MP4 sẽ
-                        tự lưu cạnh tệp gốc.
+                        nên cần chuyển trước. Tệp gốc không bị đổi
+                        {readOnly ? "." : ", bản MP4 sẽ tự lưu cạnh tệp gốc."}
                     </Typography>
                 </Stack>
             );
@@ -634,6 +651,7 @@ export default function PreviewDialog({
                             src={state.url}
                             // not streamed: already whole in this tab
                             local={convert}
+                            readOnly={readOnly}
                             onPlayback={setPlayback}
                             poster={placeholder}
                             next={nextVideo}
@@ -844,7 +862,7 @@ export default function PreviewDialog({
                                 <InfoOutlinedIcon />
                             </Action>
                         )}
-                        {onAction && (
+                        {onAction && !readOnly && (
                             <>
                                 <Action
                                     title={
@@ -908,7 +926,7 @@ export default function PreviewDialog({
                         >
                             <FileDownloadOutlinedIcon />
                         </Action>
-                        {onAction && (
+                        {onAction && !readOnly && (
                             <Action
                                 title="Chuyển vào thùng rác"
                                 onClick={trash}

@@ -358,6 +358,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
         record,
         src,
         local,
+        readOnly = false,
         poster,
         next,
         onNext,
@@ -728,6 +729,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
         // a converted video is drawn from the bytes already in this tab
         () => (local ? src : streamUrl(record, { quiet: true })),
         started,
+        readOnly,
     );
     useEffect(() => {
         onPlayback?.({
@@ -1267,7 +1269,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                         pointerEvents: controlsVisible ? "auto" : "none",
                     }}
                 >
-                    {!waiting && (paused || ended || error) && (
+                    {!readOnly && !waiting && (paused || ended || error) && (
                         <Button
                             size="small"
                             onClick={rebuildStoryboard}
@@ -1414,20 +1416,22 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                             : "Không tải được đoạn video này."}
                     </Typography>
                     <Stack direction="row" spacing={1}>
-                        {error === "format" && canRepair(record) && (
-                            <Button
-                                variant="contained"
-                                onClick={() => {
-                                    enqueueRepair([record.id]);
-                                    setNotice({
-                                        text: "Đang sửa video, xem tiến độ ở bảng tải lên",
-                                        key: Date.now(),
-                                    });
-                                }}
-                            >
-                                Thử sửa video
-                            </Button>
-                        )}
+                        {!readOnly &&
+                            error === "format" &&
+                            canRepair(record) && (
+                                <Button
+                                    variant="contained"
+                                    onClick={() => {
+                                        enqueueRepair([record.id]);
+                                        setNotice({
+                                            text: "Đang sửa video, xem tiến độ ở bảng tải lên",
+                                            key: Date.now(),
+                                        });
+                                    }}
+                                >
+                                    Thử sửa video
+                                </Button>
+                            )}
                         <Button variant="contained" onClick={retry}>
                             Thử lại
                         </Button>
@@ -1614,15 +1618,18 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                             }}
                         />
                     </Tooltip>
-                    <Control
-                        title="Gắn nhãn"
-                        onClick={(e) => {
-                            const box = e.currentTarget.getBoundingClientRect();
-                            setLabelAt({ top: box.top, left: box.left });
-                        }}
-                    >
-                        {labelled ? <LabelIcon /> : <LabelOutlinedIcon />}
-                    </Control>
+                    {!readOnly && (
+                        <Control
+                            title="Gắn nhãn"
+                            onClick={(e) => {
+                                const box =
+                                    e.currentTarget.getBoundingClientRect();
+                                setLabelAt({ top: box.top, left: box.left });
+                            }}
+                        >
+                            {labelled ? <LabelIcon /> : <LabelOutlinedIcon />}
+                        </Control>
+                    )}
                     <Control
                         title="Cài đặt"
                         onClick={(e) => {
@@ -1654,12 +1661,14 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                 </Stack>
             </Box>
 
-            <LabelPicker
-                above
-                position={labelAt}
-                ids={[record.id]}
-                onClose={() => setLabelAt(null)}
-            />
+            {!readOnly && (
+                <LabelPicker
+                    above
+                    position={labelAt}
+                    ids={[record.id]}
+                    onClose={() => setLabelAt(null)}
+                />
+            )}
 
             <Menu
                 anchorEl={menu}
@@ -1719,6 +1728,7 @@ VideoPlayer.propTypes = {
     src: PropTypes.string.isRequired,
     // src is a blob in this tab, not a stream from Telegram
     local: PropTypes.bool,
+    readOnly: PropTypes.bool,
     poster: PropTypes.string,
     next: PropTypes.object,
     onNext: PropTypes.func,

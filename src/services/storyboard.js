@@ -308,6 +308,7 @@ const boardKey = (record, board = record.storyboard) =>
     JSON.stringify([namespace(record), storyboardIdentity(board)]);
 
 function make(record, src, options = {}) {
+    if (options.readOnly) return Promise.resolve(null);
     const s = sessionState();
     const source = JSON.parse(JSON.stringify(record));
     const fileId = fileKey(source);
@@ -528,7 +529,7 @@ export function canPrefetch(record) {
 }
 
 export function prefetch(record, streamSrc, options = {}) {
-    if (!canPrefetch(record)) return Promise.resolve(null);
+    if (options.readOnly || !canPrefetch(record)) return Promise.resolve(null);
     return make(record, streamSrc, {
         ...options,
         force: false,
@@ -711,7 +712,7 @@ function describeProblem(error) {
  * With `streamSrc` (a function giving a stream URL) and `allowMake`, one is
  * drawn when the video has no usable storyboard yet.
  */
-export function useStoryboard(record, streamSrc, allowMake) {
+export function useStoryboard(record, streamSrc, allowMake, readOnly = false) {
     const [board, setBoard] = useState(null);
     const [making, setMaking] = useState(false);
     // why there is none, shown in the player so it can be reported
@@ -754,15 +755,16 @@ export function useStoryboard(record, streamSrc, allowMake) {
         lastProgress.current = null;
         setProgress(null);
         return () => controller.abort();
-    }, [recordId, fileId, telegramNamespace, scope]);
+    }, [recordId, fileId, telegramNamespace, scope, readOnly]);
     useEffect(() => {
         const controller = active.current;
         let cancelled = false;
         let generated = false;
         if (!fileId || rebuilding.current) return undefined;
         setBoard(null);
-        setMaking(Boolean(allowMake && !message));
-        getStoryboard(record, () => source.current(), allowMake, {
+        setMaking(Boolean(allowMake && !readOnly && !message));
+        getStoryboard(record, () => source.current(), allowMake && !readOnly, {
+            readOnly,
             scope,
             signal: controller.signal,
             onProgress: (next) => {
@@ -816,11 +818,13 @@ export function useStoryboard(record, streamSrc, allowMake) {
         fileId,
         telegramNamespace,
         allowMake,
+        readOnly,
         scope,
     ]);
     const rebuild = async () => {
         const controller = active.current;
         if (
+            readOnly ||
             !fileId ||
             !controller ||
             controller.signal.aborted ||
@@ -836,6 +840,7 @@ export function useStoryboard(record, streamSrc, allowMake) {
                 record,
                 () => source.current(),
                 {
+                    readOnly,
                     signal: controller.signal,
                     scope,
                     onProgress: (next) => {

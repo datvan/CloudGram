@@ -2,6 +2,7 @@ import { convertToMp4, needsConvert } from "../../services/convert";
 import { getSnapshot, update } from "../../services/drive";
 import { uploadEntries } from "../../utils/driveActions";
 import { fetchFile } from "../../utils/downloadFile";
+import { canPersistPreview } from "../../utils/readOnlyPreview";
 
 // recent previews kept, so flicking back and forth does not re-download; a
 // few videos would otherwise hold gigabytes, hence the byte cap too
@@ -53,6 +54,9 @@ export function cachedPreview(item) {
  * (an earlier conversion), and never over one. The preview does not wait.
  */
 function keepMp4(item, mp4) {
+    const snapshot = getSnapshot();
+    const current = snapshot.records.find((r) => r.id === item.id);
+    if (!canPersistPreview(false, current, snapshot.records)) return;
     const name = `${item.name.replace(/\.[^.]+$/, "")}.mp4`;
     const parent = item.parent ?? null;
     const have = getSnapshot().records.some(
@@ -79,7 +83,10 @@ function keepMp4(item, mp4) {
                         r.createdAt >= started,
                 )
                 .sort((a, b) => b.createdAt - a.createdAt)[0];
-            if (made) update(made.id, { convertedFrom: item.id });
+            const snapshot = getSnapshot();
+            const current = snapshot.records.find((r) => r.id === item.id);
+            if (made && canPersistPreview(false, current, snapshot.records))
+                update(made.id, { convertedFrom: item.id });
         })
         .catch(() => {});
 }
@@ -90,10 +97,14 @@ function keepMp4(item, mp4) {
  * `quiet` keeps a fetch ahead of time out of the transfer panel. A video the
  * browser cannot play is converted to MP4 first (`onConvert` reports how far).
  */
-export function loadPreview(item, kind, { quiet = false, onConvert } = {}) {
+export function loadPreview(
+    item,
+    kind,
+    { quiet = false, onConvert, readOnly = false } = {},
+) {
     const ready = cachedPreview(item);
     if (ready) return Promise.resolve(ready);
-    const key = `${item.id}:${item.file_id}`;
+    const key = `${item.id}:${item.file_id}:${readOnly}`;
     if (!inflight.has(key)) {
         inflight.set(
             key,
@@ -101,7 +112,10 @@ export function loadPreview(item, kind, { quiet = false, onConvert } = {}) {
                 .then(async (blob) => {
                     if (!needsConvert(item)) return blob;
                     const mp4 = await convertToMp4(blob, item.name, onConvert);
-                    keepMp4(item, mp4);
+                    if (
+                        canPersistPreview(readOnly, item, getSnapshot().records)
+                    )
+                        keepMp4(item, mp4);
                     return mp4;
                 })
                 .then(async (blob) => {
