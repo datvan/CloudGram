@@ -2643,6 +2643,13 @@ export default function DriveApp({ mode, onToggleMode }) {
                 <ExtractDialog
                     item={extracting}
                     onClose={() => setExtracting(null)}
+                    onDone={(name) =>
+                        setNotice({
+                            kind: "extractDone",
+                            severity: "success",
+                            text: `Đã giải nén xong ${name}`,
+                        })
+                    }
                 />
             )}
             {duplicateScanOpen && (

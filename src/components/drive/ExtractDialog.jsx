@@ -16,6 +16,7 @@ import {
     Typography,
 } from "@mui/material";
 import { extractArchive } from "../../services/archive/extractArchive";
+import { isCleanExtraction } from "../../services/archive/isCleanExtraction";
 import { accountName } from "../../services/account";
 import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
 import DuplicateDialog from "./DuplicateDialog";
@@ -55,7 +56,12 @@ function message(error) {
     );
 }
 
-export default function ExtractDialog({ item, onClose, run = extractArchive }) {
+export default function ExtractDialog({
+    item,
+    onClose,
+    onDone,
+    run = extractArchive,
+}) {
     const [password, setPassword] = useState("");
     const [needPassword, setNeedPassword] = useState(false);
     const [running, setRunning] = useState(false);
@@ -83,6 +89,7 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
         setRunning(true);
         setError(null);
         setResult(null);
+        let clean = false;
         try {
             const done = await run(item, {
                 password: pw || undefined,
@@ -106,7 +113,10 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
                         setDuplicate({ ...found, finish });
                     }),
             });
-            if (!abort.signal.aborted) setResult(done);
+            if (!abort.signal.aborted) {
+                clean = isCleanExtraction(done, { trashOriginal });
+                if (!clean) setResult(done);
+            }
         } catch (e) {
             if (abort.signal.aborted || e?.name === "AbortError") return;
             if (e?.code === "zip_password") setNeedPassword(true);
@@ -118,6 +128,10 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
             if (controller.current === abort) controller.current = null;
             setRunning(false);
             finalizing.current = false;
+        }
+        if (clean) {
+            onClose();
+            onDone?.(item.name);
         }
     }
 
@@ -375,5 +389,6 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
 ExtractDialog.propTypes = {
     item: PropTypes.shape({ name: PropTypes.string.isRequired }).isRequired,
     onClose: PropTypes.func.isRequired,
+    onDone: PropTypes.func,
     run: PropTypes.func,
 };
