@@ -1,0 +1,93 @@
+
+7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06
+
+Scanning the drive for archives:
+1 file, 170 bytes (1 KiB)
+
+Listing archive: test.rar
+
+--
+Path = test.rar
+Type = Rar5
+Physical Size = 170
+Characteristics = Locator QuickOpen:0
+Encrypted = -
+Solid = -
+Blocks = 3
+Method = v6:128K:m0
+Multivolume = -
+Volumes = 1
+
+----------
+Path = src\a.txt
+Folder = -
+Size = 7
+Packed Size = 7
+Modified = 2026-12-19 17:06:38.5721185
+Created = 
+Accessed = 
+Attributes = A
+Alternate Stream = -
+Encrypted = -
+Solid = -
+Split Before = -
+Split After = -
+CRC = 46CE8AAC
+Host OS = Windows
+Method = v6:m0:128K
+Characteristics = CRC Time:M
+Symbolic Link = 
+Hard Link = 
+Copy Link = 
+Volume Index = 
+Checksum = 
+NT Security = 
+
+Path = src\sub\b.txt
+Folder = -
+Size = 10
+Packed Size = 10
+Modified = 2026-12-19 17:06:38.5751213
+Created = 
+Accessed = 
+Attributes = A
+Alternate Stream = -
+Encrypted = -
+Solid = -
+Split Before = -
+Split After = -
+CRC = 4E40DBA0
+Host OS = Windows
+Method = v6:m0:128K
+Characteristics = CRC Time:M
+Symbolic Link = 
+Hard Link = 
+Copy Link = 
+Volume Index = 
+Checksum = 
+NT Security = 
+
+Path = src\sub
+Folder = +
+Size = 0
+Packed Size = 0
+Modified = 2026-12-19 17:06:38.5741202
+Created = 
+Accessed = 
+Attributes = D
+Alternate Stream = -
+Encrypted = -
+Solid = -
+Split Before = -
+Split After = -
+CRC = 
+Host OS = Windows
+Method = v6:m0
+Characteristics = Dir Time:M
+Symbolic Link = 
+Hard Link = 
+Copy Link = 
+Volume Index = 
+Checksum = 
+NT Security = 
+

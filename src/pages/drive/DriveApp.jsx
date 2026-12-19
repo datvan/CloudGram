@@ -54,6 +54,7 @@ import ArrowDropDownIcon from "@mui/icons-material/ArrowDropDown";
 import ViewListIcon from "@mui/icons-material/ViewList";
 import GridViewIcon from "@mui/icons-material/GridView";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
+import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import CloseIcon from "@mui/icons-material/Close";
 import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
 import DriveFileMoveOutlinedIcon from "@mui/icons-material/DriveFileMoveOutlined";
@@ -69,6 +70,7 @@ import CloudUploadOutlinedIcon from "@mui/icons-material/CloudUploadOutlined";
 import FolderOpenOutlinedIcon from "@mui/icons-material/FolderOpenOutlined";
 
 import { parseSort, nextSort } from "../../utils/sort";
+import { canPreviewTrashed } from "../../utils/canPreviewTrashed";
 import TopBar from "../../components/drive/TopBar";
 import QuickSettings from "../../components/drive/QuickSettings";
 import MigrateSharedDialog from "../../components/drive/MigrateSharedDialog";
@@ -87,7 +89,7 @@ import DuplicateDialog from "../../components/drive/DuplicateDialog";
 import ExtractDialog from "../../components/drive/ExtractDialog";
 import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
 import DuplicateScanDialog from "../../components/drive/DuplicateScanDialog";
-import { isZipFile } from "../../components/drive/fileTypes";
+import { isArchiveFile } from "../../components/drive/fileTypes";
 import {
     checkDuplicates,
     prepareDuplicateEntries,
@@ -543,7 +545,7 @@ export default function DriveApp({ mode, onToggleMode }) {
 
     const open = useCallback(
         (item) => {
-            if (item.trashedAt) {
+            if (!canPreviewTrashed(item, previewKind)) {
                 setNotice({
                     kind: "openTrashed",
                     severity: "info",
@@ -652,7 +654,7 @@ export default function DriveApp({ mode, onToggleMode }) {
                 downloadMany(targets);
                 break;
             case "extract":
-                if (single && isZipFile(single)) setExtracting(single);
+                if (single && isArchiveFile(single)) setExtracting(single);
                 break;
             case "repair": {
                 const repairIds = targets
@@ -1979,6 +1981,20 @@ export default function DriveApp({ mode, onToggleMode }) {
                                 </Typography>
                                 {inTrash ? (
                                     <>
+                                        {selectedItems.length === 1 &&
+                                            selectedItems[0].trashedAt &&
+                                            canPreviewTrashed(
+                                                selectedItems[0],
+                                                previewKind,
+                                            ) && (
+                                                <ToolbarButton
+                                                    title="Xem trước"
+                                                    icon={
+                                                        <VisibilityOutlinedIcon fontSize="small" />
+                                                    }
+                                                    onClick={() => act("open")}
+                                                />
+                                            )}
                                         <ToolbarButton
                                             title="Khôi phục"
                                             icon={
@@ -2011,9 +2027,9 @@ export default function DriveApp({ mode, onToggleMode }) {
                                             onClick={() => act("download")}
                                         />
                                         {selectedItems.length === 1 &&
-                                            isZipFile(selectedItems[0]) && (
+                                            isArchiveFile(selectedItems[0]) && (
                                                 <ToolbarButton
-                                                    title="Giải nén ZIP"
+                                                    title="Giải nén"
                                                     icon={
                                                         <FolderZipOutlinedIcon fontSize="small" />
                                                     }
@@ -2643,6 +2659,13 @@ export default function DriveApp({ mode, onToggleMode }) {
                 <ExtractDialog
                     item={extracting}
                     onClose={() => setExtracting(null)}
+                    onDone={(name) =>
+                        setNotice({
+                            kind: "extractDone",
+                            severity: "success",
+                            text: `Đã giải nén xong ${name}`,
+                        })
+                    }
                 />
             )}
             {duplicateScanOpen && (

@@ -30,7 +30,8 @@ import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
 import { EXTERNAL_PLAYER, FILE_ENCRYPTION } from "../../config/features";
 import { isEncrypted } from "../../services/fileCrypto";
 import { canRepair } from "../../services/convert";
-import { isZipFile, kindOf, previewKind } from "./fileTypes";
+import { isArchiveFile, kindOf, previewKind } from "./fileTypes";
+import { canPreviewTrashed } from "../../utils/canPreviewTrashed";
 
 function Item({ icon, label, hint, onClick, disabled }) {
     return (
@@ -96,6 +97,16 @@ export default function ItemMenu({
         >
             {inTrash
                 ? [
+                      single?.trashedAt &&
+                          canPreviewTrashed(single, previewKind) && (
+                              <Item
+                                  key="preview"
+                                  icon={icon(VisibilityOutlinedIcon)}
+                                  label="Xem trước"
+                                  hint="Enter"
+                                  onClick={act("open")}
+                              />
+                          ),
                       <Item
                           key="restore"
                           icon={icon(RestoreFromTrashOutlinedIcon)}
@@ -144,11 +155,11 @@ export default function ItemMenu({
                               onClick={act("download")}
                           />
                       ),
-                      single && isZipFile(single) && (
+                      single && isArchiveFile(single) && (
                           <Item
                               key="extract"
                               icon={icon(FolderZipOutlinedIcon)}
-                              label="Giải nén ZIP"
+                              label="Giải nén"
                               onClick={act("extract")}
                           />
                       ),

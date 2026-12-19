@@ -19,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { pipeline } from "node:stream/promises";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, execFile } from "node:child_process";
 
 const PORT = Number(process.env.CLOUDGRAM_HELPER_PORT) || 47633;
 // the page that may talk to this program; add more with CLOUDGRAM_ORIGINS=a,b
@@ -249,14 +249,16 @@ const safeName = (name) =>
         .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
         .slice(0, 200) || "video";
 
-setInterval(() => {
-    for (const [token, session] of sessions)
-        if (
-            Date.now() - session.seen > SILENT_MS ||
-            (!session.playing && Date.now() - session.lastPlay > IDLE_MS)
-        )
-            closeSession(token);
-}, 30000).unref();
+function startSessionSweep() {
+    setInterval(() => {
+        for (const [token, session] of sessions)
+            if (
+                Date.now() - session.seen > SILENT_MS ||
+                (!session.playing && Date.now() - session.lastPlay > IDLE_MS)
+            )
+                closeSession(token);
+    }, 30000).unref();
+}
 
 function sweep() {
     fs.mkdirSync(ROOT, { recursive: true });
@@ -368,13 +370,22 @@ function reply(res, code, body) {
     res.end(JSON.stringify(body));
 }
 
-async function handle(req, res) {
+async function handle(req, res, state) {
     const origin = req.headers.origin;
     const host = req.headers.host;
+    const isExtract =
+        new URL(req.url, "http://local").pathname.split("/")[1] === "extract";
+    const deny = (code) =>
+        isExtract
+            ? extractError(res, 403, code)
+            : reply(res, 403, { error: code });
     // Host: stops DNS rebinding; Origin: only the CloudGram page, not any
     // other website open in the browser
-    if (host !== `127.0.0.1:${PORT}` && host !== `localhost:${PORT}`)
-        return reply(res, 403, { error: "host" });
+    if (
+        host !== `127.0.0.1:${state.activePort}` &&
+        host !== `localhost:${state.activePort}`
+    )
+        return deny("host");
     const url = new URL(req.url, "http://local");
     const route = url.pathname.split("/").filter(Boolean);
 
@@ -387,11 +398,21 @@ async function handle(req, res) {
         return play(req, res, session);
     }
 
-    if (!ORIGINS.has(origin)) return reply(res, 403, { error: "origin" });
+    if (!ORIGINS.has(origin)) return deny("origin");
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-CloudGram");
+    res.setHeader(
+        "Access-Control-Allow-Methods",
+        "GET, HEAD, POST, PUT, DELETE",
+    );
+    res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, X-CloudGram, X-Job-Token, Range",
+    );
+    res.setHeader(
+        "Access-Control-Expose-Headers",
+        "Content-Length, Content-Range, Accept-Ranges",
+    );
     // Chrome asks before a public page may reach a local program
     res.setHeader("Access-Control-Allow-Private-Network", "true");
     res.setHeader("Access-Control-Max-Age", "600");
@@ -399,8 +420,9 @@ async function handle(req, res) {
         res.writeHead(204);
         return res.end();
     }
-    if (req.headers["x-cloudgram"] !== "1")
-        return reply(res, 403, { error: "header" });
+    if (req.headers["x-cloudgram"] !== "1") return deny("header");
+
+    if (isExtract) return handleExtract(req, res, url, route, state);
 
     if (req.method === "GET" && url.pathname === "/status")
         return reply(res, 200, {
@@ -564,18 +586,1198 @@ async function handle(req, res) {
     return reply(res, 404, { error: "not found" });
 }
 
-const server = http.createServer((req, res) =>
-    handle(req, res).catch((err) => {
-        if (!res.headersSent)
-            reply(res, 500, { error: String(err.message ?? err) });
-        else res.destroy();
-    }),
-);
-// a file of several GB takes longer than Node's default 5 minutes to arrive
-server.requestTimeout = 0;
+// Archive tools are discovered only from these fixed locations and PATH names.
+export async function findExtractors(env = process.env, deps = {}) {
+    const execute = deps.execFile || execFile;
+    const candidates = [];
+    const add = (id, executable, args, formats) => {
+        if (executable) candidates.push({ id, executable, args, formats });
+    };
+    const addPath = (id, name, args, formats) => {
+        for (const dir of (env.PATH || "").split(path.delimiter)) {
+            if (!dir || !path.isAbsolute(dir)) continue;
+            const executable = path.join(
+                dir,
+                process.platform === "win32" ? `${name}.exe` : name,
+            );
+            try {
+                if ((deps.statSync || fs.statSync)(executable).isFile())
+                    add(id, executable, args, formats);
+            } catch {
+                // Ignore missing or inaccessible PATH entries.
+            }
+        }
+    };
+    for (const root of [env.ProgramFiles, env["ProgramFiles(x86)"]])
+        if (root)
+            add("7z", path.join(root, "7-Zip", "7z.exe"), ["i"], ["7z", "rar"]);
+    for (const name of ["7z", "7zz", "7za"])
+        addPath("7z", name, ["i"], ["7z", "rar"]);
+    if (env.ProgramFiles)
+        add(
+            "unrar",
+            path.join(env.ProgramFiles, "WinRAR", "UnRAR.exe"),
+            [],
+            ["rar"],
+        );
+    addPath("unrar", "unrar", [], ["rar"]);
+    if (env.SystemRoot)
+        add(
+            "bsdtar",
+            path.join(env.SystemRoot, "System32", "tar.exe"),
+            ["--version"],
+            ["rar"],
+        );
+    addPath("bsdtar", "tar", ["--version"], ["rar"]);
+    const found = [];
+    for (const candidate of candidates) {
+        const result = await new Promise((resolve) => {
+            execute(
+                candidate.executable,
+                candidate.args,
+                {
+                    timeout: 3000,
+                    windowsHide: true,
+                    shell: false,
+                    cwd: os.tmpdir(),
+                    env: { ...env, NoDefaultCurrentDirectoryInExePath: "1" },
+                },
+                (error, stdout, stderr) =>
+                    resolve({
+                        error,
+                        text: String(stdout || "") + String(stderr || ""),
+                    }),
+            );
+        });
+        if (
+            result.error &&
+            !(
+                candidate.id === "unrar" &&
+                typeof result.error.code === "number" &&
+                /unrar|winrar/i.test(result.text)
+            )
+        )
+            continue;
+        if (candidate.id === "bsdtar" && !/libarchive/i.test(result.text))
+            continue;
+        let formats = candidate.formats;
+        if (candidate.id === "7z") {
+            const section =
+                result.text
+                    .split(/^Formats:\s*$/m)[1]
+                    ?.split(/^Codecs:\s*$/m)[0] || "";
+            const names = [
+                ...section.matchAll(
+                    /^[ \t]*\d+[ \t]+[^\r\n]*?[ \t]{2,}(\S+)[ \t]{2,}/gm,
+                ),
+            ].map((match) => match[1].toLowerCase());
+            formats = [
+                ...new Set(
+                    names.map((name) => (name === "rar5" ? "rar" : name)),
+                ),
+            ];
+            if (!formats.length) continue;
+        }
+        const version =
+            result.text.split(/\r?\n/).find((line) => line.trim()) || "";
+        found.push({
+            id: candidate.id,
+            path: candidate.executable,
+            version,
+            formats,
+            canList: candidate.id === "7z",
+        });
+    }
+    return found;
+}
 
-sweep();
-server.listen(PORT, "127.0.0.1", () => {
+export function pickExtractor(extractors, format) {
+    return (
+        (["7z", "rar"].includes(format) &&
+            extractors.find(
+                (item) => item.canList && item.formats.includes(format),
+            )) ||
+        null
+    );
+}
+
+export function parseListing(text) {
+    const [header = "", body = ""] = text.split(/^----------\s*$/m);
+    const fields = (block) =>
+        Object.fromEntries(
+            block
+                .split(/\r?\n/)
+                .map((line) => {
+                    const at = line.indexOf(" = ");
+                    return at < 0
+                        ? null
+                        : [line.slice(0, at), line.slice(at + 3)];
+                })
+                .filter(Boolean),
+        );
+    const info = fields(header);
+    const entries = body
+        .trim()
+        .split(/\r?\n\s*\r?\n/)
+        .filter(Boolean)
+        .map((block) => {
+            const f = fields(block);
+            const rawPath = f.Path || "";
+            const attributes = f.Attributes || "";
+            return {
+                path: rawPath.replaceAll("\\", "/"),
+                rawPath,
+                size: Number(f.Size || 0),
+                packedSize: f["Packed Size"] ? Number(f["Packed Size"]) : 0,
+                isDir:
+                    f.Folder === "+" ||
+                    /^(?:D|[^ ]*D[^ ]*)(?:\s|$)/.test(attributes),
+                encrypted: f.Encrypted === "+",
+                isSymlink:
+                    Boolean(f["Symbolic Link"]) ||
+                    /^l/.test(attributes) ||
+                    /^[A-Z]*L[A-Z]*(?:\s|$)/.test(attributes),
+                isHardlink: Boolean(f["Hard Link"] || f["Copy Link"]),
+                isAlternateStream:
+                    f["Alternate Stream"] === "+" || rawPath.includes(":"),
+                attributes,
+            };
+        });
+    return {
+        type: info.Type || "",
+        solid: info.Solid === "+",
+        headerEncrypted: false,
+        entries,
+    };
+}
+
+const EXTRACT_LIMITS = {
+    entries: 5000,
+    totalSize: 4 * 1024 ** 3,
+    ratio: 200,
+    ratioThreshold: 64 * 1024 ** 2,
+    depth: 32,
+};
+const failure = (code) => ({
+    ok: false,
+    code,
+    message: code.replaceAll("_", " "),
+});
+
+export function validateListing(
+    listing,
+    { archiveSize, password, limits = {} } = {},
+) {
+    const cap = { ...EXTRACT_LIMITS, ...limits };
+    if (listing.entries.length > cap.entries)
+        return failure("too_many_entries");
+    let total = 0;
+    const seen = new Set();
+    for (const entry of listing.entries) {
+        const name = entry.path;
+        const raw = entry.rawPath ?? name;
+        const segments = typeof name === "string" ? name.split("/") : [];
+        if (
+            !name ||
+            !raw ||
+            /^[\\/]/.test(raw) ||
+            /^[a-z]:/i.test(raw) ||
+            /[\\\x00-\x1f\x7f-\x9f]/.test(name) ||
+            /[\x00-\x1f\x7f-\x9f]/.test(raw) ||
+            raw.replaceAll("\\", "/") !== name ||
+            segments.some(
+                (part) =>
+                    !part ||
+                    part === "." ||
+                    part === ".." ||
+                    /[. ]$/.test(part) ||
+                    /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part),
+            )
+        )
+            return failure("unsafe_path");
+        if (segments.length > cap.depth) return failure("too_deep");
+        if (entry.isSymlink || entry.isHardlink) return failure("link");
+        if (entry.isAlternateStream || name.includes(":"))
+            return failure("stream");
+        if (entry.encrypted && !password) return failure("needs_password");
+        const key = name.toLowerCase();
+        if (seen.has(key)) return failure("duplicate_path");
+        seen.add(key);
+        if (!Number.isSafeInteger(entry.size) || entry.size < 0)
+            return failure("too_large");
+        total += entry.size;
+        if (total > cap.totalSize) return failure("too_large");
+    }
+    if (
+        total > cap.ratioThreshold &&
+        (!(archiveSize > 0) || total / archiveSize > cap.ratio)
+    )
+        return failure("ratio");
+    return { ok: true };
+}
+
+export function buildExtractArgs(extractor, { archivePath, outDir }) {
+    if (extractor.id === "7z")
+        return {
+            command: extractor.path,
+            args: [
+                "x",
+                "-y",
+                "-bso0",
+                "-bsp0",
+                `-o${outDir}`,
+                "--",
+                archivePath,
+            ],
+            passwordViaStdin: true,
+        };
+    if (extractor.id === "unrar")
+        return {
+            command: extractor.path,
+            args: [
+                "x",
+                "-y",
+                "-o+",
+                "-idq",
+                "--",
+                archivePath,
+                outDir + path.sep,
+            ],
+            passwordViaStdin: true,
+        };
+    if (extractor.id === "bsdtar")
+        return {
+            command: extractor.path,
+            args: ["-xf", archivePath, "-C", outDir],
+            passwordViaStdin: true,
+        };
+    throw new Error("Unknown extractor");
+}
+
+export function buildListArgs(extractor, { archivePath }) {
+    if (extractor.id === "7z")
+        return {
+            command: extractor.path,
+            args: ["l", "-slt", "--", archivePath],
+            passwordViaStdin: true,
+        };
+    if (extractor.id === "unrar")
+        return {
+            command: extractor.path,
+            args: ["lt", "-idq", "--", archivePath],
+            passwordViaStdin: true,
+        };
+    if (extractor.id === "bsdtar")
+        return {
+            command: extractor.path,
+            args: ["-tvf", archivePath],
+            passwordViaStdin: true,
+        };
+    throw new Error("Unknown extractor");
+}
+
+function killExtractor(child) {
+    if (!child?.pid) {
+        child?.kill("SIGKILL");
+    } else if (process.platform === "win32") {
+        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+            timeout: 3000,
+            windowsHide: true,
+            stdio: "ignore",
+        });
+    } else {
+        try {
+            process.kill(-child.pid, "SIGKILL");
+        } catch {
+            child.kill("SIGKILL");
+        }
+    }
+}
+
+export function runExtractor(
+    spec,
+    {
+        password,
+        timeoutMs = 30000,
+        signal,
+        maxOutputBytes = 8 * 1024 * 1024,
+        cwd = os.tmpdir(),
+        onChild,
+    } = {},
+    deps = {},
+) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted)
+            return reject(signal.reason || new Error("Aborted"));
+        if (password && /[\r\n\0]/.test(password))
+            return reject(new Error("unsupported characters in the password"));
+        const child = (deps.spawn || spawn)(spec.command, spec.args, {
+            shell: false,
+            windowsHide: true,
+            cwd,
+            detached: process.platform !== "win32",
+            env: { ...process.env, NoDefaultCurrentDirectoryInExePath: "1" },
+            stdio: [password ? "pipe" : "ignore", "pipe", "pipe"],
+        });
+        onChild?.(child);
+        let stdout = "",
+            stderr = "",
+            bytes = 0,
+            stopped;
+        const stop = (error) => {
+            stopped ||= error;
+            (deps.killExtractor || killExtractor)(child);
+        };
+        const capture = (which, chunk) => {
+            bytes += chunk.length;
+            if (bytes > maxOutputBytes)
+                return stop(new Error("Extractor output limit exceeded"));
+            if (which === "out") stdout += chunk.toString();
+            else stderr += chunk.toString();
+        };
+        child.stdout.on("data", (chunk) => capture("out", chunk));
+        child.stderr.on("data", (chunk) => capture("err", chunk));
+        const abort = () => stop(signal.reason || new Error("Aborted"));
+        signal?.addEventListener("abort", abort, { once: true });
+        const timer = setTimeout(
+            () => stop(new Error("Extractor timed out")),
+            timeoutMs,
+        );
+        if (password) {
+            child.stdin.on("error", () => {});
+            child.stdin.end(`${password}\n`);
+        }
+        child.on("error", (error) => {
+            stopped ||= error;
+        });
+        child.on("close", (code) => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+            if (stopped) reject(stopped);
+            else resolve({ code, stdout, stderr });
+        });
+    });
+}
+
+export function classifyFailure({ code, stderr = "", stdout = "" }) {
+    stderr = `${stderr}\n${stdout}`;
+    if (/wrong password|password is incorrect/i.test(stderr))
+        return "wrong_password";
+    if (
+        /enter password|break signaled|encrypted headers|password required/i.test(
+            stderr,
+        )
+    )
+        return "needs_password";
+    if (/unsupported|not supported/i.test(stderr)) return "unsupported";
+    if (
+        /corrupt|data error|crc failed|unexpected end|cannot open.*archive|is not archive/i.test(
+            stderr,
+        )
+    )
+        return "corrupt";
+    return "unknown";
+}
+
+export function verifyExtracted(outDir, listing, limits = {}) {
+    const cap = { ...EXTRACT_LIMITS, ...limits };
+    const expected = new Map(
+        listing.entries.map((entry) => [entry.path.toLowerCase(), entry]),
+    );
+    const files = Object.create(null);
+    const dirs = [];
+    let total = 0;
+    try {
+        const root = fs.realpathSync(outDir);
+        function walk(dir, prefix = "") {
+            for (const name of fs.readdirSync(dir)) {
+                const relative = prefix ? `${prefix}/${name}` : name;
+                const abs = path.join(dir, name);
+                const stat = fs.lstatSync(abs);
+                if (stat.isSymbolicLink()) throw new Error("link");
+                const real = fs.realpathSync(abs);
+                const inside = path.relative(root, real);
+                if (
+                    !inside ||
+                    inside === ".." ||
+                    inside.startsWith(`..${path.sep}`) ||
+                    path.isAbsolute(inside)
+                )
+                    throw new Error("outside");
+                const entry = expected.get(relative.toLowerCase());
+                if (stat.isDirectory()) {
+                    if (entry && !entry.isDir) throw new Error("type");
+                    if (
+                        !entry &&
+                        !listing.entries.some((item) =>
+                            item.path
+                                .toLowerCase()
+                                .startsWith(`${relative.toLowerCase()}/`),
+                        )
+                    )
+                        throw new Error("extra");
+                    dirs.push(relative);
+                    walk(abs, relative);
+                } else if (stat.isFile()) {
+                    if (stat.nlink > 1) throw new Error("link");
+                    if (!entry || entry.isDir) throw new Error("extra");
+                    if (stat.size !== entry.size) throw new Error("size");
+                    total += stat.size;
+                    if (total > cap.totalSize) throw new Error("too_large");
+                    files[relative] = { abs, size: stat.size };
+                } else throw new Error("type");
+            }
+        }
+        walk(root);
+        for (const entry of listing.entries)
+            if (
+                !entry.isDir &&
+                !Object.keys(files).some(
+                    (name) => name.toLowerCase() === entry.path.toLowerCase(),
+                )
+            )
+                throw new Error("missing");
+        return { ok: true, files, dirs };
+    } catch (error) {
+        return { ok: false, code: error.message, message: error.message };
+    }
+}
+
+const jobRoots = new Set();
+const extractCleanups = new Set();
+process.once("exit", () => {
+    for (const cleanup of extractCleanups) cleanup();
+    for (const root of jobRoots)
+        fs.rmSync(root, { recursive: true, force: true });
+});
+export function makeJobDir(baseTmp = os.tmpdir()) {
+    const base = path.join(baseTmp, "cloudgram-helper-extract");
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+    const root = fs.mkdtempSync(path.join(base, "job-"));
+    fs.chmodSync(root, 0o700);
+    const outDir = path.join(root, "out");
+    fs.mkdirSync(outDir, { mode: 0o700 });
+    jobRoots.add(path.resolve(root));
+    return { root, archivePath: path.join(root, "archive"), outDir };
+}
+
+export function removeJobDir(root) {
+    const resolved = path.resolve(root);
+    if (!jobRoots.has(resolved))
+        throw new Error("Not an extractor job directory");
+    fs.rmSync(resolved, { recursive: true, force: true });
+    jobRoots.delete(resolved);
+}
+
+const ARCHIVE_CHUNK = 8 * 1024 ** 2;
+const MAX_ARCHIVE = 8 * 1024 ** 3;
+const EXTRACT_IDLE = 30 * 60000;
+
+function extractError(
+    res,
+    status,
+    code,
+    message = code.replaceAll("_", " "),
+    extra = {},
+) {
+    return reply(res, status, { error: { code, message }, ...extra });
+}
+
+function activeJob(job) {
+    return ["listing", "extracting", "verifying"].includes(job.state);
+}
+
+async function stopJob(job) {
+    job.controller?.abort(new Error("aborted"));
+    await Promise.all(
+        [...(job.streams || [])].map(({ stream, res }) => {
+            res.destroy();
+            return new Promise((resolve) => {
+                if (stream.closed) return resolve();
+                stream.once("close", resolve);
+                stream.destroy();
+            });
+        }),
+    );
+    if (job.task) {
+        let timer;
+        try {
+            await Promise.race([
+                job.task,
+                new Promise((resolve) => {
+                    timer = setTimeout(resolve, 5000);
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+}
+
+async function runJob(job, password, state) {
+    const controller = new AbortController();
+    job.controller = controller;
+    let monitor;
+    let limitExceeded = false;
+    const invoke = async (spec, timeoutMs, outDir) => {
+        let timer;
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                controller.abort(new Error("timeout"));
+                reject(new Error("timeout"));
+            }, timeoutMs);
+        });
+        try {
+            // outDir is supplied to injected extractors for test isolation.
+            return await Promise.race([
+                state.deps.runExtractor(
+                    spec,
+                    {
+                        password,
+                        timeoutMs,
+                        signal: controller.signal,
+                        outDir,
+                        cwd: job.root,
+                        onChild: (child) => {
+                            job.child = child;
+                        },
+                    },
+                    { killExtractor: state.deps.killExtractor },
+                ),
+                timeout,
+            ]);
+        } finally {
+            clearTimeout(timer);
+            delete job.child;
+        }
+    };
+    try {
+        const extractor = pickExtractor(state.extractors, job.format);
+        const result = await invoke(
+            buildListArgs(extractor, job),
+            state.deps.listTimeoutMs,
+        );
+        if (job.deleted || controller.signal.aborted)
+            throw controller.signal.reason || new Error("aborted");
+        if (result.code !== 0) throw new Error(classifyFailure(result));
+        const listing = parseListing(result.stdout);
+        listing.archiveSize = job.size;
+        const valid = validateListing(listing, {
+            archiveSize: job.size,
+            password,
+            limits: state.limits,
+        });
+        if (!valid.ok) throw new Error(valid.code);
+        const totalBytes = listing.entries.reduce((sum, e) => sum + e.size, 0);
+        const disk = await state.deps.statfs(state.base);
+        if (job.deleted || controller.signal.aborted)
+            throw controller.signal.reason || new Error("aborted");
+        if (
+            Number(disk.bavail) * Number(disk.bsize) <
+            totalBytes * 1.05 + 1024 ** 3
+        )
+            throw new Error("not enough free disk space");
+        job.progress = { extractedBytes: 0, totalBytes };
+        job.state = "extracting";
+        let measuring;
+        const measure = () => {
+            if (measuring) return measuring;
+            measuring = (async () => {
+                try {
+                    let bytes = 0;
+                    let count = 0;
+                    const pending = [job.outDir];
+                    while (pending.length) {
+                        const dir = await state.deps.opendir(pending.pop());
+                        for await (const entry of dir) {
+                            if (++count > 20000) {
+                                limitExceeded = true;
+                                controller.abort(new Error("too_large"));
+                                return;
+                            }
+                            const file = path.join(dir.path, entry.name);
+                            const stat = await state.deps.lstat(file);
+                            if (stat.isDirectory()) pending.push(file);
+                            else if (stat.isFile()) bytes += stat.size;
+                        }
+                    }
+                    if (job.deleted) return;
+                    job.progress.extractedBytes = bytes;
+                    if (
+                        bytes >
+                            Math.min(
+                                totalBytes * 1.05 + 1024 ** 2,
+                                4 * 1024 ** 3,
+                            ) ||
+                        count > listing.entries.length + 16 ||
+                        count > 5000
+                    ) {
+                        limitExceeded = true;
+                        controller.abort(new Error("too_large"));
+                    }
+                } catch {
+                    if (!job.deleted) controller.abort(new Error("verify"));
+                }
+            })().finally(() => {
+                measuring = null;
+            });
+            return measuring;
+        };
+        monitor = setInterval(measure, 1000);
+        let extracted;
+        try {
+            extracted = await invoke(
+                buildExtractArgs(extractor, job),
+                2 * 60 * 60 * 1000,
+                job.outDir,
+            );
+            await measure();
+        } finally {
+            clearInterval(monitor);
+        }
+        if (job.deleted || controller.signal.aborted)
+            throw controller.signal.reason || new Error("aborted");
+        if (extracted.code !== 0) throw new Error(classifyFailure(extracted));
+        job.state = "verifying";
+        const verified = verifyExtracted(job.outDir, listing, state.limits);
+        if (!verified.ok) {
+            const error = new Error("verify");
+            error.problem = verified.message;
+            throw error;
+        }
+        job.files = verified.files;
+        job.entries = listing.entries.map((entry, id) => ({
+            id,
+            path: entry.path,
+            size: entry.size,
+            isDir: entry.isDir,
+        }));
+        fs.rmSync(job.archivePath, { force: true });
+        job.state = "ready";
+    } catch (error) {
+        if (job.deleted) return;
+        const code =
+            limitExceeded || error.message === "not enough free disk space"
+                ? "too_large"
+                : controller.signal.aborted
+                ? controller.signal.reason?.message || "aborted"
+                : error.message === "Extractor timed out"
+                ? "timeout"
+                : error.message;
+        const known = [
+            "needs_password",
+            "wrong_password",
+            "corrupt",
+            "unsupported",
+            "unsafe_path",
+            "link",
+            "too_many_entries",
+            "too_large",
+            "ratio",
+            "too_deep",
+            "stream",
+            "duplicate_path",
+            "verify",
+            "timeout",
+            "aborted",
+        ];
+        const safeCode = known.includes(code) ? code : "unknown";
+        job.error = {
+            code: safeCode,
+            message:
+                error.message === "not enough free disk space"
+                    ? error.message
+                    : safeCode === "verify" && error.problem
+                    ? `verify: ${error.problem}`
+                    : safeCode.replaceAll("_", " "),
+        };
+        fs.rmSync(job.outDir, { recursive: true, force: true });
+        fs.mkdirSync(job.outDir, { recursive: true });
+        fs.rmSync(job.archivePath, { force: true });
+        job.state = "failed";
+    } finally {
+        clearInterval(monitor);
+        delete job.controller;
+        delete job.child;
+        delete job.progress;
+    }
+}
+
+function serveExtractFile(req, res, job, id) {
+    if (job.state !== "ready") return extractError(res, 409, "not_ready");
+    if (!/^(0|[1-9]\d*)$/.test(id)) return extractError(res, 404, "not_found");
+    const entry = job.entries[Number(id)];
+    if (!entry || entry.isDir || String(entry.id) !== id)
+        return extractError(res, 404, "not_found");
+    const file = Object.entries(job.files).find(
+        ([name]) => name.toLowerCase() === entry.path.toLowerCase(),
+    )?.[1];
+    if (!file) return extractError(res, 404, "not_found");
+    let fd;
+    try {
+        const before = fs.lstatSync(file.abs);
+        if (
+            !before.isFile() ||
+            before.isSymbolicLink() ||
+            before.nlink > 1 ||
+            before.size !== entry.size
+        )
+            throw new Error("changed");
+        fd = fs.openSync(file.abs, "r");
+        const after = fs.fstatSync(fd);
+        if (
+            !after.isFile() ||
+            after.nlink > 1 ||
+            after.size !== entry.size ||
+            after.dev !== before.dev ||
+            after.ino !== before.ino
+        )
+            throw new Error("changed");
+    } catch {
+        if (fd !== undefined) fs.closeSync(fd);
+        return extractError(res, 409, "changed");
+    }
+    const size = entry.size;
+    let start = 0;
+    let end = size - 1;
+    let status = 200;
+    if (req.headers.range !== undefined) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+        if (!match || (!match[1] && !match[2])) {
+            fs.closeSync(fd);
+            res.writeHead(416, { "Content-Range": `bytes */${size}` });
+            return res.end();
+        }
+        if (match[1] === "") start = Math.max(0, size - Number(match[2]));
+        else {
+            start = Number(match[1]);
+            if (match[2] !== "") end = Math.min(end, Number(match[2]));
+        }
+        if (start > end || start >= size) {
+            fs.closeSync(fd);
+            res.writeHead(416, { "Content-Range": `bytes */${size}` });
+            return res.end();
+        }
+        status = 206;
+    }
+    res.writeHead(status, {
+        "Content-Length": end - start + 1,
+        "Accept-Ranges": "bytes",
+        "Content-Type": "application/octet-stream",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "attachment",
+        ...(status === 206
+            ? { "Content-Range": `bytes ${start}-${end}/${size}` }
+            : {}),
+    });
+    if (req.method === "HEAD" || size === 0) {
+        fs.closeSync(fd);
+        return res.end();
+    }
+    const stream = fs.createReadStream(file.abs, { fd, start, end });
+    const active = { stream, res };
+    job.streams.add(active);
+    stream.on("close", () => job.streams.delete(active));
+    stream.on("error", () => res.destroy());
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
+    return undefined;
+}
+
+async function handleExtract(req, res, url, route, state) {
+    const { jobs: entries, deps, extractors } = state;
+    if (req.method === "GET" && url.pathname === "/extract/capabilities")
+        return reply(res, 200, {
+            protocol: 1,
+            formats: {
+                "7z": Boolean(pickExtractor(extractors, "7z")),
+                rar: Boolean(pickExtractor(extractors, "rar")),
+            },
+            extractors: extractors.map(({ id, version, formats, canList }) => ({
+                id,
+                version,
+                formats,
+                canList,
+            })),
+            limits: {
+                maxEntries: 5000,
+                maxTotalBytes: 4 * 1024 ** 3,
+                maxArchiveBytes: MAX_ARCHIVE,
+                chunkSize: ARCHIVE_CHUNK,
+            },
+            busy: [...entries.values()].some(activeJob),
+        });
+    if (req.method === "POST" && url.pathname === "/extract/jobs") {
+        let body;
+        try {
+            const chunks = [];
+            let length = 0;
+            for await (const chunk of req.iterator({
+                destroyOnReturn: false,
+            })) {
+                length += chunk.length;
+                if (length > 4096) {
+                    res.setHeader("Connection", "close");
+                    req.resume();
+                    req.once("end", () => req.destroy());
+                    return extractError(res, 400, "input");
+                }
+                chunks.push(chunk);
+            }
+            body = JSON.parse(Buffer.concat(chunks).toString());
+        } catch {
+            return extractError(res, 400, "input");
+        }
+        if (
+            !body ||
+            typeof body.name !== "string" ||
+            body.name.length > 255 ||
+            !Number.isSafeInteger(body.size) ||
+            body.size <= 0 ||
+            !["7z", "rar"].includes(body.format)
+        )
+            return extractError(res, 400, "input");
+        if (!pickExtractor(extractors, body.format))
+            return extractError(
+                res,
+                422,
+                "no_extractor",
+                "Install 7-Zip; WinRAR/UnRAR alone is not enough yet",
+            );
+        if (body.size > MAX_ARCHIVE) return extractError(res, 413, "too_large");
+        if (entries.size >= 3) return extractError(res, 429, "helper_busy");
+        fs.mkdirSync(state.base, { recursive: true });
+        const disk = await deps.statfs(state.base);
+        if (
+            Number(disk.bavail) * Number(disk.bsize) <
+            2 * body.size + 1024 ** 3
+        )
+            return extractError(res, 413, "too_large");
+        // Disk checks may overlap, so reserve the slot only after rechecking.
+        if (entries.size >= 3) return extractError(res, 429, "helper_busy");
+        const jobId = deps.randomBytes(16).toString("hex");
+        const token = deps.randomBytes(32).toString("hex");
+        const created = deps.now();
+        const job = {
+            ...makeJobDir(state.base),
+            token: Buffer.from(token),
+            size: body.size,
+            received: 0,
+            created,
+            lastSeen: created,
+            uploading: false,
+            streams: new Set(),
+            state: "uploading",
+            format: body.format,
+        };
+        fs.closeSync(fs.openSync(job.archivePath, "w"));
+        entries.set(jobId, job);
+        return reply(res, 201, {
+            jobId,
+            token,
+            chunkSize: ARCHIVE_CHUNK,
+            expiresAt: created + EXTRACT_IDLE,
+        });
+    }
+    if (route[1] !== "jobs" || !route[2] || route.length > 5)
+        return extractError(res, 404, "not_found");
+    const job = entries.get(route[2]);
+    if (!job) return extractError(res, 404, "not_found");
+    const token = Buffer.from(req.headers["x-job-token"] || "");
+    if (
+        token.length !== job.token.length ||
+        !crypto.timingSafeEqual(token, job.token)
+    )
+        return extractError(res, 403, "token");
+    job.lastSeen = deps.now();
+    if (
+        (req.method === "DELETE" && route.length === 3) ||
+        (req.method === "POST" && route.length === 4 && route[3] === "done")
+    ) {
+        if (job.uploading) return extractError(res, 409, "busy");
+        job.deleted = true;
+        entries.delete(route[2]);
+        await stopJob(job);
+        removeJobDir(job.root);
+        res.writeHead(204);
+        return res.end();
+    }
+    if (
+        (req.method === "GET" || req.method === "HEAD") &&
+        route.length === 5 &&
+        route[3] === "files"
+    )
+        return serveExtractFile(req, res, job, route[4]);
+    if (req.method === "GET" && route.length === 3)
+        return reply(res, 200, {
+            state: job.state,
+            received: job.received,
+            size: job.size,
+            ...(job.state === "failed" ? { error: job.error } : {}),
+            ...(job.state === "extracting" ? { progress: job.progress } : {}),
+            ...(job.state === "ready" ? { entries: job.entries } : {}),
+        });
+    if (req.method === "POST" && route.length === 4 && route[3] === "run") {
+        let body;
+        try {
+            const chunks = [];
+            let length = 0;
+            for await (const chunk of req.iterator({
+                destroyOnReturn: false,
+            })) {
+                length += chunk.length;
+                if (length > 4096) {
+                    res.setHeader("Connection", "close");
+                    req.resume();
+                    req.once("end", () => req.destroy());
+                    return extractError(res, 400, "input");
+                }
+                chunks.push(chunk);
+            }
+            body = JSON.parse(Buffer.concat(chunks).toString());
+        } catch {
+            if (entries.get(route[2]) !== job || job.deleted)
+                return extractError(res, 404, "not_found");
+            return extractError(res, 400, "input");
+        }
+        if (entries.get(route[2]) !== job || job.deleted)
+            return extractError(res, 404, "not_found");
+        if (
+            !body ||
+            typeof body !== "object" ||
+            Array.isArray(body) ||
+            (body.password !== undefined &&
+                (typeof body.password !== "string" ||
+                    body.password.length > 1024))
+        )
+            return extractError(res, 400, "input");
+        if (body.password && /[\r\n\0]/.test(body.password))
+            return extractError(
+                res,
+                400,
+                "password_chars",
+                "unsupported characters in the password",
+            );
+        if (job.received !== job.size || job.uploading)
+            return extractError(res, 409, "incomplete");
+        if (job.state !== "uploading")
+            return extractError(res, 409, "already_run");
+        if ([...entries.values()].some(activeJob))
+            return extractError(res, 429, "helper_busy");
+        job.state = "listing";
+        job.task = runJob(job, body.password, state);
+        return reply(res, 202, { state: "listing" });
+    }
+    if (req.method !== "PUT" || route.length !== 4 || route[3] !== "source")
+        return extractError(res, 404, "not_found");
+    if (job.state !== "uploading") return extractError(res, 409, "already_run");
+    const rawOffset = url.searchParams.get("offset");
+    const offset = Number(rawOffset);
+    if (
+        rawOffset === null ||
+        !/^\d+$/.test(rawOffset) ||
+        !Number.isSafeInteger(offset)
+    )
+        return extractError(res, 400, "offset");
+    if (job.uploading || offset > job.received)
+        return extractError(res, 409, "offset", "Unexpected offset", {
+            received: job.received,
+        });
+    if (Number(req.headers["content-length"]) > ARCHIVE_CHUNK) {
+        req.resume();
+        req.once("end", () => req.destroy());
+        return extractError(res, 413, "too_large");
+    }
+    job.uploading = true;
+    job.uploadStarted = deps.now();
+    let file;
+    let timedOut = false;
+    let idleTimer;
+    let finishUpload;
+    job.uploadDone = new Promise((resolve) => {
+        finishUpload = resolve;
+    });
+    const expire = () => {
+        timedOut = true;
+        if (!res.headersSent) extractError(res, 408, "timeout");
+        req.destroy();
+    };
+    const resetIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(expire, deps.putIdleMs);
+    };
+    job.cancelUpload = expire;
+    resetIdle();
+    const maxTimer = setTimeout(expire, deps.putMaxMs);
+    let length = 0;
+    let problem;
+    try {
+        if (offset === job.received)
+            file = await fs.promises.open(job.archivePath, "r+");
+        if (entries.get(route[2]) !== job || job.deleted)
+            throw new Error("deleted");
+        for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+            resetIdle();
+            if (entries.get(route[2]) !== job || job.deleted)
+                throw new Error("deleted");
+            length += chunk.length;
+            if (length > ARCHIVE_CHUNK || offset + length > job.size) {
+                problem = 413;
+                break;
+            }
+            if (offset < job.received && offset + length > job.received) {
+                problem = 409;
+                break;
+            }
+            if (file) {
+                let written = 0;
+                while (written < chunk.length) {
+                    if (entries.get(route[2]) !== job || job.deleted)
+                        throw new Error("deleted");
+                    const result = await file.write(
+                        chunk,
+                        written,
+                        chunk.length - written,
+                        offset + length - chunk.length + written,
+                    );
+                    written += result.bytesWritten;
+                }
+            }
+        }
+        if (job.deleted) throw new Error("deleted");
+        if (problem && file) await file.truncate(job.received);
+        if (!problem && file) job.received += length;
+    } catch (error) {
+        if (file && !job.deleted) await file.truncate(job.received);
+        if (!timedOut && !job.deleted) throw error;
+    } finally {
+        clearTimeout(idleTimer);
+        clearTimeout(maxTimer);
+        if (file) await file.close();
+        job.uploading = false;
+        delete job.cancelUpload;
+        finishUpload();
+    }
+    if (job.deleted) return extractError(res, 404, "not_found");
+    if (timedOut) return;
+    if (problem) {
+        req.resume();
+        req.once("end", () => req.destroy());
+        return extractError(
+            res,
+            problem,
+            problem === 413 ? "too_large" : "offset",
+            problem === 413 ? "too large" : "Unexpected offset",
+            problem === 409 ? { received: job.received } : {},
+        );
+    }
+    return reply(res, 200, { received: job.received });
+}
+
+export async function startHelper({ port = PORT, deps = {} } = {}) {
+    const state = {
+        activePort: port,
+        base: deps.jobBase || os.tmpdir(),
+        deps: {
+            now: deps.now || Date.now,
+            statfs: deps.statfs || fs.promises.statfs,
+            opendir: deps.opendir || fs.promises.opendir,
+            lstat: deps.lstat || fs.promises.lstat,
+            randomBytes: deps.randomBytes || crypto.randomBytes,
+            runExtractor: deps.runExtractor || runExtractor,
+            listTimeoutMs: deps.listTimeoutMs ?? 60000,
+            putIdleMs: deps.putIdleMs ?? 60000,
+            putMaxMs: deps.putMaxMs ?? 600000,
+            killExtractor: deps.killExtractor || killExtractor,
+        },
+        extractors: deps.extractors ?? (await findExtractors()),
+        jobs: new Map(),
+    };
+    const root = path.join(state.base, "cloudgram-helper-extract");
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        const dir = path.join(root, entry.name);
+        if (
+            entry.isDirectory() &&
+            !jobRoots.has(path.resolve(dir)) &&
+            state.deps.now() - fs.statSync(dir).mtimeMs > 10 * 60000
+        )
+            fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const sweepExtractJobs = () => {
+        const now = state.deps.now();
+        for (const [id, job] of state.jobs)
+            if (
+                job.uploading
+                    ? now - job.uploadStarted >= 15 * 60000
+                    : now - job.lastSeen >= EXTRACT_IDLE ||
+                      now - job.created >= STALE_MS
+            ) {
+                job.deleted = true;
+                state.jobs.delete(id);
+                if (job.uploading) {
+                    job.cancelUpload();
+                    void job.uploadDone.then(() => removeJobDir(job.root));
+                } else if (job.task || job.streams.size)
+                    void stopJob(job).then(() => removeJobDir(job.root));
+                else removeJobDir(job.root);
+            }
+    };
+    const server = http.createServer((req, res) =>
+        handle(req, res, state).catch((err) => {
+            if (!res.headersSent) {
+                if (
+                    new URL(req.url, "http://local").pathname.startsWith(
+                        "/extract",
+                    )
+                )
+                    extractError(res, 500, "internal");
+                else reply(res, 500, { error: String(err.message ?? err) });
+            } else res.destroy();
+        }),
+    );
+    server.requestTimeout = 0;
+    server.sweepExtractJobs = sweepExtractJobs;
+    const timer = setInterval(sweepExtractJobs, 60000);
+    timer.unref();
+    const cleanup = () => {
+        clearInterval(timer);
+        for (const job of state.jobs.values()) {
+            job.deleted = true;
+            job.controller?.abort(new Error("aborted"));
+            if (job.child) state.deps.killExtractor(job.child);
+            for (const { stream, res } of job.streams) {
+                stream.destroy();
+                res.destroy();
+            }
+            fs.rmSync(job.root, { recursive: true, force: true });
+            jobRoots.delete(path.resolve(job.root));
+        }
+        state.jobs.clear();
+    };
+    server.on("close", cleanup);
+    extractCleanups.add(cleanup);
+    server.once("close", () => extractCleanups.delete(cleanup));
+    server.cleanupExtractJobs = cleanup;
+    try {
+        await new Promise((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(port, "127.0.0.1", resolve);
+        });
+    } catch (error) {
+        cleanup();
+        extractCleanups.delete(cleanup);
+        throw error;
+    }
+    state.activePort = server.address().port;
+    return server;
+}
+
+if (process.env.CLOUDGRAM_HELPER_NO_START !== "1") {
+    startSessionSweep();
+    sweep();
+    const server = await startHelper();
     console.log(`CloudGram helper dang chay tai 127.0.0.1:${PORT}`);
     console.log(
         `ffmpeg: ${has(FFMPEG) ? "co" : "CHUA CAI"}, ffprobe: ${
@@ -583,10 +1785,12 @@ server.listen(PORT, "127.0.0.1", () => {
         }`,
     );
     console.log("Giu cua so nay mo trong luc tai len. Bam Ctrl+C de tat.");
-});
-const bye = () => {
-    rm(ROOT);
-    process.exit(0);
-};
-process.on("SIGINT", bye);
-process.on("SIGTERM", bye);
+    const bye = () => {
+        server.cleanupExtractJobs();
+        server.close();
+        rm(ROOT);
+        process.exit(0);
+    };
+    process.on("SIGINT", bye);
+    process.on("SIGTERM", bye);
+}

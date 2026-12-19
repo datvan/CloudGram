@@ -104,6 +104,11 @@ chưa đăng nhập là đúng).
 
 Đổi `.env` thì chạy lại lệnh trên là đủ — biến được đọc lúc build.
 
+## Helper giải nén
+
+Xem [helper giải nén](helper-extract.md) để cấu hình `VITE_SITE_HOST`, kiểm tra
+file helper sau deploy và xử lý rollback.
+
 ---
 
 ## Tài khoản và kho mã hoá
