@@ -13,24 +13,40 @@ dạng danh sách của các công cụ còn lại. Tar tích hợp sẵn của 
 đọc được 7z. Mật khẩu được gửi qua stdin của 7-Zip, không đưa vào đối số;
 CR, LF và NUL bị từ chối.
 
-1. Tải `cloudgram-helper.mjs` từ trang CloudGram và cài Node.js 20 trở lên.
-2. Cài 7-Zip, rồi chạy `node cloudgram-helper.mjs` trong cửa sổ dòng lệnh.
-3. Giữ cửa sổ mở trong khi giải nén; dùng Ctrl+C để dừng helper.
+Trên Windows, cài Node.js 20 trở lên và 7-Zip trước; bộ cài helper không cài
+Node.js hay 7-Zip. Mở PowerShell và chạy lệnh từ origin của trang CloudGram:
+
+```powershell
+irm https://cloudgram.example.com/helper/install-windows.ps1 | iex
+```
+
+Bộ cài đặt `cloudgram-helper.mjs` vào `%LOCALAPPDATA%\CloudGram\helper`, tạo
+shortcut Startup chạy ẩn mỗi lần đăng nhập Windows, khởi động helper ngay và
+báo có tìm thấy 7-Zip hay không. Chạy lại cùng lệnh để cập nhật. Để gỡ cài đặt,
+chạy `$env:CLOUDGRAM_UNINSTALL=1` trước rồi chạy lại cùng lệnh trên.
+
+Khi kiểm thử bộ cài, có thể đặt `CLOUDGRAM_INSTALL_DIR`,
+`CLOUDGRAM_STARTUP_DIR`, `CLOUDGRAM_SOURCE_FILE` và `CLOUDGRAM_NO_START` để
+chọn thư mục cài, thư mục Startup, file nguồn và không khởi động helper.
+
+Cách cũ: tải `cloudgram-helper.mjs` từ trang CloudGram, chạy
+`node cloudgram-helper.mjs` trong cửa sổ dòng lệnh và giữ cửa sổ mở khi giải
+nén; dùng Ctrl+C để dừng helper.
 
 Hộp thoại hiển thị các lỗi sau:
 
-| Mã                | Thông báo                                                                                                  |
-| ----------------- | ---------------------------------------------------------------------------------------------------------- |
-| `helper_missing`  | Chưa thấy CloudGram Helper trên máy này. Tải và chạy file cloudgram-helper.mjs (cần Node.js), rồi thử lại. |
-| `helper_outdated` | CloudGram Helper trên máy đã cũ. Tải lại cloudgram-helper.mjs bản mới và chạy lại.                         |
-| `no_extractor`    | Máy này chưa có 7-Zip. Cài 7-Zip rồi thử lại (WinRAR riêng chưa đủ).                                       |
-| `helper_busy`     | CloudGram Helper đang giải nén file khác. Thử lại sau ít phút.                                             |
-| `archive_unsafe`  | File nén chứa đường dẫn hoặc liên kết không an toàn nên không giải nén.                                    |
-| `corrupt`         | Không đọc được file nén này (hỏng hoặc không đúng định dạng).                                              |
-| `unsupported`     | Định dạng hoặc kiểu nén này chưa được hỗ trợ.                                                              |
-| `too_large`       | File nén quá lớn hoặc cần quá nhiều dung lượng trống trên máy.                                             |
-| `timeout`         | Giải nén quá lâu nên đã dừng.                                                                              |
-| `zip_password`    | Sai mật khẩu hoặc file nén cần mật khẩu.                                                                   |
+| Mã                | Thông báo                                                                                      |
+| ----------------- | ---------------------------------------------------------------------------------------------- |
+| `helper_missing`  | Chưa thấy CloudGram Helper chạy trên máy này. Cài một lần theo hướng dẫn bên dưới rồi thử lại. |
+| `helper_outdated` | CloudGram Helper trên máy đã cũ. Chạy lại lệnh cài bên dưới để cập nhật, rồi thử lại.          |
+| `no_extractor`    | Máy này chưa có 7-Zip. Cài 7-Zip rồi thử lại (WinRAR riêng chưa đủ).                           |
+| `helper_busy`     | CloudGram Helper đang giải nén file khác. Thử lại sau ít phút.                                 |
+| `archive_unsafe`  | File nén chứa đường dẫn hoặc liên kết không an toàn nên không giải nén.                        |
+| `corrupt`         | Không đọc được file nén này (hỏng hoặc không đúng định dạng).                                  |
+| `unsupported`     | Định dạng hoặc kiểu nén này chưa được hỗ trợ.                                                  |
+| `too_large`       | File nén quá lớn hoặc cần quá nhiều dung lượng trống trên máy.                                 |
+| `timeout`         | Giải nén quá lâu nên đã dừng.                                                                  |
+| `zip_password`    | Sai mật khẩu hoặc file nén cần mật khẩu.                                                       |
 
 ## Giao thức v1
 
@@ -103,7 +119,8 @@ làm sạch đường dẫn của chính 7-Zip, kiểm tra listing trước và 
 sau khi giải nén. Trên Windows, quyền riêng tư của thư mục tạm dựa vào ACL của
 user profile; một tiến trình cùng người dùng thay thế thư mục tổ tiên bằng
 junction không bị ngăn chặn. Reload trang có thể để lại job đến lần sweep TTL.
-Helper phải được người dùng khởi động và chỉ nghe trên `127.0.0.1`.
+Helper chỉ nghe trên `127.0.0.1`. Shortcut Startup làm helper chạy với quyền
+của người dùng tại mỗi lần đăng nhập.
 
 ## Trình duyệt và CSP
 
@@ -117,10 +134,13 @@ cần đổi CSP; xem [CSP](csp.md).
 
 Helper là file tĩnh trong `public/helper`, được Vite đưa vào `dist/helper`.
 Đặt `VITE_SITE_HOST=cloudgram.example.com` khi build để thay placeholder bằng
-origin HTTPS. Sau deploy, kiểm tra file đang phục vụ không còn placeholder:
+origin HTTPS. Kiểm tra `dist/helper/cloudgram-helper.mjs` và
+`dist/helper/install-windows.ps1` sau build, rồi kiểm tra các file đang phục vụ
+sau deploy không còn placeholder:
 
 ```bash
 curl -fsSL https://cloudgram.example.com/helper/cloudgram-helper.mjs | grep '__CLOUDGRAM_ORIGIN__'
+curl -fsSL https://cloudgram.example.com/helper/install-windows.ps1 | grep '__CLOUDGRAM_ORIGIN__'
 ```
 
 Không có dòng kết quả là đạt; `grep` khi đó trả mã 1. Rollback theo cách chụp
