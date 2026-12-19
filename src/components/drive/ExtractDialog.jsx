@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import PropTypes from "prop-types";
 import {
     Alert,
+    Box,
     Button,
     Checkbox,
     Dialog,
@@ -19,6 +20,7 @@ import { extractArchive } from "../../services/archive/extractArchive";
 import { isCleanExtraction } from "../../services/archive/isCleanExtraction";
 import {
     helperHelp,
+    installCommand,
     messageFor,
     progressText,
 } from "../../services/archive/extractMessages";
@@ -38,6 +40,7 @@ export default function ExtractDialog({
     const [running, setRunning] = useState(false);
     const [progress, setProgress] = useState(null);
     const [error, setError] = useState(null);
+    const [copied, setCopied] = useState(false);
     const [result, setResult] = useState(null);
     const [duplicate, setDuplicate] = useState(null);
     const username = accountName();
@@ -108,6 +111,12 @@ export default function ExtractDialog({
     }
 
     useEffect(() => () => controller.current?.abort(), []);
+
+    useEffect(() => {
+        if (!copied) return undefined;
+        const timer = setTimeout(() => setCopied(false), 2000);
+        return () => clearTimeout(timer);
+    }, [copied]);
 
     // a question, an error or the end result needs the user's eyes
     useEffect(() => {
@@ -240,7 +249,78 @@ export default function ExtractDialog({
                     {error && (
                         <Alert severity="error" sx={{ mt: 1 }}>
                             {messageFor(error, { kind })}
-                            {helperHelp(error.code) && (
+                            {helperHelp(error.code) &&
+                                error.code !== "no_extractor" && (
+                                    <Stack spacing={1} sx={{ mt: 1 }}>
+                                        <Typography variant="body2">
+                                            Mở PowerShell (menu Start, gõ
+                                            PowerShell), dán lệnh này rồi nhấn
+                                            Enter. Chỉ cần làm một lần: sau đó
+                                            helper tự chạy ngầm mỗi khi đăng
+                                            nhập Windows.
+                                        </Typography>
+                                        <Stack
+                                            direction="row"
+                                            spacing={1}
+                                            alignItems="center"
+                                        >
+                                            <Box
+                                                component="code"
+                                                sx={{
+                                                    fontFamily: "monospace",
+                                                    userSelect: "all",
+                                                    wordBreak: "break-all",
+                                                }}
+                                            >
+                                                {installCommand(
+                                                    window.location.origin,
+                                                )}
+                                            </Box>
+                                            <Button
+                                                size="small"
+                                                onClick={() => {
+                                                    if (
+                                                        navigator.clipboard
+                                                            ?.writeText
+                                                    ) {
+                                                        navigator.clipboard
+                                                            .writeText(
+                                                                installCommand(
+                                                                    window
+                                                                        .location
+                                                                        .origin,
+                                                                ),
+                                                            )
+                                                            .then(() =>
+                                                                setCopied(true),
+                                                            )
+                                                            .catch(() => {});
+                                                    }
+                                                }}
+                                            >
+                                                {copied
+                                                    ? "Đã chép"
+                                                    : "Sao chép"}
+                                            </Button>
+                                        </Stack>
+                                        <Typography variant="caption">
+                                            Cần Node.js 20 trở lên (nodejs.org).
+                                            Cách cũ: tải{" "}
+                                            <a
+                                                href="/helper/cloudgram-helper.mjs"
+                                                download
+                                            >
+                                                cloudgram-helper.mjs
+                                            </a>{" "}
+                                            rồi chạy{" "}
+                                            <code>
+                                                node cloudgram-helper.mjs
+                                            </code>{" "}
+                                            và giữ cửa sổ mở.
+                                        </Typography>
+                                    </Stack>
+                                )}
+                            {error.code === "no_extractor" && (
                                 <Typography variant="body2" sx={{ mt: 1 }}>
                                     <a
                                         href="/helper/cloudgram-helper.mjs"

@@ -25,6 +25,11 @@ export default defineConfig(({ mode }) => {
             "__CLOUDGRAM_ORIGIN__",
             host ? `https://${host}` : "__CLOUDGRAM_ORIGIN__",
         );
+    const installer = () =>
+        readFileSync("public/helper/install-windows.ps1", "utf8").replaceAll(
+            "__CLOUDGRAM_ORIGIN__",
+            host ? `https://${host}` : "__CLOUDGRAM_ORIGIN__",
+        );
     return {
         define: { __BUILD_ID__: JSON.stringify(buildId) },
         plugins: [
@@ -39,6 +44,16 @@ export default defineConfig(({ mode }) => {
                             res.end(helper());
                         },
                     );
+                    server.middlewares.use(
+                        "/helper/install-windows.ps1",
+                        (_req, res) => {
+                            res.setHeader(
+                                "Content-Type",
+                                "text/plain; charset=utf-8",
+                            );
+                            res.end(installer());
+                        },
+                    );
                 },
                 generateBundle() {
                     if (!host)
@@ -49,6 +64,11 @@ export default defineConfig(({ mode }) => {
                         type: "asset",
                         fileName: "helper/cloudgram-helper.mjs",
                         source: helper(),
+                    });
+                    this.emitFile({
+                        type: "asset",
+                        fileName: "helper/install-windows.ps1",
+                        source: installer(),
                     });
                 },
             },

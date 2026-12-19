@@ -12,9 +12,9 @@ const ERRORS = {
     archive_staging_unsupported:
         "Trình duyệt này chưa hỗ trợ vùng lưu tạm để giải nén.",
     helper_missing:
-        "Chưa thấy CloudGram Helper trên máy này. Tải và chạy file cloudgram-helper.mjs (cần Node.js), rồi thử lại.",
+        "Chưa thấy CloudGram Helper chạy trên máy này. Cài một lần theo hướng dẫn bên dưới rồi thử lại.",
     helper_outdated:
-        "CloudGram Helper trên máy đã cũ. Tải lại cloudgram-helper.mjs bản mới và chạy lại.",
+        "CloudGram Helper trên máy đã cũ. Chạy lại lệnh cài bên dưới để cập nhật, rồi thử lại.",
     no_extractor:
         "Máy này chưa có 7-Zip. Cài 7-Zip rồi thử lại (WinRAR riêng chưa đủ).",
     helper_busy:
@@ -87,6 +87,12 @@ export function progressText(progress, { kind } = {}) {
         default:
             return `Đang đọc danh mục ${archive}…`;
     }
+}
+
+export function installCommand(origin) {
+    return typeof origin === "string"
+        ? `irm ${origin.replace(/\/+$/, "")}/helper/install-windows.ps1 | iex`
+        : "";
 }
 
 export function helperHelp(code) {
