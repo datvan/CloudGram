@@ -17,44 +17,15 @@ import {
 } from "@mui/material";
 import { extractArchive } from "../../services/archive/extractArchive";
 import { isCleanExtraction } from "../../services/archive/isCleanExtraction";
+import {
+    helperHelp,
+    messageFor,
+    progressText,
+} from "../../services/archive/extractMessages";
+import { archiveKind } from "./fileTypes";
 import { accountName } from "../../services/account";
 import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
 import DuplicateDialog from "./DuplicateDialog";
-
-const ERRORS = {
-    zip_password: "Sai mật khẩu hoặc file ZIP cần mật khẩu.",
-    zip_crc: "File ZIP bị hỏng (sai mã kiểm tra).",
-    zip_invalid: "Không đọc được file ZIP này.",
-    zip_entries_limit: "File ZIP có quá nhiều mục để giải nén an toàn.",
-    zip_deadline: "Giải nén quá lâu nên đã dừng.",
-    archive_empty: "Không có mục nào giải nén được an toàn.",
-    archive_scope_changed: "Tài khoản đã thay đổi nên đã dừng giải nén.",
-    archive_staging_no_space: "Không đủ dung lượng trống trên máy để giải nén.",
-    archive_staging_unsupported:
-        "Trình duyệt này chưa hỗ trợ vùng lưu tạm để giải nén.",
-};
-
-const mb = (bytes) => `${Math.ceil(bytes / 1048576)} MB`;
-
-function message(error) {
-    const noSpace =
-        error?.message === "archive_staging_no_space" ||
-        error?.name === "QuotaExceededError";
-    if (noSpace && Number.isFinite(error?.neededBytes)) {
-        const free = Number.isFinite(error.freeBytes)
-            ? `, còn trống ${mb(error.freeBytes)}`
-            : "";
-        return `${ERRORS.archive_staging_no_space} (cần ${mb(
-            error.neededBytes,
-        )}${free})`;
-    }
-    if (noSpace) return ERRORS.archive_staging_no_space;
-    return (
-        ERRORS[error?.code] ??
-        ERRORS[error?.message] ??
-        "Giải nén không thành công."
-    );
-}
 
 export default function ExtractDialog({
     item,
@@ -70,6 +41,7 @@ export default function ExtractDialog({
     const [result, setResult] = useState(null);
     const [duplicate, setDuplicate] = useState(null);
     const username = accountName();
+    const kind = archiveKind(item);
     const [trashOriginal, setTrashOriginal] = useState(() =>
         readDeletePref(username, "extract"),
     );
@@ -120,7 +92,7 @@ export default function ExtractDialog({
         } catch (e) {
             if (abort.signal.aborted || e?.name === "AbortError") return;
             if (e?.code === "zip_password") setNeedPassword(true);
-            setError(message(e));
+            setError(e);
         } finally {
             // Settle any duplicate prompt abandoned by a parallel upload failure.
             abort.abort();
@@ -149,21 +121,18 @@ export default function ExtractDialog({
     }
 
     const fraction =
-        progress?.total > 0 ? (progress.index / progress.total) * 100 : null;
-    const status =
-        progress?.phase === "finalizing"
-            ? "Đang lưu trạng thái ZIP gốc; vui lòng chờ…"
-            : progress?.phase === "extract"
-            ? `Đang giải nén ${progress.index ?? 0}/${progress.total}${
-                  progress.name ? `: ${progress.name}` : ""
-              }`
-            : progress?.phase === "upload"
-            ? `Đã xử lý tải lên ${progress.index ?? 0}/${progress.total}${
-                  progress.name ? `: ${progress.name}` : ""
-              }`
-            : progress?.phase === "download"
-            ? "Đang tải ZIP về máy…"
-            : "Đang đọc danh mục ZIP…";
+        progress?.phase === "helper-send"
+            ? progress.total > 0
+                ? (progress.sent / progress.total) * 100
+                : null
+            : progress?.phase === "helper-extract"
+            ? progress.totalBytes > 0
+                ? (progress.extractedBytes / progress.totalBytes) * 100
+                : null
+            : progress?.total > 0
+            ? (progress.index / progress.total) * 100
+            : null;
+    const status = progressText(progress, { kind });
 
     return (
         <>
@@ -178,7 +147,8 @@ export default function ExtractDialog({
                     {!running && !result && (
                         <Typography variant="body2" sx={{ mb: 1 }}>
                             Các file bên trong sẽ được giải nén và tải lên thành
-                            một thư mục mới nằm cạnh file ZIP này.
+                            một thư mục mới nằm cạnh{" "}
+                            {kind === "zip" ? "file ZIP" : "file nén"} này.
                         </Typography>
                     )}
                     {!running && !result && (
@@ -196,7 +166,7 @@ export default function ExtractDialog({
                                     }}
                                 />
                             }
-                            label="Chuyển ZIP gốc vào thùng rác sau khi giải nén thành công"
+                            label="Chuyển file nén gốc vào thùng rác sau khi giải nén thành công"
                         />
                     )}
                     {needPassword && !running && !result && (
@@ -204,7 +174,11 @@ export default function ExtractDialog({
                             autoFocus
                             fullWidth
                             type="password"
-                            label="Mật khẩu ZIP"
+                            label={
+                                kind === "zip"
+                                    ? "Mật khẩu ZIP"
+                                    : "Mật khẩu file nén"
+                            }
                             value={password}
                             onChange={(e) => setPassword(e.target.value)}
                             onKeyDown={(e) => {
@@ -236,9 +210,13 @@ export default function ExtractDialog({
                                 4 file tải lên cùng lúc; file trùng được bỏ qua
                                 sẽ không tải lại. Bấm Thu nhỏ để tiếp tục dùng
                                 trang.
-                                {trashOriginal
-                                    ? " ZIP gốc chỉ vào thùng rác khi hoàn tất an toàn."
-                                    : " File ZIP gốc được giữ nguyên."}
+                                {kind === "zip"
+                                    ? trashOriginal
+                                        ? " ZIP gốc chỉ vào thùng rác khi hoàn tất an toàn."
+                                        : " File ZIP gốc được giữ nguyên."
+                                    : trashOriginal
+                                    ? " File nén gốc chỉ vào thùng rác khi hoàn tất an toàn."
+                                    : " File nén gốc được giữ nguyên."}
                             </Typography>
                         </>
                     )}
@@ -261,7 +239,31 @@ export default function ExtractDialog({
                     )}
                     {error && (
                         <Alert severity="error" sx={{ mt: 1 }}>
-                            {error}
+                            {messageFor(error, { kind })}
+                            {helperHelp(error.code) && (
+                                <Typography variant="body2" sx={{ mt: 1 }}>
+                                    <a
+                                        href="/helper/cloudgram-helper.mjs"
+                                        download
+                                    >
+                                        cloudgram-helper.mjs
+                                    </a>
+                                    <br />
+                                    Chạy: <code>node cloudgram-helper.mjs</code>
+                                    {error.code === "no_extractor" && (
+                                        <>
+                                            <br />
+                                            <a
+                                                href="https://www.7-zip.org/"
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                            >
+                                                Tải 7-Zip
+                                            </a>
+                                        </>
+                                    )}
+                                </Typography>
+                            )}
                         </Alert>
                     )}
                     {result && (
@@ -288,13 +290,21 @@ export default function ExtractDialog({
                             {result.cleanupError &&
                                 " Chưa dọn hết file tạm; sẽ thử lại khi mở lại."}
                             {result.sourceTrashed
-                                ? " Đã chuyển ZIP gốc vào thùng rác."
+                                ? kind === "zip"
+                                    ? " Đã chuyển ZIP gốc vào thùng rác."
+                                    : " Đã chuyển file nén gốc vào thùng rác."
                                 : result.sourceTrashUncertain ||
                                   result.sourceTrashRollbackError
-                                ? " Chưa xác nhận được trạng thái ZIP gốc; hãy kiểm tra thùng rác khi đăng nhập lại."
-                                : " ZIP gốc được giữ lại."}
+                                ? kind === "zip"
+                                    ? " Chưa xác nhận được trạng thái ZIP gốc; hãy kiểm tra thùng rác khi đăng nhập lại."
+                                    : " Chưa xác nhận được trạng thái file nén gốc; hãy kiểm tra thùng rác khi đăng nhập lại."
+                                : kind === "zip"
+                                ? " ZIP gốc được giữ lại."
+                                : " File nén gốc được giữ lại."}
                             {result.sourceTrashError &&
-                                " Không thể chuyển ZIP gốc vào thùng rác an toàn."}
+                                (kind === "zip"
+                                    ? " Không thể chuyển ZIP gốc vào thùng rác an toàn."
+                                    : " Không thể chuyển file nén gốc vào thùng rác an toàn.")}
                         </Alert>
                     )}
                 </DialogContent>

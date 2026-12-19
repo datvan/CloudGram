@@ -167,6 +167,21 @@ export function previewKind(record) {
     return null;
 }
 
+export function archiveKind(item) {
+    if (
+        item?.type !== "file" ||
+        item.file_id == null ||
+        item.trashedAt ||
+        /\.part\d+\.rar$/i.test(item.name)
+    )
+        return null;
+    return /\.(zip|rar|7z)$/i.exec(item.name)?.[1].toLowerCase() ?? null;
+}
+
+export function isArchiveFile(item) {
+    return archiveKind(item) !== null;
+}
+
 export function isZipFile(item) {
     return (
         item?.type === "file" &&

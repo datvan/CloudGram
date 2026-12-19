@@ -30,7 +30,7 @@ import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
 import { EXTERNAL_PLAYER, FILE_ENCRYPTION } from "../../config/features";
 import { isEncrypted } from "../../services/fileCrypto";
 import { canRepair } from "../../services/convert";
-import { isZipFile, kindOf, previewKind } from "./fileTypes";
+import { isArchiveFile, kindOf, previewKind } from "./fileTypes";
 import { canPreviewTrashed } from "../../utils/canPreviewTrashed";
 
 function Item({ icon, label, hint, onClick, disabled }) {
@@ -155,11 +155,11 @@ export default function ItemMenu({
                               onClick={act("download")}
                           />
                       ),
-                      single && isZipFile(single) && (
+                      single && isArchiveFile(single) && (
                           <Item
                               key="extract"
                               icon={icon(FolderZipOutlinedIcon)}
-                              label="Giải nén ZIP"
+                              label="Giải nén"
                               onClick={act("extract")}
                           />
                       ),

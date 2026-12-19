@@ -89,7 +89,7 @@ import DuplicateDialog from "../../components/drive/DuplicateDialog";
 import ExtractDialog from "../../components/drive/ExtractDialog";
 import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
 import DuplicateScanDialog from "../../components/drive/DuplicateScanDialog";
-import { isZipFile } from "../../components/drive/fileTypes";
+import { isArchiveFile } from "../../components/drive/fileTypes";
 import {
     checkDuplicates,
     prepareDuplicateEntries,
@@ -654,7 +654,7 @@ export default function DriveApp({ mode, onToggleMode }) {
                 downloadMany(targets);
                 break;
             case "extract":
-                if (single && isZipFile(single)) setExtracting(single);
+                if (single && isArchiveFile(single)) setExtracting(single);
                 break;
             case "repair": {
                 const repairIds = targets
@@ -2027,9 +2027,9 @@ export default function DriveApp({ mode, onToggleMode }) {
                                             onClick={() => act("download")}
                                         />
                                         {selectedItems.length === 1 &&
-                                            isZipFile(selectedItems[0]) && (
+                                            isArchiveFile(selectedItems[0]) && (
                                                 <ToolbarButton
-                                                    title="Giải nén ZIP"
+                                                    title="Giải nén"
                                                     icon={
                                                         <FolderZipOutlinedIcon fontSize="small" />
                                                     }
