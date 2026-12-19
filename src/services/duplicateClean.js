@@ -1,3 +1,24 @@
+export function samePlan(a, b) {
+    if (a.length !== b.length) return false;
+    const ids = new Set(a);
+    return (
+        ids.size === a.length &&
+        new Set(b).size === b.length &&
+        b.every((id) => ids.has(id))
+    );
+}
+
+export function isCleanable(result, context, runId) {
+    return Boolean(
+        result &&
+            result.runId === runId &&
+            result.scanContext === context &&
+            result.status === "complete" &&
+            result.unscanned === 0 &&
+            result.isCurrent(),
+    );
+}
+
 // Select only independently trashable records from a current, completed scan.
 export function chooseKeepers(result, records, now = Date.now()) {
     const plan = { groups: [], ids: [], bytes: 0, skipped: 0 };

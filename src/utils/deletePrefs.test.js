@@ -27,7 +27,10 @@ test("delete preferences default on and remember each account and option", () =>
         assert.equal(readDeletePref("bob", "upload"), true);
         writeDeletePref("alice", "extract", true);
         assert.equal(readDeletePref("alice", "extract"), true);
-        values.set([...values.keys()][0], "{");
+        values.set(
+            `cloudgram:delete-pref:${JSON.stringify(["alice", "extract"])}`,
+            "{",
+        );
         assert.equal(readDeletePref("alice", "extract"), true);
     } finally {
         if (original)

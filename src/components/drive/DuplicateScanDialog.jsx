@@ -21,7 +21,11 @@ import {
 } from "@mui/material";
 import { getSnapshot, useDrive } from "../../services/drive";
 import { scanLibraryDuplicates } from "../../services/duplicateScan";
-import { chooseKeepers } from "../../services/duplicateClean";
+import {
+    chooseKeepers,
+    isCleanable,
+    samePlan,
+} from "../../services/duplicateClean";
 import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
 import { pathTo } from "../../utils/tree";
 
@@ -53,7 +57,9 @@ export default function DuplicateScanDialog({
     const [result, setResult] = useState(null);
     const [failure, setFailure] = useState(null);
     const controller = useRef(null);
-    const [attempt, setAttempt] = useState(0);
+    const [attempt, setAttempt] = useState(null);
+    const sequence = useRef(0);
+    const activeRun = useRef(null);
     const [scope, setScope] = useState("folder");
     const [recursive, setRecursive] = useState(false);
     const [minimized, setMinimized] = useState(false);
@@ -61,35 +67,46 @@ export default function DuplicateScanDialog({
         readDeletePref(username, "duplicate-auto", false),
     );
     const autoRef = useRef(auto);
-    const accountRef = useRef(username);
-    accountRef.current = username;
+    const context = JSON.stringify([username, scope, folderId, recursive]);
+    const contextRef = useRef(context);
+    if (contextRef.current !== context) {
+        contextRef.current = context;
+        activeRun.current = null;
+        controller.current?.abort();
+    }
     const trashRef = useRef(onTrashDuplicates);
     trashRef.current = onTrashDuplicates;
     const [confirmation, setConfirmation] = useState(null);
     const [summary, setSummary] = useState(null);
     const [cleanError, setCleanError] = useState(null);
 
-    const clean = (value) => {
+    const clean = (value, displayed = null) => {
         if (
-            !value ||
-            value.scanUsername !== accountRef.current ||
-            controller.current?.signal.aborted
+            controller.current?.signal.aborted ||
+            !isCleanable(value, contextRef.current, activeRun.current)
         )
             return;
+        if (displayed && displayed.runId !== activeRun.current) return;
         const plan = chooseKeepers(value, getSnapshot().records);
+        if (displayed && !samePlan(displayed.ids, plan.ids)) {
+            setConfirmation({ ...plan, runId: value.runId, changed: true });
+            return;
+        }
+        const ids = displayed ? displayed.ids : plan.ids;
+        setConfirmation(null);
         const text = `Đã chuyển ${
-            plan.ids.length
-        } file trùng vào thùng rác (giải phóng ${plan.bytes.toLocaleString()} byte)${
+            ids.length
+        } file trùng vào thùng rác (${plan.bytes.toLocaleString()} byte)${
             plan.skipped ? `, bỏ qua ${plan.skipped} nhóm` : ""
         }`;
-        if (!plan.ids.length) {
+        if (!ids.length) {
             setSummary({ text });
             return;
         }
         try {
-            const undo = trashRef.current(plan.ids, text);
+            const undo = trashRef.current(ids, text);
             const records = getSnapshot().records;
-            const removed = new Set(plan.ids);
+            const removed = new Set(ids);
             setResult({
                 ...value,
                 groups: value.groups
@@ -115,16 +132,27 @@ export default function DuplicateScanDialog({
         const preference = readDeletePref(username, "duplicate-auto", false);
         autoRef.current = preference;
         setAuto(preference);
-        setConfirmation(null);
-        setResult(null);
-        setSummary(null);
-        setCleanError(null);
     }, [username]);
     useEffect(() => {
-        if (attempt === 0) return undefined;
+        if (activeRun.current !== null) return;
+        setConfirmation(null);
+        setResult((previous) =>
+            previous || sequence.current
+                ? { status: "stale", isCurrent: () => false }
+                : null,
+        );
+        setFailure(null);
+        setSummary(null);
+        setCleanError(null);
+    }, [context]);
+    useEffect(() => {
+        if (!attempt) return undefined;
+        const { id, scanContext, scanFolderId, scanRecursive, scanRun } =
+            attempt;
         const abort = new AbortController();
         controller.current = abort;
         let mounted = true;
+        setConfirmation(null);
         setProgress(null);
         setResult(null);
         setFailure(null);
@@ -132,38 +160,69 @@ export default function DuplicateScanDialog({
         setCleanError(null);
         Promise.resolve()
             .then(() =>
-                run({
+                scanRun({
                     signal: abort.signal,
-                    folderId: scope === "folder" ? folderId : undefined,
-                    recursive,
+                    folderId: scanFolderId,
+                    recursive: scanRecursive,
                     onProgress: (value) => mounted && setProgress(value),
                 }),
             )
             .then((value) => {
-                if (!mounted || accountRef.current !== username) return;
+                if (
+                    !mounted ||
+                    activeRun.current !== id ||
+                    contextRef.current !== scanContext
+                )
+                    return;
                 const published = {
                     ...value,
                     status: abort.signal.aborted ? "cancelled" : value.status,
-                    scanUsername: username,
+                    runId: id,
+                    scanContext,
                 };
+                setConfirmation(null);
                 setResult(published);
                 if (
                     autoRef.current &&
-                    published.status === "complete" &&
-                    published.isCurrent()
+                    isCleanable(
+                        published,
+                        contextRef.current,
+                        activeRun.current,
+                    )
                 )
                     cleanRef.current(published);
             })
-            .catch((error) => mounted && setFailure(error));
+            .catch((error) => {
+                if (mounted && activeRun.current === id) {
+                    setConfirmation(null);
+                    setFailure(error);
+                }
+            });
         return () => {
             mounted = false;
             abort.abort();
         };
-    }, [attempt, run, folderId, scope, recursive, username]);
+    }, [attempt]);
     const current =
-        !result || (result.scanUsername === username && result.isCurrent());
+        !result ||
+        (result.runId === activeRun.current &&
+            result.scanContext === context &&
+            result.isCurrent());
     const groups = current ? result?.groups ?? [] : [];
-    const running = attempt > 0 && !result && !failure;
+    const running =
+        activeRun.current !== null && Boolean(attempt) && !result && !failure;
+    const start = () => {
+        const id = ++sequence.current;
+        activeRun.current = id;
+        setConfirmation(null);
+        setAttempt({
+            id,
+            scanContext: context,
+            scanFolderId: scope === "folder" ? folderId : undefined,
+            scanRecursive: recursive,
+            scanRun: run,
+        });
+    };
     const byId = confirmation
         ? new Map(getSnapshot().records.map((record) => [record.id, record]))
         : null;
@@ -278,7 +337,7 @@ export default function DuplicateScanDialog({
                         disabled={running}
                         onChange={(event) => {
                             setScope(event.target.value);
-                            setAttempt(0);
+                            setAttempt(null);
                             setResult(null);
                             setFailure(null);
                         }}
@@ -296,7 +355,7 @@ export default function DuplicateScanDialog({
                                     disabled={running}
                                     onChange={(event) => {
                                         setRecursive(event.target.checked);
-                                        setAttempt(0);
+                                        setAttempt(null);
                                         setResult(null);
                                         setFailure(null);
                                     }}
@@ -420,9 +479,10 @@ export default function DuplicateScanDialog({
                                             if (result.isCurrent())
                                                 onOpen(record);
                                             else
-                                                setAttempt(
-                                                    (value) => value + 1,
-                                                );
+                                                setResult({
+                                                    status: "stale",
+                                                    isCurrent: () => false,
+                                                });
                                         }}
                                     >
                                         <ListItemText
@@ -457,12 +517,13 @@ export default function DuplicateScanDialog({
                     groups.length > 0 && (
                         <Button
                             onClick={() =>
-                                setConfirmation(
-                                    chooseKeepers(
+                                setConfirmation({
+                                    ...chooseKeepers(
                                         result,
                                         getSnapshot().records,
                                     ),
-                                )
+                                    runId: result.runId,
+                                })
                             }
                         >
                             Dọn file trùng
@@ -476,7 +537,7 @@ export default function DuplicateScanDialog({
                         Dừng quét
                     </Button>
                 ) : (
-                    <Button onClick={() => setAttempt((value) => value + 1)}>
+                    <Button onClick={start}>
                         {attempt ? "Quét lại" : "Bắt đầu quét"}
                     </Button>
                 )}
@@ -494,13 +555,19 @@ export default function DuplicateScanDialog({
                         <>
                             <Typography>
                                 {confirmation.groups.length} nhóm,{" "}
-                                {confirmation.ids.length} file, giải phóng{" "}
-                                {confirmation.bytes.toLocaleString()} byte
+                                {confirmation.ids.length} file. Dung lượng bản
+                                trùng: {confirmation.bytes.toLocaleString()}{" "}
+                                byte (chỉ giải phóng khi xoá hẳn khỏi thùng rác)
                                 {confirmation.skipped
                                     ? `, bỏ qua ${confirmation.skipped} nhóm`
                                     : ""}
                                 .
                             </Typography>
+                            {confirmation.changed && (
+                                <Alert severity="warning">
+                                    Danh sách đã thay đổi, hãy kiểm tra lại
+                                </Alert>
+                            )}
                             {confirmation.groups.map((group, index) => {
                                 const describe = (record) =>
                                     `${
@@ -539,8 +606,7 @@ export default function DuplicateScanDialog({
                     <Button onClick={() => setConfirmation(null)}>Huỷ</Button>
                     <Button
                         onClick={() => {
-                            setConfirmation(null);
-                            clean(result);
+                            clean(result, confirmation);
                         }}
                     >
                         Chuyển vào thùng rác

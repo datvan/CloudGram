@@ -1,6 +1,32 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chooseKeepers } from "./duplicateClean.js";
+import { chooseKeepers, isCleanable, samePlan } from "./duplicateClean.js";
+
+test("plans match only when their target sets match", () => {
+    assert.equal(samePlan(["a", "b"], ["b", "a"]), true);
+    assert.equal(samePlan(["a", "b"], ["a", "c"]), false);
+    assert.equal(samePlan(["a", "a"], ["a", "b"]), false);
+    assert.equal(samePlan(["a"], []), false);
+});
+
+test("cleanup requires the completed current scan run and context", () => {
+    const result = { ...scan([]), runId: 1, scanContext: "alice:folder" };
+    assert.equal(isCleanable(result, "alice:folder", 1), true);
+    assert.equal(isCleanable(result, "bob:folder", 1), false);
+    assert.equal(isCleanable(result, "alice:folder", 2), false);
+    assert.equal(
+        isCleanable({ ...result, unscanned: 1 }, "alice:folder", 1),
+        false,
+    );
+    assert.equal(
+        isCleanable({ ...result, isCurrent: () => false }, "alice:folder", 1),
+        false,
+    );
+    assert.equal(
+        isCleanable({ ...result, status: "cancelled" }, "alice:folder", 1),
+        false,
+    );
+});
 
 const hash = "a".repeat(64);
 const file = (id, extra = {}) => ({
@@ -22,6 +48,16 @@ const scan = (records, extra = {}) => ({
 });
 const select = (records, extra = {}, tree = records) =>
     chooseKeepers(scan(records, extra), tree, 100);
+
+test("share expiry changes the confirmed target set", () => {
+    const records = [file("a"), file("b", { share: { expiresAt: 101 } })];
+    const result = scan(records);
+    const displayed = chooseKeepers(result, records, 100);
+    const refreshed = chooseKeepers(result, records, 101);
+    assert.deepEqual(displayed.ids, ["a"]);
+    assert.deepEqual(refreshed.ids, ["b"]);
+    assert.equal(samePlan(displayed.ids, refreshed.ids), false);
+});
 
 test("one group keeps one copy and counts space", () => {
     const plan = select([file("a"), file("b"), file("c")]);

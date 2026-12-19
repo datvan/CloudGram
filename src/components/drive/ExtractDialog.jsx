@@ -67,6 +67,9 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
     const [trashOriginal, setTrashOriginal] = useState(() =>
         readDeletePref(username, "extract"),
     );
+    useEffect(() => {
+        setTrashOriginal(readDeletePref(username, "extract"));
+    }, [username]);
     // shrunk to a small corner card so the screen stays usable
     const [minimized, setMinimized] = useState(false);
     const controller = useRef(null);
