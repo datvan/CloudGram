@@ -370,13 +370,22 @@ function reply(res, code, body) {
     res.end(JSON.stringify(body));
 }
 
-async function handle(req, res) {
+async function handle(req, res, state) {
     const origin = req.headers.origin;
     const host = req.headers.host;
+    const isExtract =
+        new URL(req.url, "http://local").pathname.split("/")[1] === "extract";
+    const deny = (code) =>
+        isExtract
+            ? extractError(res, 403, code)
+            : reply(res, 403, { error: code });
     // Host: stops DNS rebinding; Origin: only the CloudGram page, not any
     // other website open in the browser
-    if (host !== `127.0.0.1:${PORT}` && host !== `localhost:${PORT}`)
-        return reply(res, 403, { error: "host" });
+    if (
+        host !== `127.0.0.1:${state.activePort}` &&
+        host !== `localhost:${state.activePort}`
+    )
+        return deny("host");
     const url = new URL(req.url, "http://local");
     const route = url.pathname.split("/").filter(Boolean);
 
@@ -389,11 +398,18 @@ async function handle(req, res) {
         return play(req, res, session);
     }
 
-    if (!ORIGINS.has(origin)) return reply(res, 403, { error: "origin" });
+    if (!ORIGINS.has(origin)) return deny("origin");
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-CloudGram");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE");
+    res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, X-CloudGram, X-Job-Token, Range",
+    );
+    res.setHeader(
+        "Access-Control-Expose-Headers",
+        "Content-Length, Content-Range, Accept-Ranges",
+    );
     // Chrome asks before a public page may reach a local program
     res.setHeader("Access-Control-Allow-Private-Network", "true");
     res.setHeader("Access-Control-Max-Age", "600");
@@ -401,8 +417,9 @@ async function handle(req, res) {
         res.writeHead(204);
         return res.end();
     }
-    if (req.headers["x-cloudgram"] !== "1")
-        return reply(res, 403, { error: "header" });
+    if (req.headers["x-cloudgram"] !== "1") return deny("header");
+
+    if (isExtract) return handleExtract(req, res, url, route, state);
 
     if (req.method === "GET" && url.pathname === "/status")
         return reply(res, 200, {
@@ -566,36 +583,6 @@ async function handle(req, res) {
     return reply(res, 404, { error: "not found" });
 }
 
-const server = http.createServer((req, res) =>
-    handle(req, res).catch((err) => {
-        if (!res.headersSent)
-            reply(res, 500, { error: String(err.message ?? err) });
-        else res.destroy();
-    }),
-);
-// a file of several GB takes longer than Node's default 5 minutes to arrive
-server.requestTimeout = 0;
-
-if (process.env.CLOUDGRAM_HELPER_NO_START !== "1") {
-    startSessionSweep();
-    sweep();
-    server.listen(PORT, "127.0.0.1", () => {
-        console.log(`CloudGram helper dang chay tai 127.0.0.1:${PORT}`);
-        console.log(
-            `ffmpeg: ${has(FFMPEG) ? "co" : "CHUA CAI"}, ffprobe: ${
-                has(FFPROBE) ? "co" : "CHUA CAI"
-            }`,
-        );
-        console.log("Giu cua so nay mo trong luc tai len. Bam Ctrl+C de tat.");
-    });
-    const bye = () => {
-        rm(ROOT);
-        process.exit(0);
-    };
-    process.on("SIGINT", bye);
-    process.on("SIGTERM", bye);
-}
-
 // Archive tools are discovered only from these fixed locations and PATH names.
 export async function findExtractors(env = process.env, deps = {}) {
     const execute = deps.execFile || execFile;
@@ -674,13 +661,20 @@ export async function findExtractors(env = process.env, deps = {}) {
             path: candidate.executable,
             version,
             formats,
+            canList: candidate.id === "7z",
         });
     }
     return found;
 }
 
 export function pickExtractor(extractors, format) {
-    return extractors.find((item) => item.formats.includes(format)) || null;
+    return (
+        (["7z", "rar"].includes(format) &&
+            extractors.find(
+                (item) => item.canList && item.formats.includes(format),
+            )) ||
+        null
+    );
 }
 
 export function parseListing(text) {
@@ -1017,4 +1011,293 @@ export function removeJobDir(root) {
         throw new Error("Not an extractor job directory");
     fs.rmSync(resolved, { recursive: true, force: true });
     jobRoots.delete(resolved);
+}
+
+const ARCHIVE_CHUNK = 8 * 1024 ** 2;
+const MAX_ARCHIVE = 8 * 1024 ** 3;
+const EXTRACT_IDLE = 30 * 60000;
+
+function extractError(
+    res,
+    status,
+    code,
+    message = code.replaceAll("_", " "),
+    extra = {},
+) {
+    return reply(res, status, { error: { code, message }, ...extra });
+}
+
+async function handleExtract(req, res, url, route, state) {
+    const { jobs: entries, deps, extractors } = state;
+    if (req.method === "GET" && url.pathname === "/extract/capabilities")
+        return reply(res, 200, {
+            protocol: 1,
+            formats: {
+                "7z": Boolean(pickExtractor(extractors, "7z")),
+                rar: Boolean(pickExtractor(extractors, "rar")),
+            },
+            extractors: extractors.map(({ id, version, formats, canList }) => ({
+                id,
+                version,
+                formats,
+                canList,
+            })),
+            limits: {
+                maxEntries: 5000,
+                maxTotalBytes: 4 * 1024 ** 3,
+                maxArchiveBytes: MAX_ARCHIVE,
+                chunkSize: ARCHIVE_CHUNK,
+            },
+            busy: false,
+        });
+    if (req.method === "POST" && url.pathname === "/extract/jobs") {
+        let body;
+        try {
+            const chunks = [];
+            let length = 0;
+            for await (const chunk of req.iterator({
+                destroyOnReturn: false,
+            })) {
+                length += chunk.length;
+                if (length > 4096) {
+                    res.setHeader("Connection", "close");
+                    req.resume();
+                    req.once("end", () => req.destroy());
+                    return extractError(res, 400, "input");
+                }
+                chunks.push(chunk);
+            }
+            body = JSON.parse(Buffer.concat(chunks).toString());
+        } catch {
+            return extractError(res, 400, "input");
+        }
+        if (
+            !body ||
+            typeof body.name !== "string" ||
+            body.name.length > 255 ||
+            !Number.isSafeInteger(body.size) ||
+            body.size <= 0 ||
+            !["7z", "rar"].includes(body.format)
+        )
+            return extractError(res, 400, "input");
+        if (!pickExtractor(extractors, body.format))
+            return extractError(
+                res,
+                422,
+                "no_extractor",
+                "Install 7-Zip; WinRAR/UnRAR alone is not enough yet",
+            );
+        if (body.size > MAX_ARCHIVE) return extractError(res, 413, "too_large");
+        if (entries.size >= 3) return extractError(res, 429, "helper_busy");
+        fs.mkdirSync(state.base, { recursive: true });
+        const disk = await deps.statfs(state.base);
+        if (
+            Number(disk.bavail) * Number(disk.bsize) <
+            2 * body.size + 1024 ** 3
+        )
+            return extractError(res, 413, "too_large");
+        // Disk checks may overlap, so reserve the slot only after rechecking.
+        if (entries.size >= 3) return extractError(res, 429, "helper_busy");
+        const jobId = deps.randomBytes(16).toString("hex");
+        const token = deps.randomBytes(32).toString("hex");
+        const created = deps.now();
+        const job = {
+            ...makeJobDir(state.base),
+            token: Buffer.from(token),
+            size: body.size,
+            received: 0,
+            created,
+            lastSeen: created,
+            uploading: false,
+        };
+        fs.closeSync(fs.openSync(job.archivePath, "w"));
+        entries.set(jobId, job);
+        return reply(res, 201, {
+            jobId,
+            token,
+            chunkSize: ARCHIVE_CHUNK,
+            expiresAt: created + EXTRACT_IDLE,
+        });
+    }
+    if (route[1] !== "jobs" || !route[2] || route.length > 4)
+        return extractError(res, 404, "not_found");
+    const job = entries.get(route[2]);
+    if (!job) return extractError(res, 404, "not_found");
+    const token = Buffer.from(req.headers["x-job-token"] || "");
+    if (
+        token.length !== job.token.length ||
+        !crypto.timingSafeEqual(token, job.token)
+    )
+        return extractError(res, 403, "token");
+    job.lastSeen = deps.now();
+    if (req.method === "DELETE" && route.length === 3) {
+        if (job.uploading) return extractError(res, 409, "busy");
+        entries.delete(route[2]);
+        removeJobDir(job.root);
+        res.writeHead(204);
+        return res.end();
+    }
+    if (req.method !== "PUT" || route.length !== 4 || route[3] !== "source")
+        return extractError(res, 404, "not_found");
+    const rawOffset = url.searchParams.get("offset");
+    const offset = Number(rawOffset);
+    if (
+        rawOffset === null ||
+        !/^\d+$/.test(rawOffset) ||
+        !Number.isSafeInteger(offset)
+    )
+        return extractError(res, 400, "offset");
+    if (job.uploading || offset > job.received)
+        return extractError(res, 409, "offset", "Unexpected offset", {
+            received: job.received,
+        });
+    if (Number(req.headers["content-length"]) > ARCHIVE_CHUNK) {
+        req.resume();
+        req.once("end", () => req.destroy());
+        return extractError(res, 413, "too_large");
+    }
+    job.uploading = true;
+    let file;
+    let length = 0;
+    let problem;
+    try {
+        if (offset === job.received)
+            file = await fs.promises.open(job.archivePath, "r+");
+        for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+            length += chunk.length;
+            if (length > ARCHIVE_CHUNK || offset + length > job.size) {
+                problem = 413;
+                break;
+            }
+            if (offset < job.received && offset + length > job.received) {
+                problem = 409;
+                break;
+            }
+            if (file) {
+                let written = 0;
+                while (written < chunk.length) {
+                    const result = await file.write(
+                        chunk,
+                        written,
+                        chunk.length - written,
+                        offset + length - chunk.length + written,
+                    );
+                    written += result.bytesWritten;
+                }
+            }
+        }
+        if (problem && file) await file.truncate(job.received);
+        if (!problem && file) job.received += length;
+    } catch (error) {
+        if (file) await file.truncate(job.received);
+        throw error;
+    } finally {
+        if (file) await file.close();
+        job.uploading = false;
+    }
+    if (problem) {
+        req.resume();
+        req.once("end", () => req.destroy());
+        return extractError(
+            res,
+            problem,
+            problem === 413 ? "too_large" : "offset",
+            problem === 413 ? "too large" : "Unexpected offset",
+            problem === 409 ? { received: job.received } : {},
+        );
+    }
+    return reply(res, 200, { received: job.received });
+}
+
+export async function startHelper({ port = PORT, deps = {} } = {}) {
+    const state = {
+        activePort: port,
+        base: deps.jobBase || os.tmpdir(),
+        deps: {
+            now: deps.now || Date.now,
+            statfs: deps.statfs || fs.promises.statfs,
+            randomBytes: deps.randomBytes || crypto.randomBytes,
+        },
+        extractors: deps.extractors ?? (await findExtractors()),
+        jobs: new Map(),
+    };
+    const root = path.join(state.base, "cloudgram-helper-extract");
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        const dir = path.join(root, entry.name);
+        if (
+            entry.isDirectory() &&
+            !jobRoots.has(path.resolve(dir)) &&
+            state.deps.now() - fs.statSync(dir).mtimeMs > STALE_MS
+        )
+            fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const sweepExtractJobs = () => {
+        const now = state.deps.now();
+        for (const [id, job] of state.jobs)
+            if (
+                !job.uploading &&
+                (now - job.lastSeen >= EXTRACT_IDLE ||
+                    now - job.created >= STALE_MS)
+            ) {
+                state.jobs.delete(id);
+                removeJobDir(job.root);
+            }
+    };
+    const server = http.createServer((req, res) =>
+        handle(req, res, state).catch((err) => {
+            if (!res.headersSent) {
+                if (
+                    new URL(req.url, "http://local").pathname.startsWith(
+                        "/extract",
+                    )
+                )
+                    extractError(res, 500, "internal");
+                else reply(res, 500, { error: String(err.message ?? err) });
+            } else res.destroy();
+        }),
+    );
+    server.requestTimeout = 0;
+    server.sweepExtractJobs = sweepExtractJobs;
+    const timer = setInterval(sweepExtractJobs, 60000);
+    timer.unref();
+    const cleanup = () => {
+        clearInterval(timer);
+        for (const job of state.jobs.values()) removeJobDir(job.root);
+        state.jobs.clear();
+    };
+    server.on("close", cleanup);
+    server.cleanupExtractJobs = cleanup;
+    try {
+        await new Promise((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(port, "127.0.0.1", resolve);
+        });
+    } catch (error) {
+        clearInterval(timer);
+        throw error;
+    }
+    state.activePort = server.address().port;
+    return server;
+}
+
+if (process.env.CLOUDGRAM_HELPER_NO_START !== "1") {
+    startSessionSweep();
+    sweep();
+    const server = await startHelper();
+    console.log(`CloudGram helper dang chay tai 127.0.0.1:${PORT}`);
+    console.log(
+        `ffmpeg: ${has(FFMPEG) ? "co" : "CHUA CAI"}, ffprobe: ${
+            has(FFPROBE) ? "co" : "CHUA CAI"
+        }`,
+    );
+    console.log("Giu cua so nay mo trong luc tai len. Bam Ctrl+C de tat.");
+    const bye = () => {
+        server.cleanupExtractJobs();
+        server.close();
+        rm(ROOT);
+        process.exit(0);
+    };
+    process.on("SIGINT", bye);
+    process.on("SIGTERM", bye);
 }
