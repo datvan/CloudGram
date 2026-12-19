@@ -2647,6 +2647,23 @@ export default function DriveApp({ mode, onToggleMode }) {
             )}
             {duplicateScanOpen && (
                 <DuplicateScanDialog
+                    username={accountName()}
+                    onTrashDuplicates={(ids, text) => {
+                        drive.trash(ids);
+                        let undone = false;
+                        const undo = () => {
+                            if (undone) return;
+                            undone = true;
+                            drive.restore(ids);
+                        };
+                        setNotice({
+                            kind: "trashed",
+                            severity: "info",
+                            text,
+                            undo,
+                        });
+                        return undo;
+                    }}
                     scheduleControls={duplicateSchedule}
                     folderId={folderId}
                     folderName={currentFolder?.name ?? "Drive của tôi"}

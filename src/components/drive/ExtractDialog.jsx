@@ -16,6 +16,8 @@ import {
     Typography,
 } from "@mui/material";
 import { extractArchive } from "../../services/archive/extractArchive";
+import { accountName } from "../../services/account";
+import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
 import DuplicateDialog from "./DuplicateDialog";
 
 const ERRORS = {
@@ -61,7 +63,10 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
     const [error, setError] = useState(null);
     const [result, setResult] = useState(null);
     const [duplicate, setDuplicate] = useState(null);
-    const [trashOriginal, setTrashOriginal] = useState(false);
+    const username = accountName();
+    const [trashOriginal, setTrashOriginal] = useState(() =>
+        readDeletePref(username, "extract"),
+    );
     // shrunk to a small corner card so the screen stays usable
     const [minimized, setMinimized] = useState(false);
     const controller = useRef(null);
@@ -164,9 +169,14 @@ export default function ExtractDialog({ item, onClose, run = extractArchive }) {
                             control={
                                 <Checkbox
                                     checked={trashOriginal}
-                                    onChange={(e) =>
-                                        setTrashOriginal(e.target.checked)
-                                    }
+                                    onChange={(e) => {
+                                        setTrashOriginal(e.target.checked);
+                                        writeDeletePref(
+                                            username,
+                                            "extract",
+                                            e.target.checked,
+                                        );
+                                    }}
                                 />
                             }
                             label="Chuyển ZIP gốc vào thùng rác sau khi giải nén thành công"

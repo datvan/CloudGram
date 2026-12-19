@@ -7,6 +7,7 @@ import {
     Checkbox,
     FormControlLabel,
     MenuItem,
+    Paper,
     TextField,
     DialogActions,
     DialogContent,
@@ -18,8 +19,11 @@ import {
     Stack,
     Typography,
 } from "@mui/material";
-import { useDrive } from "../../services/drive";
+import { getSnapshot, useDrive } from "../../services/drive";
 import { scanLibraryDuplicates } from "../../services/duplicateScan";
+import { chooseKeepers } from "../../services/duplicateClean";
+import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
+import { pathTo } from "../../utils/tree";
 
 const runManualScan = (options) =>
     navigator.locks.request(
@@ -38,6 +42,8 @@ export default function DuplicateScanDialog({
     folderId = null,
     folderName = "Drive của tôi",
     scheduleControls,
+    username,
+    onTrashDuplicates,
     onClose,
     onOpen,
     run = runManualScan,
@@ -50,6 +56,70 @@ export default function DuplicateScanDialog({
     const [attempt, setAttempt] = useState(0);
     const [scope, setScope] = useState("folder");
     const [recursive, setRecursive] = useState(false);
+    const [minimized, setMinimized] = useState(false);
+    const [auto, setAuto] = useState(() =>
+        readDeletePref(username, "duplicate-auto", false),
+    );
+    const autoRef = useRef(auto);
+    const accountRef = useRef(username);
+    accountRef.current = username;
+    const trashRef = useRef(onTrashDuplicates);
+    trashRef.current = onTrashDuplicates;
+    const [confirmation, setConfirmation] = useState(null);
+    const [summary, setSummary] = useState(null);
+    const [cleanError, setCleanError] = useState(null);
+
+    const clean = (value) => {
+        if (
+            !value ||
+            value.scanUsername !== accountRef.current ||
+            controller.current?.signal.aborted
+        )
+            return;
+        const plan = chooseKeepers(value, getSnapshot().records);
+        const text = `Đã chuyển ${
+            plan.ids.length
+        } file trùng vào thùng rác (giải phóng ${plan.bytes.toLocaleString()} byte)${
+            plan.skipped ? `, bỏ qua ${plan.skipped} nhóm` : ""
+        }`;
+        if (!plan.ids.length) {
+            setSummary({ text });
+            return;
+        }
+        try {
+            const undo = trashRef.current(plan.ids, text);
+            const records = getSnapshot().records;
+            const removed = new Set(plan.ids);
+            setResult({
+                ...value,
+                groups: value.groups
+                    .map((group) => ({
+                        ...group,
+                        items: group.items.filter(
+                            ({ record }) => !removed.has(record.id),
+                        ),
+                    }))
+                    .filter((group) => group.items.length > 1),
+                isCurrent: () => getSnapshot().records === records,
+            });
+            setSummary({ text, undo });
+            setCleanError(null);
+        } catch (error) {
+            setCleanError(error.message);
+        }
+    };
+
+    const cleanRef = useRef(clean);
+    cleanRef.current = clean;
+    useEffect(() => {
+        const preference = readDeletePref(username, "duplicate-auto", false);
+        autoRef.current = preference;
+        setAuto(preference);
+        setConfirmation(null);
+        setResult(null);
+        setSummary(null);
+        setCleanError(null);
+    }, [username]);
     useEffect(() => {
         if (attempt === 0) return undefined;
         const abort = new AbortController();
@@ -58,6 +128,8 @@ export default function DuplicateScanDialog({
         setProgress(null);
         setResult(null);
         setFailure(null);
+        setSummary(null);
+        setCleanError(null);
         Promise.resolve()
             .then(() =>
                 run({
@@ -67,26 +139,138 @@ export default function DuplicateScanDialog({
                     onProgress: (value) => mounted && setProgress(value),
                 }),
             )
-            .then((value) => mounted && setResult(value))
+            .then((value) => {
+                if (!mounted || accountRef.current !== username) return;
+                const published = {
+                    ...value,
+                    status: abort.signal.aborted ? "cancelled" : value.status,
+                    scanUsername: username,
+                };
+                setResult(published);
+                if (
+                    autoRef.current &&
+                    published.status === "complete" &&
+                    published.isCurrent()
+                )
+                    cleanRef.current(published);
+            })
             .catch((error) => mounted && setFailure(error));
         return () => {
             mounted = false;
             abort.abort();
         };
-    }, [attempt, run, folderId, scope, recursive]);
-    const current = !result || result.isCurrent();
+    }, [attempt, run, folderId, scope, recursive, username]);
+    const current =
+        !result || (result.scanUsername === username && result.isCurrent());
     const groups = current ? result?.groups ?? [] : [];
     const running = attempt > 0 && !result && !failure;
+    const byId = confirmation
+        ? new Map(getSnapshot().records.map((record) => [record.id, record]))
+        : null;
     const close = () => {
         controller.current?.abort();
         onClose();
     };
+    if (minimized) {
+        return (
+            <Paper
+                elevation={8}
+                sx={{
+                    position: "fixed",
+                    left: 16,
+                    bottom: 168,
+                    width: 320,
+                    maxWidth: {
+                        xs: "calc(100vw - 104px)",
+                        sm: "calc(100vw - 32px)",
+                    },
+                    p: 2,
+                    zIndex: (theme) => theme.zIndex.snackbar,
+                }}
+            >
+                <Typography variant="subtitle2">Quét file trùng</Typography>
+                <Typography variant="body2" sx={{ my: 0.5 }}>
+                    {cleanError
+                        ? `Không thể chuyển vào thùng rác: ${cleanError}`
+                        : summary
+                        ? summary.text
+                        : running
+                        ? `Đã kiểm tra ${progress?.scanned ?? 0}/${
+                              progress?.total ?? 0
+                          }`
+                        : failure
+                        ? "Không thể quét thư viện."
+                        : result && (!current || result.status === "stale")
+                        ? "Kết quả đã được ẩn; hãy quét lại."
+                        : result?.status === "complete"
+                        ? `Quét xong: ${groups.length} nhóm trùng`
+                        : result?.status === "cancelled"
+                        ? "Đã dừng quét."
+                        : result
+                        ? "Quét đã dừng do lỗi."
+                        : "Chưa bắt đầu quét."}
+                </Typography>
+                {running && (
+                    <LinearProgress
+                        variant={
+                            progress?.total ? "determinate" : "indeterminate"
+                        }
+                        value={
+                            progress?.total
+                                ? (progress.scanned / progress.total) * 100
+                                : 0
+                        }
+                    />
+                )}
+                <Stack direction="row" spacing={1} sx={{ mt: 1.5 }}>
+                    <Button
+                        size="small"
+                        variant="outlined"
+                        onClick={() => setMinimized(false)}
+                    >
+                        Mở rộng
+                    </Button>
+                    {running && (
+                        <Button
+                            size="small"
+                            color="error"
+                            onClick={() => controller.current?.abort()}
+                        >
+                            Dừng quét
+                        </Button>
+                    )}
+                    <Button size="small" onClick={close}>
+                        Đóng
+                    </Button>
+                </Stack>
+            </Paper>
+        );
+    }
     return (
         <Dialog open onClose={close} fullWidth maxWidth="sm">
             <DialogTitle>Tìm file trùng trong thư viện</DialogTitle>
             <DialogContent>
                 <Stack spacing={2}>
                     {scheduleControls}
+                    <FormControlLabel
+                        control={
+                            <Checkbox
+                                checked={auto}
+                                disabled={running}
+                                onChange={(event) => {
+                                    const checked = event.target.checked;
+                                    autoRef.current = checked;
+                                    setAuto(checked);
+                                    writeDeletePref(
+                                        username,
+                                        "duplicate-auto",
+                                        checked,
+                                    );
+                                }}
+                            />
+                        }
+                        label="Tự chuyển bản trùng vào thùng rác khi quét xong"
+                    />
                     <TextField
                         select
                         label="Phạm vi kiểm tra"
@@ -124,9 +308,9 @@ export default function DuplicateScanDialog({
                     <Typography variant="body2" color="text.secondary">
                         So sánh toàn bộ nội dung SHA-256 và kích thước, không
                         dựa vào tên. File cũ có thể cần tải về và giải mã. Bỏ
-                        qua thùng rác và file chưa tải xong. Không tự động xoá
-                        file. Chỉ so sánh các file trong phạm vi đã chọn; hash
-                        đã lưu được dùng lại, không tải lại file đó.
+                        qua thùng rác và file chưa tải xong. Chỉ so sánh các
+                        file trong phạm vi đã chọn; hash đã lưu được dùng lại,
+                        không tải lại file đó.
                     </Typography>
                     {running && (
                         <>
@@ -152,6 +336,26 @@ export default function DuplicateScanDialog({
                             </Typography>
                         </>
                     )}
+                    {summary && (
+                        <Alert
+                            severity="success"
+                            action={
+                                summary.undo && (
+                                    <Button
+                                        onClick={() => {
+                                            summary.undo();
+                                            setSummary(null);
+                                        }}
+                                    >
+                                        Hoàn tác
+                                    </Button>
+                                )
+                            }
+                        >
+                            {summary.text}
+                        </Alert>
+                    )}
+                    {cleanError && <Alert severity="error">{cleanError}</Alert>}
                     {failure && (
                         <Alert severity="error">
                             Không thể quét thư viện: {failure.message}
@@ -247,6 +451,26 @@ export default function DuplicateScanDialog({
                 </Stack>
             </DialogContent>
             <DialogActions>
+                {result &&
+                    current &&
+                    result.status === "complete" &&
+                    groups.length > 0 && (
+                        <Button
+                            onClick={() =>
+                                setConfirmation(
+                                    chooseKeepers(
+                                        result,
+                                        getSnapshot().records,
+                                    ),
+                                )
+                            }
+                        >
+                            Dọn file trùng
+                        </Button>
+                    )}
+                <Button variant="outlined" onClick={() => setMinimized(true)}>
+                    Thu nhỏ
+                </Button>
                 {running ? (
                     <Button onClick={() => controller.current?.abort()}>
                         Dừng quét
@@ -258,12 +482,79 @@ export default function DuplicateScanDialog({
                 )}
                 <Button onClick={close}>Đóng</Button>
             </DialogActions>
+            <Dialog
+                open={Boolean(confirmation && current)}
+                onClose={() => setConfirmation(null)}
+                fullWidth
+                maxWidth="sm"
+            >
+                <DialogTitle>Chuyển file trùng vào thùng rác?</DialogTitle>
+                <DialogContent dividers>
+                    {confirmation && (
+                        <>
+                            <Typography>
+                                {confirmation.groups.length} nhóm,{" "}
+                                {confirmation.ids.length} file, giải phóng{" "}
+                                {confirmation.bytes.toLocaleString()} byte
+                                {confirmation.skipped
+                                    ? `, bỏ qua ${confirmation.skipped} nhóm`
+                                    : ""}
+                                .
+                            </Typography>
+                            {confirmation.groups.map((group, index) => {
+                                const describe = (record) =>
+                                    `${
+                                        pathTo(byId, record.parent)
+                                            .map((folder) => folder.name)
+                                            .join("/") || "/"
+                                    } — ${record.name}`;
+                                return (
+                                    <Stack key={index} sx={{ mt: 1 }}>
+                                        <Typography variant="subtitle2">
+                                            Nhóm {index + 1}
+                                        </Typography>
+                                        {group.keep.map((record) => (
+                                            <Typography
+                                                key={record.id}
+                                                variant="body2"
+                                            >
+                                                Giữ: {describe(record)}
+                                            </Typography>
+                                        ))}
+                                        {group.targets.map((record) => (
+                                            <Typography
+                                                key={record.id}
+                                                variant="body2"
+                                            >
+                                                Thùng rác: {describe(record)}
+                                            </Typography>
+                                        ))}
+                                    </Stack>
+                                );
+                            })}
+                        </>
+                    )}
+                </DialogContent>
+                <DialogActions>
+                    <Button onClick={() => setConfirmation(null)}>Huỷ</Button>
+                    <Button
+                        onClick={() => {
+                            setConfirmation(null);
+                            clean(result);
+                        }}
+                    >
+                        Chuyển vào thùng rác
+                    </Button>
+                </DialogActions>
+            </Dialog>
         </Dialog>
     );
 }
 
 DuplicateScanDialog.propTypes = {
     scheduleControls: PropTypes.node,
+    username: PropTypes.string.isRequired,
+    onTrashDuplicates: PropTypes.func.isRequired,
     folderId: PropTypes.string,
     folderName: PropTypes.string,
     onClose: PropTypes.func.isRequired,

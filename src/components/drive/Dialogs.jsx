@@ -27,7 +27,11 @@ import FolderIcon from "@mui/icons-material/Folder";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
 
 import { canMove, useDrive } from "../../services/drive";
-import { changePassword, newRecoveryCode } from "../../services/account";
+import {
+    accountName,
+    changePassword,
+    newRecoveryCode,
+} from "../../services/account";
 import RecoveryCode from "../../pages/auth/RecoveryCode";
 import {
     backupNow,
@@ -36,6 +40,7 @@ import {
     restoreBackup,
 } from "../../services/treeBackup";
 import { describeError } from "../../services/api";
+import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
 import { formatSize } from "../../utils/format";
 import { pathTo } from "../../utils/tree";
 
@@ -651,15 +656,17 @@ export function UploadModeDialog({
     onStart,
 }) {
     const [compress, setCompress] = useState(loadCompress);
-    // never remembered: deleting has to be chosen each time
-    const [remove, setRemove] = useState(false);
+    const username = accountName();
+    const [remove, setRemove] = useState(() =>
+        readDeletePref(username, "upload"),
+    );
 
     useEffect(() => {
         if (open) {
             setCompress(loadCompress());
-            setRemove(false);
+            setRemove(readDeletePref(username, "upload"));
         }
-    }, [open]);
+    }, [open, username]);
 
     function start() {
         if (hasMedia) {
@@ -719,9 +726,14 @@ export function UploadModeDialog({
                             control={
                                 <Checkbox
                                     checked={remove}
-                                    onChange={(e) =>
-                                        setRemove(e.target.checked)
-                                    }
+                                    onChange={(e) => {
+                                        setRemove(e.target.checked);
+                                        writeDeletePref(
+                                            username,
+                                            "upload",
+                                            e.target.checked,
+                                        );
+                                    }}
                                 />
                             }
                             label="Xoá tệp/thư mục gốc trên máy sau khi tải lên xong"
