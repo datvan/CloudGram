@@ -6,7 +6,7 @@ import http from "node:http";
 
 process.env.CLOUDGRAM_HELPER_NO_START = "1";
 process.env.CLOUDGRAM_ORIGINS = "https://cloudgram.test";
-const { startHelper } = await import(
+const { startHelper, findExtractors } = await import(
     "../../public/helper/cloudgram-helper.mjs"
 );
 const base = fs.mkdtempSync(path.join(process.cwd(), ".extract-test-"));
@@ -72,6 +72,180 @@ function put(server, id, token, offset, data, headers = {}) {
     });
 }
 const root = () => path.join(base, "cloudgram-helper-extract");
+
+async function startFake(runExtractor) {
+    const server = await startHelper({
+        port: 0,
+        deps: {
+            jobBase: base,
+            extractors: [extractor],
+            statfs: () => ({ bavail: 100 * 1024 ** 3, bsize: 1 }),
+            runExtractor,
+        },
+    });
+    servers.push(server);
+    return server;
+}
+const listingText = fs.readFileSync(
+    "server/test/fixtures/extractor/list-7z-plain.txt",
+    "utf8",
+);
+async function action(server, job, suffix = "", method = "GET", body) {
+    return request(server, `/extract/jobs/${job.jobId}${suffix}`, {
+        method,
+        headers: { "X-Job-Token": job.token },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+}
+async function uploaded(server) {
+    const { body: job } = await create(server, 3);
+    await put(server, job.jobId, job.token, 0, "abc");
+    return job;
+}
+async function finished(server, job) {
+    for (let i = 0; i < 300; i++) {
+        const response = await action(server, job);
+        if (["ready", "failed"].includes(response.body.state))
+            return response.body;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("job did not finish");
+}
+
+test("fake extraction reaches ready without exposing password", async () => {
+    const specs = [];
+    let outDir;
+    const server = await startFake(async (spec, options) => {
+        specs.push(spec);
+        if (spec.args[0] === "l") return { code: 0, stdout: listingText };
+        outDir = options.outDir;
+        fs.mkdirSync(path.join(outDir, "sub"));
+        fs.writeFileSync(path.join(outDir, "a.txt"), "1234567");
+        fs.writeFileSync(path.join(outDir, "sub", "b.txt"), "1234567890");
+        return { code: 0, stdout: "" };
+    });
+    const job = await uploaded(server);
+    const response = await action(server, job, "/run", "POST", {
+        password: "secret-example",
+    });
+    assert.equal(response.status, 202);
+    const result = await finished(server, job);
+    assert.equal(result.state, "ready");
+    assert.deepEqual(result.entries, [
+        { id: 0, path: "sub", size: 0, isDir: true },
+        { id: 1, path: "a.txt", size: 7, isDir: false },
+        { id: 2, path: "sub/b.txt", size: 10, isDir: false },
+    ]);
+    assert.equal(fs.existsSync(path.join(outDir, "..", "archive")), false);
+    assert.equal(fs.existsSync(path.join(outDir, "a.txt")), true);
+    assert.equal(
+        JSON.stringify([response, result, specs]).includes("secret-example"),
+        false,
+    );
+    assert.equal(
+        (await action(server, job, "/run", "POST", {})).body.error.code,
+        "already_run",
+    );
+});
+
+for (const [name, text, code] of [
+    [
+        "unsafe path",
+        listingText.replace("Path = a.txt", "Path = ../a.txt"),
+        "unsafe_path",
+    ],
+    ["link", listingText.replace("Attributes = A", "Attributes = l"), "link"],
+    [
+        "entry limit",
+        listingText.split("----------")[0] +
+            "----------\n" +
+            Array.from(
+                { length: 5001 },
+                (_, i) => `Path = f${i}\nSize = 0`,
+            ).join("\n\n"),
+        "too_many_entries",
+    ],
+]) {
+    test(`hostile listing: ${name}`, async () => {
+        let calls = 0;
+        const server = await startFake(async () => {
+            calls++;
+            return { code: 0, stdout: text };
+        });
+        const job = await uploaded(server);
+        await action(server, job, "/run", "POST", {});
+        const result = await finished(server, job);
+        assert.equal(result.error.code, code);
+        assert.equal(calls, 1);
+    });
+}
+
+test("running job enforces busy, incomplete, abort and live size limit", async () => {
+    let outDir;
+    let aborted = false;
+    const server = await startFake(async (spec, options) => {
+        if (spec.args[0] === "l") return { code: 0, stdout: listingText };
+        outDir = options.outDir;
+        fs.writeFileSync(
+            path.join(outDir, "huge"),
+            Buffer.alloc(1024 ** 2 + 100),
+        );
+        return new Promise((resolve, reject) => {
+            options.signal.addEventListener(
+                "abort",
+                () => {
+                    aborted = true;
+                    reject(options.signal.reason);
+                },
+                { once: true },
+            );
+        });
+    });
+    const job = await uploaded(server);
+    const { body: incomplete } = await create(server, 3);
+    assert.equal(
+        (await action(server, incomplete, "/run", "POST", {})).body.error.code,
+        "incomplete",
+    );
+    await action(server, job, "/run", "POST", {});
+    assert.equal(
+        (await request(server, "/extract/capabilities")).body.busy,
+        true,
+    );
+    await put(server, incomplete.jobId, incomplete.token, 0, "abc");
+    assert.equal(
+        (await action(server, incomplete, "/run", "POST", {})).body.error.code,
+        "helper_busy",
+    );
+    const result = await finished(server, job);
+    assert.equal(result.error.code, "too_large");
+    assert.equal(aborted, true);
+    assert.deepEqual(fs.readdirSync(outDir), []);
+});
+
+test("delete aborts a hanging extraction", async () => {
+    let outDir;
+    let aborted = false;
+    const server = await startFake(async (spec, options) => {
+        if (spec.args[0] === "l") return { code: 0, stdout: listingText };
+        outDir = options.outDir;
+        return new Promise((resolve, reject) => {
+            options.signal.addEventListener(
+                "abort",
+                () => {
+                    aborted = true;
+                    reject(options.signal.reason);
+                },
+                { once: true },
+            );
+        });
+    });
+    const job = await uploaded(server);
+    await action(server, job, "/run", "POST", {});
+    assert.equal((await action(server, job, "", "DELETE")).status, 204);
+    assert.equal(aborted, true);
+    assert.equal(fs.existsSync(path.dirname(outDir)), false);
+});
 
 test("capabilities and preflight", async () => {
     const server = await start();
@@ -238,4 +412,99 @@ test("idle and absolute expiry", async () => {
         (await put(server, absolute.jobId, absolute.token, 0, "")).status,
         404,
     );
+});
+
+test("hanging listing times out", async () => {
+    const server = await startHelper({
+        port: 0,
+        deps: {
+            jobBase: base,
+            extractors: [extractor],
+            statfs: () => ({ bavail: 100 * 1024 ** 3, bsize: 1 }),
+            listTimeoutMs: 30,
+            runExtractor: () => new Promise(() => {}),
+        },
+    });
+    servers.push(server);
+    const job = await uploaded(server);
+    await action(server, job, "/run", "POST", {});
+    assert.equal((await finished(server, job)).error.code, "timeout");
+});
+
+test("real extractor fixture integration", async (t) => {
+    const extractors = await findExtractors();
+    if (!extractors.some((item) => item.canList))
+        return t.skip("7-Zip unavailable");
+    const server = await start(extractors);
+    for (const [name, password, expected] of [
+        ["test.7z", undefined, "ready"],
+        ["test.rar", undefined, "ready"],
+        ["enc.7z", "1234", "ready"],
+        ["enc.7z", "wrong", "wrong_password"],
+        ["enc.7z", undefined, "needs_password"],
+        ["enchdr.7z", undefined, "needs_password"],
+        ["solid.7z", undefined, "ready"],
+    ]) {
+        await t.test(`${name} ${expected}`, async () => {
+            const data = fs.readFileSync(
+                `server/test/fixtures/extractor/${name}`,
+            );
+            const created = await request(server, "/extract/jobs", {
+                method: "POST",
+                body: JSON.stringify({
+                    name,
+                    size: data.length,
+                    format: name.endsWith(".rar") ? "rar" : "7z",
+                }),
+            });
+            assert.equal(created.status, 201);
+            const job = created.body;
+            const split = Math.floor(data.length / 2);
+            await put(server, job.jobId, job.token, 0, data.subarray(0, split));
+            await put(
+                server,
+                job.jobId,
+                job.token,
+                split,
+                data.subarray(split),
+            );
+            const started = Date.now();
+            await action(
+                server,
+                job,
+                "/run",
+                "POST",
+                password ? { password } : {},
+            );
+            const result = await finished(server, job);
+            if (name === "enchdr.7z") assert.ok(Date.now() - started < 10000);
+            assert.equal(
+                result.state === "failed" ? result.error.code : result.state,
+                expected,
+            );
+            if (result.state === "ready") {
+                const expectedEntries =
+                    name === "test.rar"
+                        ? [
+                              ["src/a.txt", 7, false],
+                              ["src/sub/b.txt", 10, false],
+                              ["src/sub", 0, true],
+                          ]
+                        : [
+                              ["sub", 0, true],
+                              ["a.txt", 7, false],
+                              ["sub/b.txt", 10, false],
+                          ];
+                assert.deepEqual(
+                    result.entries.map(({ path, size, isDir }) => [
+                        path,
+                        size,
+                        isDir,
+                    ]),
+                    expectedEntries,
+                );
+            }
+            await action(server, job, "", "DELETE");
+        });
+    }
 });

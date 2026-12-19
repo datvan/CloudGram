@@ -1027,6 +1027,179 @@ function extractError(
     return reply(res, status, { error: { code, message }, ...extra });
 }
 
+function activeJob(job) {
+    return ["listing", "extracting", "verifying"].includes(job.state);
+}
+
+async function stopJob(job) {
+    job.controller?.abort(new Error("aborted"));
+    if (job.task) {
+        let timer;
+        try {
+            await Promise.race([
+                job.task,
+                new Promise((resolve) => {
+                    timer = setTimeout(resolve, 5000);
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+}
+
+async function runJob(job, password, state) {
+    const controller = new AbortController();
+    job.controller = controller;
+    let monitor;
+    let limitExceeded = false;
+    const invoke = async (spec, timeoutMs, outDir) => {
+        let timer;
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                controller.abort(new Error("timeout"));
+                reject(new Error("timeout"));
+            }, timeoutMs);
+        });
+        try {
+            // outDir is supplied to injected extractors for test isolation.
+            return await Promise.race([
+                state.deps.runExtractor(spec, {
+                    password,
+                    timeoutMs,
+                    signal: controller.signal,
+                    outDir,
+                }),
+                timeout,
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    };
+    try {
+        const extractor = pickExtractor(state.extractors, job.format);
+        const result = await invoke(
+            buildListArgs(extractor, job),
+            state.deps.listTimeoutMs,
+        );
+        if (controller.signal.aborted) throw controller.signal.reason;
+        if (result.code !== 0) throw new Error(classifyFailure(result));
+        const listing = parseListing(result.stdout);
+        listing.archiveSize = job.size;
+        const valid = validateListing(listing, {
+            archiveSize: job.size,
+            password,
+            limits: state.limits,
+        });
+        if (!valid.ok) throw new Error(valid.code);
+        const totalBytes = listing.entries.reduce((sum, e) => sum + e.size, 0);
+        job.progress = { extractedBytes: 0, totalBytes };
+        job.state = "extracting";
+        const measure = () => {
+            try {
+                let bytes = 0;
+                let count = 0;
+                const walk = (dir) => {
+                    for (const name of fs.readdirSync(dir)) {
+                        const file = path.join(dir, name);
+                        const stat = fs.lstatSync(file);
+                        count++;
+                        if (stat.isDirectory()) walk(file);
+                        else if (stat.isFile()) bytes += stat.size;
+                    }
+                };
+                walk(job.outDir);
+                job.progress.extractedBytes = bytes;
+                if (
+                    bytes >
+                        Math.min(
+                            totalBytes * 1.05 + 1024 ** 2,
+                            4 * 1024 ** 3,
+                        ) ||
+                    count > listing.entries.length + 16 ||
+                    count > 5000
+                ) {
+                    limitExceeded = true;
+                    controller.abort(new Error("too_large"));
+                }
+            } catch {
+                controller.abort(new Error("verify"));
+            }
+        };
+        monitor = setInterval(measure, 1000);
+        let extracted;
+        try {
+            extracted = await invoke(
+                buildExtractArgs(extractor, job),
+                2 * 60 * 60 * 1000,
+                job.outDir,
+            );
+            measure();
+        } finally {
+            clearInterval(monitor);
+        }
+        if (controller.signal.aborted) throw controller.signal.reason;
+        if (extracted.code !== 0) throw new Error(classifyFailure(extracted));
+        job.state = "verifying";
+        const verified = verifyExtracted(job.outDir, listing, state.limits);
+        if (!verified.ok) {
+            const error = new Error("verify");
+            error.problem = verified.message;
+            throw error;
+        }
+        job.files = verified.files;
+        job.entries = listing.entries.map((entry, id) => ({
+            id,
+            path: entry.path,
+            size: entry.size,
+            isDir: entry.isDir,
+        }));
+        fs.rmSync(job.archivePath, { force: true });
+        job.state = "ready";
+    } catch (error) {
+        const code = limitExceeded
+            ? "too_large"
+            : controller.signal.aborted
+            ? controller.signal.reason?.message || "aborted"
+            : error.message === "Extractor timed out"
+            ? "timeout"
+            : error.message;
+        const known = [
+            "needs_password",
+            "wrong_password",
+            "corrupt",
+            "unsupported",
+            "unsafe_path",
+            "link",
+            "too_many_entries",
+            "too_large",
+            "ratio",
+            "too_deep",
+            "stream",
+            "duplicate_path",
+            "verify",
+            "timeout",
+            "aborted",
+        ];
+        const safeCode = known.includes(code) ? code : "unknown";
+        job.error = {
+            code: safeCode,
+            message:
+                safeCode === "verify" && error.problem
+                    ? `verify: ${error.problem}`
+                    : safeCode.replaceAll("_", " "),
+        };
+        fs.rmSync(job.outDir, { recursive: true, force: true });
+        fs.mkdirSync(job.outDir, { recursive: true });
+        fs.rmSync(job.archivePath, { force: true });
+        job.state = "failed";
+    } finally {
+        clearInterval(monitor);
+        delete job.controller;
+        delete job.progress;
+    }
+}
+
 async function handleExtract(req, res, url, route, state) {
     const { jobs: entries, deps, extractors } = state;
     if (req.method === "GET" && url.pathname === "/extract/capabilities")
@@ -1048,7 +1221,7 @@ async function handleExtract(req, res, url, route, state) {
                 maxArchiveBytes: MAX_ARCHIVE,
                 chunkSize: ARCHIVE_CHUNK,
             },
-            busy: false,
+            busy: [...entries.values()].some(activeJob),
         });
     if (req.method === "POST" && url.pathname === "/extract/jobs") {
         let body;
@@ -1109,6 +1282,8 @@ async function handleExtract(req, res, url, route, state) {
             created,
             lastSeen: created,
             uploading: false,
+            state: "uploading",
+            format: body.format,
         };
         fs.closeSync(fs.openSync(job.archivePath, "w"));
         entries.set(jobId, job);
@@ -1133,12 +1308,63 @@ async function handleExtract(req, res, url, route, state) {
     if (req.method === "DELETE" && route.length === 3) {
         if (job.uploading) return extractError(res, 409, "busy");
         entries.delete(route[2]);
+        await stopJob(job);
         removeJobDir(job.root);
         res.writeHead(204);
         return res.end();
     }
+    if (req.method === "GET" && route.length === 3)
+        return reply(res, 200, {
+            state: job.state,
+            received: job.received,
+            size: job.size,
+            ...(job.state === "failed" ? { error: job.error } : {}),
+            ...(job.state === "extracting" ? { progress: job.progress } : {}),
+            ...(job.state === "ready" ? { entries: job.entries } : {}),
+        });
+    if (req.method === "POST" && route.length === 4 && route[3] === "run") {
+        let body;
+        try {
+            const chunks = [];
+            let length = 0;
+            for await (const chunk of req.iterator({
+                destroyOnReturn: false,
+            })) {
+                length += chunk.length;
+                if (length > 4096) {
+                    res.setHeader("Connection", "close");
+                    req.resume();
+                    req.once("end", () => req.destroy());
+                    return extractError(res, 400, "input");
+                }
+                chunks.push(chunk);
+            }
+            body = JSON.parse(Buffer.concat(chunks).toString());
+        } catch {
+            return extractError(res, 400, "input");
+        }
+        if (
+            !body ||
+            typeof body !== "object" ||
+            Array.isArray(body) ||
+            (body.password !== undefined &&
+                (typeof body.password !== "string" ||
+                    body.password.length > 1024))
+        )
+            return extractError(res, 400, "input");
+        if (job.received !== job.size || job.uploading)
+            return extractError(res, 409, "incomplete");
+        if (job.state !== "uploading")
+            return extractError(res, 409, "already_run");
+        if ([...entries.values()].some(activeJob))
+            return extractError(res, 429, "helper_busy");
+        job.state = "listing";
+        job.task = runJob(job, body.password, state);
+        return reply(res, 202, { state: "listing" });
+    }
     if (req.method !== "PUT" || route.length !== 4 || route[3] !== "source")
         return extractError(res, 404, "not_found");
+    if (job.state !== "uploading") return extractError(res, 409, "already_run");
     const rawOffset = url.searchParams.get("offset");
     const offset = Number(rawOffset);
     if (
@@ -1217,6 +1443,8 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
             now: deps.now || Date.now,
             statfs: deps.statfs || fs.promises.statfs,
             randomBytes: deps.randomBytes || crypto.randomBytes,
+            runExtractor: deps.runExtractor || runExtractor,
+            listTimeoutMs: deps.listTimeoutMs ?? 60000,
         },
         extractors: deps.extractors ?? (await findExtractors()),
         jobs: new Map(),
@@ -1241,7 +1469,9 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
                     now - job.created >= STALE_MS)
             ) {
                 state.jobs.delete(id);
-                removeJobDir(job.root);
+                if (job.task)
+                    void stopJob(job).then(() => removeJobDir(job.root));
+                else removeJobDir(job.root);
             }
     };
     const server = http.createServer((req, res) =>
@@ -1263,7 +1493,10 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
     timer.unref();
     const cleanup = () => {
         clearInterval(timer);
-        for (const job of state.jobs.values()) removeJobDir(job.root);
+        for (const job of state.jobs.values()) {
+            if (job.task) void stopJob(job).then(() => removeJobDir(job.root));
+            else removeJobDir(job.root);
+        }
         state.jobs.clear();
     };
     server.on("close", cleanup);
