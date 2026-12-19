@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import test, { before } from "node:test";
@@ -67,6 +69,7 @@ test("repeated status and capabilities probes do not extend idle time", async (t
         try {
             const status = await request(h.port, "/status");
             assert.equal(JSON.parse(status.body).version, 2);
+            assert.equal(JSON.parse(status.body).build, crypto.createHash("sha256").update(fs.readFileSync(helper)).digest("hex"));
             probes++;
             assert.equal((await request(h.port, "/extract/capabilities")).status, 200);
             await delay(100);

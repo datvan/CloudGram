@@ -18,9 +18,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { pipeline } from "node:stream/promises";
 import { spawn, spawnSync, execFile } from "node:child_process";
 
+const BUILD = crypto.createHash("sha256").update(fs.readFileSync(fileURLToPath(import.meta.url))).digest("hex");
 const PORT = Number(process.env.CLOUDGRAM_HELPER_PORT) || 47633;
 // Test overrides, read once at startup: CLOUDGRAM_HELPER_PORT and
 // CLOUDGRAM_HELPER_IDLE_MS (a positive integer in milliseconds).
@@ -446,6 +448,7 @@ async function handle(req, res, state) {
         return reply(res, 200, {
             ok: true,
             version: 2,
+            build: BUILD,
             platform: process.platform,
             idleExitMs: IDLE_EXIT_MS,
             players: Object.keys(players()),

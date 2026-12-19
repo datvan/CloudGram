@@ -20,7 +20,7 @@ import { extractArchive } from "../../services/archive/extractArchive";
 import { isCleanExtraction } from "../../services/archive/isCleanExtraction";
 import {
     helperHelp,
-    installCommand,
+    runCommand,
     messageFor,
     progressText,
 } from "../../services/archive/extractMessages";
@@ -253,11 +253,11 @@ export default function ExtractDialog({
                                 error.code !== "no_extractor" && (
                                     <Stack spacing={1} sx={{ mt: 1 }}>
                                         <Typography variant="body2">
-                                            Mở PowerShell (menu Start, gõ
-                                            PowerShell), dán lệnh này rồi nhấn
-                                            Enter. Chỉ cần làm một lần: sau đó
-                                            helper tự chạy ngầm mỗi khi đăng
-                                            nhập Windows.
+                                            Mở PowerShell và dán lệnh sau khi
+                                            cần giải nén .rar/.7z (hoặc tách
+                                            video); giữ cửa sổ đó mở, helper tự
+                                            tắt sau 10 phút không dùng. Đóng cửa
+                                            sổ hoặc nhấn Ctrl+C để dừng.
                                         </Typography>
                                         <Stack
                                             direction="row"
@@ -272,7 +272,7 @@ export default function ExtractDialog({
                                                     wordBreak: "break-all",
                                                 }}
                                             >
-                                                {installCommand(
+                                                {runCommand(
                                                     window.location.origin,
                                                 )}
                                             </Box>
@@ -285,7 +285,7 @@ export default function ExtractDialog({
                                                     ) {
                                                         navigator.clipboard
                                                             .writeText(
-                                                                installCommand(
+                                                                runCommand(
                                                                     window
                                                                         .location
                                                                         .origin,
@@ -304,44 +304,21 @@ export default function ExtractDialog({
                                             </Button>
                                         </Stack>
                                         <Typography variant="caption">
-                                            Cần Node.js 20 trở lên (nodejs.org).
-                                            Cách cũ: tải{" "}
-                                            <a
-                                                href="/helper/cloudgram-helper.mjs"
-                                                download
-                                            >
-                                                cloudgram-helper.mjs
-                                            </a>{" "}
-                                            rồi chạy{" "}
-                                            <code>
-                                                node cloudgram-helper.mjs
-                                            </code>{" "}
-                                            và giữ cửa sổ mở.
+                                            Cần Node.js 20 trở lên và 7-Zip để
+                                            giải nén .rar/.7z. Chạy lại lệnh
+                                            để tải helper mới nhất.
                                         </Typography>
                                     </Stack>
                                 )}
                             {error.code === "no_extractor" && (
                                 <Typography variant="body2" sx={{ mt: 1 }}>
                                     <a
-                                        href="/helper/cloudgram-helper.mjs"
-                                        download
+                                        href="https://www.7-zip.org/"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
                                     >
-                                        cloudgram-helper.mjs
+                                        Tải 7-Zip
                                     </a>
-                                    <br />
-                                    Chạy: <code>node cloudgram-helper.mjs</code>
-                                    {error.code === "no_extractor" && (
-                                        <>
-                                            <br />
-                                            <a
-                                                href="https://www.7-zip.org/"
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                            >
-                                                Tải 7-Zip
-                                            </a>
-                                        </>
-                                    )}
                                 </Typography>
                             )}
                         </Alert>

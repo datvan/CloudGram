@@ -12,6 +12,7 @@ import {
 } from "@mui/material";
 
 import { LOCAL_HELPER } from "../../config/features";
+import { runCommand } from "../../services/archive/extractMessages";
 import { helperStatus, splitWithHelper } from "../../services/splitHelper";
 import { formatSize } from "../../utils/format";
 import {
@@ -98,13 +99,13 @@ function AutoCut({ item, limit, onSend }) {
         body = (
             <>
                 <Typography {...text}>
-                    Muốn web tự cắt và tải lên? Tải{" "}
-                    <a href="/helper/cloudgram-helper.mjs" download>
-                        cloudgram-helper.mjs
-                    </a>
-                    , mở Terminal tại thư mục chứa nó rồi chạy{" "}
-                    <code>node cloudgram-helper.mjs</code> (cần Node.js). Giữ
-                    cửa sổ đó mở, rồi bấm Kiểm tra lại.
+                    Mở PowerShell và dán lệnh sau khi cần tách video (hoặc giải
+                    nén .rar/.7z):{" "}
+                    <code>{runCommand(window.location.origin)}</code>. Giữ cửa
+                    sổ đó mở, helper tự tắt sau 10 phút không dùng. Đóng cửa sổ
+                    hoặc nhấn Ctrl+C để dừng. Chạy lại lệnh để tải helper mới
+                    nhất. Cần Node.js 20 trở lên và 7-Zip để giải nén .rar/.7z.
+                    Sau đó bấm Kiểm tra lại.
                 </Typography>
                 <Button size="small" onClick={check}>
                     Kiểm tra lại

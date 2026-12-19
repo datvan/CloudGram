@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
     helperHelp,
-    installCommand,
+    runCommand,
     messageFor,
     progressText,
 } from "./extractMessages.js";
@@ -21,9 +21,9 @@ const zipMessages = {
 };
 const helperMessages = {
     helper_missing:
-        "Chưa thấy CloudGram Helper chạy trên máy này. Cài một lần theo hướng dẫn bên dưới rồi thử lại.",
+        "Chưa thấy CloudGram Helper chạy trên máy này. Chạy lệnh bên dưới rồi thử lại.",
     helper_outdated:
-        "CloudGram Helper trên máy đã cũ. Chạy lại lệnh cài bên dưới để cập nhật, rồi thử lại.",
+        "CloudGram Helper trên máy đã cũ. Chạy lại lệnh bên dưới để cập nhật, rồi thử lại.",
     no_extractor:
         "Máy này chưa có 7-Zip. Cài 7-Zip rồi thử lại (WinRAR riêng chưa đủ).",
     helper_busy:
@@ -38,13 +38,14 @@ const helperMessages = {
     aborted: "Giải nén không thành công.",
 };
 
-test("installer command uses the origin without trailing slashes", () => {
+test("helper command uses the origin without trailing slashes", () => {
     const expected =
-        "irm https://cloudgram.example.com/helper/install-windows.ps1 | iex";
-    assert.equal(installCommand("https://cloudgram.example.com"), expected);
-    assert.equal(installCommand("https://cloudgram.example.com/"), expected);
-    assert.equal(installCommand(null), "");
-    assert.equal(installCommand(undefined), "");
+        "irm https://cloudgram.example.com/helper/run.ps1 | iex";
+    assert.equal(runCommand("https://cloudgram.example.com"), expected);
+    assert.equal(runCommand("https://cloudgram.example.com/"), expected);
+    assert.equal(runCommand("https://cloudgram.example.com///"), expected);
+    assert.equal(runCommand(null), "");
+    assert.equal(runCommand(undefined), "");
 });
 
 test("existing ZIP errors retain their exact text and message fallback", () => {
