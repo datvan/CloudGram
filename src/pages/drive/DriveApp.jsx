@@ -73,6 +73,7 @@ import { parseSort, nextSort } from "../../utils/sort";
 import { canPreviewTrashed } from "../../utils/canPreviewTrashed";
 import TopBar from "../../components/drive/TopBar";
 import QuickSettings from "../../components/drive/QuickSettings";
+import IngestDialog from "../../components/drive/IngestDialog";
 import MigrateSharedDialog from "../../components/drive/MigrateSharedDialog";
 import Sidebar, { NewMenu } from "../../components/drive/Sidebar";
 import { ItemGrid, ItemList } from "../../components/drive/ItemViews";
@@ -1598,6 +1599,7 @@ export default function DriveApp({ mode, onToggleMode }) {
             });
         } else if (action === "unlink") setDialog({ type: "unlink" });
         else if (action === "recovery") setDialog({ type: "recovery" });
+        else if (action === "ingest") setDialog({ type: "ingest" });
         else if (action === "backup") setDialog({ type: "backup" });
     }
 
@@ -2612,6 +2614,10 @@ export default function DriveApp({ mode, onToggleMode }) {
                     }}
                 />
             )}
+            <IngestDialog
+                open={dialog?.type === "ingest"}
+                onClose={() => setDialog(null)}
+            />
             <BackupDialog
                 open={dialog?.type === "backup"}
                 onClose={() => setDialog(null)}

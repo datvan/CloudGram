@@ -30,6 +30,7 @@ import CleaningServicesIcon from "@mui/icons-material/CleaningServices";
 import KeyIcon from "@mui/icons-material/Key";
 import DevicesOtherIcon from "@mui/icons-material/DevicesOther";
 import LinkOffIcon from "@mui/icons-material/LinkOff";
+import LinkIcon from "@mui/icons-material/Link";
 import TelegramIcon from "@mui/icons-material/Telegram";
 
 import { describeError } from "../../services/api";
@@ -79,7 +80,7 @@ export default function TopBar({
     const { username, me, admin } = useSelector((state) => state.auth);
     const params = new URLSearchParams(location.search);
     const [query, setQuery] = useState(
-        location.pathname === "/search" ? (params.get("q") ?? "") : "",
+        location.pathname === "/search" ? params.get("q") ?? "" : "",
     );
     const [anchor, setAnchor] = useState(null);
 
@@ -281,6 +282,12 @@ export default function TopBar({
                         <KeyIcon fontSize="small" />
                     </ListItemIcon>
                     Mã khôi phục
+                </MenuItem>
+                <MenuItem onClick={() => pick("ingest")}>
+                    <ListItemIcon>
+                        <LinkIcon fontSize="small" />
+                    </ListItemIcon>
+                    Kết nối chương trình ngoài
                 </MenuItem>
                 {admin && (
                     <MenuItem onClick={() => pick("backup")}>
