@@ -46,9 +46,13 @@ function aborted() {
 }
 
 function timers(deps) {
+    const set = deps.setTimeout;
+    const clear = deps.clearTimeout;
     return {
-        set: deps.setTimeout || globalThis.setTimeout,
-        clear: deps.clearTimeout || globalThis.clearTimeout,
+        set: set
+            ? (fn, ms) => set(fn, ms)
+            : (fn, ms) => globalThis.setTimeout(fn, ms),
+        clear: clear ? (id) => clear(id) : (id) => globalThis.clearTimeout(id),
     };
 }
 

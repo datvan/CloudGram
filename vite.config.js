@@ -25,8 +25,8 @@ export default defineConfig(({ mode }) => {
             "__CLOUDGRAM_ORIGIN__",
             host ? `https://${host}` : "__CLOUDGRAM_ORIGIN__",
         );
-    const installer = () =>
-        readFileSync("public/helper/install-windows.ps1", "utf8").replaceAll(
+    const runner = () =>
+        readFileSync("public/helper/run.ps1", "utf8").replaceAll(
             "__CLOUDGRAM_ORIGIN__",
             host ? `https://${host}` : "__CLOUDGRAM_ORIGIN__",
         );
@@ -45,13 +45,13 @@ export default defineConfig(({ mode }) => {
                         },
                     );
                     server.middlewares.use(
-                        "/helper/install-windows.ps1",
+                        "/helper/run.ps1",
                         (_req, res) => {
                             res.setHeader(
                                 "Content-Type",
                                 "text/plain; charset=utf-8",
                             );
-                            res.end(installer());
+                            res.end(runner());
                         },
                     );
                 },
@@ -67,8 +67,8 @@ export default defineConfig(({ mode }) => {
                     });
                     this.emitFile({
                         type: "asset",
-                        fileName: "helper/install-windows.ps1",
-                        source: installer(),
+                        fileName: "helper/run.ps1",
+                        source: runner(),
                     });
                 },
             },

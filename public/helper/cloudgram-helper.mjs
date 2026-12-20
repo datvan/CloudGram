@@ -18,10 +18,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { pipeline } from "node:stream/promises";
 import { spawn, spawnSync, execFile } from "node:child_process";
 
+const BUILD = crypto.createHash("sha256").update(fs.readFileSync(fileURLToPath(import.meta.url))).digest("hex");
 const PORT = Number(process.env.CLOUDGRAM_HELPER_PORT) || 47633;
+// Test overrides, read once at startup: CLOUDGRAM_HELPER_PORT and
+// CLOUDGRAM_HELPER_IDLE_MS (a positive integer in milliseconds).
+const idleValue = process.env.CLOUDGRAM_HELPER_IDLE_MS ?? "";
+const IDLE_EXIT_MS =
+    /^\d+$/.test(idleValue) &&
+    Number.isSafeInteger(Number(idleValue)) &&
+    Number(idleValue) > 0
+        ? Number(idleValue)
+        : 600000;
 // the page that may talk to this program; add more with CLOUDGRAM_ORIGINS=a,b
 const ORIGINS = new Set([
     "__CLOUDGRAM_ORIGIN__",
@@ -56,6 +67,12 @@ const MAX_SESSIONS = 8;
 
 /** id -> { dir, state: uploading|splitting|done|error, parts: [bytes], error } */
 const jobs = new Map();
+const splitTasks = new Set();
+const splitChildren = new Set();
+const idleObservers = new Set();
+const notifyIdle = () => {
+    for (const notify of idleObservers) notify();
+};
 
 const has = (bin) =>
     spawnSync(bin, ["-version"], { stdio: "ignore", windowsHide: true })
@@ -133,6 +150,7 @@ function closeSession(token) {
     const session = sessions.get(token);
     if (!session) return;
     sessions.delete(token);
+    notifyIdle();
     for (const res of session.waiters.splice(0)) {
         clearTimeout(res.timer);
         reply(res, 410, { error: "closed" });
@@ -277,6 +295,8 @@ function run(bin, args, cwd) {
             windowsHide: true,
             stdio: ["ignore", "pipe", "pipe"],
         });
+        splitChildren.add(child);
+        child.once("close", () => splitChildren.delete(child));
         let out = "";
         let err = "";
         child.stdout.on("data", (d) => (out += d));
@@ -428,7 +448,9 @@ async function handle(req, res, state) {
         return reply(res, 200, {
             ok: true,
             version: 2,
+            build: BUILD,
             platform: process.platform,
+            idleExitMs: IDLE_EXIT_MS,
             players: Object.keys(players()),
             ffmpeg: has(FFMPEG),
             ffprobe: has(FFPROBE),
@@ -464,7 +486,12 @@ async function handle(req, res, state) {
         }
         const size = fs.statSync(path.join(job.dir, input)).size;
         job.state = "splitting";
-        split(job, input, size, piece, limit);
+        const task = split(job, input, size, piece, limit);
+        splitTasks.add(task);
+        void task.finally(() => {
+            splitTasks.delete(task);
+            notifyIdle();
+        });
         return reply(res, 202, { id });
     }
 
@@ -1046,9 +1073,13 @@ export function verifyExtracted(outDir, listing, limits = {}) {
 const jobRoots = new Set();
 const extractCleanups = new Set();
 process.once("exit", () => {
-    for (const cleanup of extractCleanups) cleanup();
-    for (const root of jobRoots)
-        fs.rmSync(root, { recursive: true, force: true });
+    for (const cleanup of extractCleanups) {
+        try { cleanup(); } catch { /* continue cleanup */ }
+    }
+    for (const root of jobRoots) {
+        try { fs.rmSync(root, { recursive: true, force: true }); }
+        catch { /* continue cleanup */ }
+    }
 });
 export function makeJobDir(baseTmp = os.tmpdir()) {
     const base = path.join(baseTmp, "cloudgram-helper-extract");
@@ -1567,6 +1598,7 @@ async function handleExtract(req, res, url, route, state) {
             return extractError(res, 429, "helper_busy");
         job.state = "listing";
         job.task = runJob(job, body.password, state);
+        void job.task.finally(notifyIdle);
         return reply(res, 202, { state: "listing" });
     }
     if (req.method !== "PUT" || route.length !== 4 || route[3] !== "source")
@@ -1724,7 +1756,25 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
                 else removeJobDir(job.root);
             }
     };
-    const server = http.createServer((req, res) =>
+    let inFlight = 0;
+    let activeRequests = 0;
+    let idleUpdate = () => {};
+    const server = http.createServer((req, res) => {
+        const pathname = new URL(req.url, "http://local").pathname;
+        const probe =
+            req.method === "GET" &&
+            (pathname === "/status" || pathname === "/extract/capabilities");
+        inFlight++;
+        if (!probe) activeRequests++;
+        idleUpdate(!probe);
+        let finished = false;
+        res.once("close", () => {
+            if (finished) return;
+            finished = true;
+            inFlight--;
+            if (!probe) activeRequests--;
+            idleUpdate(false);
+        });
         handle(req, res, state).catch((err) => {
             if (!res.headersSent) {
                 if (
@@ -1735,8 +1785,75 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
                     extractError(res, 500, "internal");
                 else reply(res, 500, { error: String(err.message ?? err) });
             } else res.destroy();
-        }),
-    );
+        });
+    });
+    server.startIdleExit = () => {
+        let deadline = Date.now() + IDLE_EXIT_MS;
+        let timer;
+        let wasBusy = false;
+        let expiredBusy = false;
+        let resetOnIdle = false;
+        const hasWork = () =>
+            splitTasks.size > 0 ||
+            sessions.size > 0 ||
+            [...state.jobs.values()].some(activeJob);
+        const isBusy = () => inFlight > 0 || hasWork();
+        const update = (activity = false) => {
+            const now = Date.now();
+            const currentBusy = isBusy();
+            if (activity) deadline = now + IDLE_EXIT_MS;
+            if (activeRequests > 0 || hasWork()) resetOnIdle = true;
+            if (wasBusy && !currentBusy && (expiredBusy || resetOnIdle))
+                deadline = now + IDLE_EXIT_MS;
+            if (!currentBusy) {
+                expiredBusy = false;
+                resetOnIdle = false;
+            }
+            wasBusy = currentBusy;
+            clearTimeout(timer);
+            if (currentBusy) {
+                if (deadline <= now) {
+                    expiredBusy = true;
+                    timer = setTimeout(update, Math.min(IDLE_EXIT_MS, 5000));
+                } else timer = setTimeout(update, Math.min(deadline - now, 2147483647));
+            } else {
+                timer = setTimeout(() => {
+                    if (Date.now() < deadline) return update();
+                    if (isBusy()) {
+                        expiredBusy = true;
+                        wasBusy = true;
+                        timer = setTimeout(update, Math.min(IDLE_EXIT_MS, 5000));
+                        return;
+                    }
+                    console.log(
+                        `CloudGram helper: idle for ${IDLE_EXIT_MS / 60000} min, exiting.`,
+                    );
+                    server.close(() => {
+                        for (const child of splitChildren) {
+                            try { child.kill(); } catch { /* continue cleanup */ }
+                        }
+                        for (const token of sessions.keys()) {
+                            try { closeSession(token); } catch { /* continue cleanup */ }
+                        }
+                        for (const job of jobs.values()) {
+                            try { rm(job.dir); } catch { /* continue cleanup */ }
+                        }
+                        for (const job of state.jobs.values()) {
+                            try { removeJobDir(job.root); } catch { /* continue cleanup */ }
+                        }
+                        process.exit(0);
+                    });
+                }, Math.min(2147483647, Math.max(0, deadline - now)));
+            }
+        };
+        idleUpdate = update;
+        idleObservers.add(update);
+        server.once("close", () => {
+            clearTimeout(timer);
+            idleObservers.delete(update);
+        });
+        update();
+    };
     server.requestTimeout = 0;
     server.sweepExtractJobs = sweepExtractJobs;
     const timer = setInterval(sweepExtractJobs, 60000);
@@ -1745,14 +1862,19 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         clearInterval(timer);
         for (const job of state.jobs.values()) {
             job.deleted = true;
-            job.controller?.abort(new Error("aborted"));
-            if (job.child) state.deps.killExtractor(job.child);
+            try { job.controller?.abort(new Error("aborted")); }
+            catch { /* continue cleanup */ }
+            try { if (job.child) state.deps.killExtractor(job.child); }
+            catch { /* continue cleanup */ }
             for (const { stream, res } of job.streams) {
-                stream.destroy();
-                res.destroy();
+                try { stream.destroy(); } catch { /* continue cleanup */ }
+                try { res.destroy(); } catch { /* continue cleanup */ }
             }
-            fs.rmSync(job.root, { recursive: true, force: true });
-            jobRoots.delete(path.resolve(job.root));
+            try {
+                removeJobDir(job.root);
+            } catch {
+                // Continue cleaning other jobs even if one directory is locked.
+            }
         }
         state.jobs.clear();
     };
@@ -1778,6 +1900,7 @@ if (process.env.CLOUDGRAM_HELPER_NO_START !== "1") {
     startSessionSweep();
     sweep();
     const server = await startHelper();
+    server.startIdleExit();
     console.log(`CloudGram helper dang chay tai 127.0.0.1:${PORT}`);
     console.log(
         `ffmpeg: ${has(FFMPEG) ? "co" : "CHUA CAI"}, ffprobe: ${
