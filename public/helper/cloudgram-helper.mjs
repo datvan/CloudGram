@@ -414,6 +414,78 @@ const CONVERT_READY_KEEP = convertLimit(
     30 * 60000,
 );
 
+const GPU_ENCODERS = ["h264_nvenc", "h264_amf", "h264_qsv"];
+const CONVERT_SCALE = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+let convertEncoderPromise;
+
+export function parseH264Encoders(output) {
+    const found = new Set();
+    for (const line of output.split(/\r?\n/)) {
+        const match = /^\s*V[A-Z.]{5}\s+(\S+)/.exec(line);
+        if (match) found.add(match[1]);
+    }
+    return GPU_ENCODERS.filter((encoder) => found.has(encoder));
+}
+
+export function convertEncodeArgs(encoder) {
+    if (encoder === "libx264")
+        return ["-c:v", encoder, "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"];
+    if (encoder === "h264_nvenc")
+        return ["-c:v", encoder, "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"];
+    if (encoder === "h264_amf")
+        return ["-c:v", encoder, "-quality", "speed", "-rc", "vbr_peak", "-b:v", "6M", "-pix_fmt", "yuv420p"];
+    if (encoder === "h264_qsv")
+        return ["-c:v", encoder, "-preset", "veryfast", "-global_quality", "23", "-pix_fmt", "nv12"];
+    return ["-c:v", encoder];
+}
+
+function probeEncoder(job, encoder) {
+    return new Promise((resolve) => {
+        const child = spawn(FFMPEG, [
+            "-hide_banner", "-nostdin", "-f", "lavfi", "-i",
+            "testsrc=duration=0.3:size=640x360:rate=10",
+            "-vf", CONVERT_SCALE, ...convertEncodeArgs(encoder), "-f", "null", "-",
+        ], { stdio: "ignore", windowsHide: true });
+        job.child = child;
+        splitChildren.add(child);
+        const timer = setTimeout(() => killExtractor(child), 20000);
+        child.once("error", () => {});
+        child.once("close", (code) => {
+            clearTimeout(timer);
+            splitChildren.delete(child);
+            if (job.child === child) job.child = null;
+            resolve(code === 0);
+        });
+    });
+}
+
+function chooseConvertEncoder(job, stopped) {
+    if (!convertEncoderPromise) {
+        convertEncoderPromise = (async () => {
+            const override = process.env.CLOUDGRAM_CONVERT_ENCODER || "auto";
+            if (override === "cpu" || override === "libx264") return "libx264";
+            if (!/^[a-z0-9_]+$/.test(override)) return "libx264";
+            let candidates;
+            if (override === "auto") {
+                try {
+                    candidates = parseH264Encoders(await convertProcess(job, FFMPEG, ["-hide_banner", "-encoders"]));
+                } catch {
+                    return "libx264";
+                }
+            } else candidates = [override];
+            for (const encoder of candidates) {
+                if (stopped()) break;
+                if (await probeEncoder(job, encoder))
+                    return GPU_ENCODERS.includes(encoder) ? encoder : "libx264";
+            }
+            return "libx264";
+        })().finally(() => {
+            if (stopped()) convertEncoderPromise = undefined;
+        });
+    }
+    return convertEncoderPromise;
+}
+
 function convertProcess(job, bin, args, progress) {
     return new Promise((resolve, reject) => {
         const child = spawn(bin, args, {
@@ -486,24 +558,32 @@ async function convertVideo(job) {
             "-map",
             "0:a:0?",
         ];
-        if (video.codec_name === "h264") args.push("-c:v", "copy");
-        else
-            args.push(
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
-                "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            );
-        if (audio?.codec_name === "aac") args.push("-c:a", "copy");
-        else args.push("-c:a", "aac", "-b:a", "128k");
-        args.push("-movflags", "+faststart", "-progress", "pipe:1", "out.mp4");
-        await convertProcess(job, FFMPEG, args, true);
+        job.encoder = video.codec_name === "h264"
+            ? "copy"
+            : await chooseConvertEncoder(job, () => job.deleted || timedOut);
+        if (job.deleted || timedOut) throw new Error("stopped");
+        const encode = async () => {
+            const videoArgs = job.encoder === "copy"
+                ? ["-c:v", "copy"]
+                : [...convertEncodeArgs(job.encoder), "-vf", CONVERT_SCALE];
+            const audioArgs = audio?.codec_name === "aac"
+                ? ["-c:a", "copy"]
+                : ["-c:a", "aac", "-b:a", "128k"];
+            await convertProcess(job, FFMPEG, [
+                ...args, ...videoArgs, ...audioArgs,
+                "-movflags", "+faststart", "-progress", "pipe:1", "out.mp4",
+            ], true);
+        };
+        try {
+            await encode();
+        } catch (error) {
+            if (job.encoder === "copy" || job.encoder === "libx264" || job.deleted || timedOut)
+                throw error;
+            job.encoder = "libx264";
+            job.percent = 0;
+            fs.rmSync(path.join(job.dir, "out.mp4"), { force: true });
+            await encode();
+        }
         if (job.deleted || timedOut) throw new Error("stopped");
         fs.rmSync(path.join(job.dir, job.source), { force: true });
         job.percent = 100;
@@ -678,6 +758,7 @@ async function handleConvert(req, res, url, route, state) {
         return reply(res, 200, {
             state: job.state,
             progress: { percent: job.percent },
+            ...(job.encoder ? { encoder: job.encoder } : {}),
             ...(job.error ? { error: job.error } : {}),
             ...(job.state === "ready"
                 ? { playUrl: `/convert/play/${job.playToken}/video.mp4` }

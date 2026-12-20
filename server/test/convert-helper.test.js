@@ -25,6 +25,7 @@ async function start(t, env = {}) {
         env: {
             ...process.env,
             CLOUDGRAM_HELPER_NO_START: "0",
+            CLOUDGRAM_CONVERT_ENCODER: "cpu",
             CLOUDGRAM_HELPER_PORT: String(port),
             TMPDIR: dir,
             TEMP: dir,
@@ -171,6 +172,123 @@ async function poll(s, job) {
     throw new Error("conversion did not finish");
 }
 
+test("encoder helpers parse listings and produce safe arguments", async () => {
+    process.env.CLOUDGRAM_HELPER_NO_START = "1";
+    const { parseH264Encoders, convertEncodeArgs } = await import(
+        "../../public/helper/cloudgram-helper.mjs"
+    );
+    const listing = [
+        " V..... h264_qsv Intel",
+        " V....D h264_nvenc NVIDIA",
+        " V..... h264_amf AMD",
+    ].join("\n");
+    assert.deepEqual(parseH264Encoders(listing), [
+        "h264_nvenc",
+        "h264_amf",
+        "h264_qsv",
+    ]);
+    assert.deepEqual(
+        parseH264Encoders("noise h264_nvenc\n A..... h264_amf"),
+        [],
+    );
+    assert.deepEqual(parseH264Encoders(" V..... h264_qsv Intel"), ["h264_qsv"]);
+    for (const encoder of ["libx264", "h264_nvenc", "h264_amf", "h264_qsv"]) {
+        const args = convertEncodeArgs(encoder);
+        assert.deepEqual(args.slice(0, 2), ["-c:v", encoder]);
+        assert.ok(args.every((arg) => !/[;&|`$<>]/.test(arg)));
+    }
+});
+
+for (const encoder of ["h264_bogus", "invalid;name"]) {
+    test(
+        `encoder override ${encoder} falls back to CPU`,
+        { skip: !available },
+        async (t) => {
+            const s = await start(t, { CLOUDGRAM_CONVERT_ENCODER: encoder });
+            const data = source(s);
+            const job = (await create(s, data.length)).body;
+            await upload(s, job, data);
+            await call(s, "POST", route(job, "/run"), undefined, auth(job));
+            const status = await poll(s, job);
+            assert.equal(status.state, "ready", JSON.stringify(status));
+            assert.equal(status.encoder, "libx264");
+        },
+    );
+}
+
+test(
+    "NVENC converts a real job when usable",
+    { skip: !available },
+    async (t) => {
+        process.env.CLOUDGRAM_HELPER_NO_START = "1";
+        const { parseH264Encoders, convertEncodeArgs } = await import(
+            "../../public/helper/cloudgram-helper.mjs"
+        );
+        const listing = spawnSync("ffmpeg", ["-hide_banner", "-encoders"], {
+            encoding: "utf8",
+        });
+        const probe = spawnSync(
+            "ffmpeg",
+            [
+                "-hide_banner",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=0.3:size=640x360:rate=10",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                ...convertEncodeArgs("h264_nvenc"),
+                "-f",
+                "null",
+                "-",
+            ],
+            { stdio: "ignore", timeout: 20000 },
+        );
+        if (
+            !parseH264Encoders(listing.stdout || "").includes("h264_nvenc") ||
+            probe.status !== 0
+        ) {
+            t.skip("NVENC is not listed or its real probe encode failed");
+            return;
+        }
+        const s = await start(t, { CLOUDGRAM_CONVERT_ENCODER: "h264_nvenc" });
+        const data = source(s);
+        const job = (await create(s, data.length)).body;
+        await upload(s, job, data);
+        await call(s, "POST", route(job, "/run"), undefined, auth(job));
+        const status = await poll(s, job);
+        assert.equal(status.state, "ready", JSON.stringify(status));
+        assert.equal(status.encoder, "h264_nvenc");
+        const output = path.join(
+            s.dir,
+            "cloudgram-helper",
+            `convert-${job.jobId}`,
+            "out.mp4",
+        );
+        const result = spawnSync(
+            "ffprobe",
+            [
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "json",
+                output,
+            ],
+            { encoding: "utf8" },
+        );
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(
+            JSON.parse(result.stdout).streams.map(
+                (stream) => stream.codec_name,
+            ),
+            ["h264", "aac"],
+        );
+    },
+);
+
 test(
     "validation, upload resync, conversion and cancellation",
     { skip: !available },
@@ -240,6 +358,7 @@ test(
         );
         const status = await poll(s, job);
         assert.equal(status.state, "ready", JSON.stringify(status));
+        assert.equal(status.encoder, "libx264");
         assert.match(
             status.playUrl,
             /^\/convert\/play\/[a-f0-9]+\/video\.mp4$/,

@@ -19,6 +19,13 @@ Cần dung lượng trống ít nhất hai lần nguồn cộng 1 GiB. Mặc đ�
 `CLOUDGRAM_CONVERT_TIMEOUT_MS` thay các giới hạn tương ứng. `FFMPEG` và
 `FFPROBE` chọn chương trình; `CLOUDGRAM_HELPER_PORT` chọn cổng.
 
+Video H.264 được sao chép không mã hoá lại. Với video khác, helper tự thử
+NVENC, AMF rồi QSV và dùng libx264 nếu GPU không dùng được; nếu mã hoá GPU
+thất bại, job thử lại một lần bằng libx264. `CLOUDGRAM_CONVERT_ENCODER=auto`
+(mặc định) tự chọn; `cpu` hoặc `libx264` ép CPU, còn `h264_nvenc`,
+`h264_amf`, `h264_qsv` chỉ thử encoder GPU đó. GET trạng thái trả `encoder`
+khi đã biết: `copy`, `libx264` hoặc tên encoder GPU đang dùng.
+
 Job đang tải lên hoặc chuyển đổi giữ helper hoạt động; job ready giữ helper
 thêm 30 phút kể từ lần truy cập cuối. Job không được truy cập trong 6 giờ
 sẽ hết hạn và URL phát bị thu hồi.
