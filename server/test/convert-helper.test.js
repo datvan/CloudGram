@@ -1,0 +1,340 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const helper = fileURLToPath(
+    new URL("../../public/helper/cloudgram-helper.mjs", import.meta.url),
+);
+const available = ["ffmpeg", "ffprobe"].every(
+    (x) => spawnSync(x, ["-version"], { stdio: "ignore" }).status === 0,
+);
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function start(t, env = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "convert-test-"));
+    const listener = net.createServer();
+    await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
+    const port = listener.address().port;
+    await new Promise((resolve) => listener.close(resolve));
+    const child = spawn(process.execPath, [helper], {
+        env: {
+            ...process.env,
+            CLOUDGRAM_HELPER_NO_START: "0",
+            CLOUDGRAM_HELPER_PORT: String(port),
+            TMPDIR: dir,
+            TEMP: dir,
+            TMP: dir,
+            ...env,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+    });
+    let errors = "";
+    child.stderr.on("data", (d) => {
+        errors += d;
+    });
+    t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+            child.kill();
+            await new Promise((resolve) => child.once("exit", resolve));
+        }
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+    await Promise.race([
+        new Promise((resolve) => child.stdout.once("data", resolve)),
+        new Promise((_, reject) =>
+            child.once("exit", () => reject(new Error(errors))),
+        ),
+    ]);
+    return { port, dir, child };
+}
+function call(s, method, url, body, headers = {}) {
+    return new Promise((resolve, reject) => {
+        const req = http.request(
+            {
+                host: "127.0.0.1",
+                port: s.port,
+                path: url,
+                method,
+                headers: {
+                    Origin: "http://localhost:5173",
+                    "X-CloudGram": "1",
+                    ...headers,
+                },
+            },
+            (res) => {
+                const chunks = [];
+                res.on("data", (c) => chunks.push(c));
+                res.on("end", () => {
+                    const text = Buffer.concat(chunks).toString();
+                    resolve({
+                        status: res.statusCode,
+                        body: text ? JSON.parse(text) : null,
+                    });
+                });
+            },
+        );
+        req.on("error", reject);
+        req.end(body);
+    });
+}
+const create = (s, size, ext = "mpg") =>
+    call(
+        s,
+        "POST",
+        "/convert/jobs",
+        JSON.stringify({ name: "../../evil", size, ext }),
+    );
+const route = (job, suffix = "") => `/convert/jobs/${job.jobId}${suffix}`;
+const auth = (job) => ({ "X-Job-Token": job.token });
+function source(s) {
+    const file = path.join(s.dir, "input.mpg");
+    const result = spawnSync("ffmpeg", [
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=2:size=160x120:rate=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=2",
+        "-c:v",
+        "mpeg2video",
+        "-c:a",
+        "mp2",
+        file,
+    ]);
+    assert.equal(result.status, 0, result.stderr.toString());
+    return fs.readFileSync(file);
+}
+async function upload(s, job, data) {
+    const mid = Math.floor(data.length / 2);
+    assert.equal(
+        (
+            await call(
+                s,
+                "PUT",
+                route(job, "/source?offset=0"),
+                data.subarray(0, mid),
+                auth(job),
+            )
+        ).body.received,
+        mid,
+    );
+    assert.equal(
+        (
+            await call(
+                s,
+                "PUT",
+                route(job, `/source?offset=${mid}`),
+                data.subarray(mid),
+                auth(job),
+            )
+        ).body.received,
+        data.length,
+    );
+}
+async function poll(s, job) {
+    for (let i = 0; i < 200; i++) {
+        const result = await call(s, "GET", route(job), undefined, auth(job));
+        if (result.body.state !== "converting") return result.body;
+        await delay(25);
+    }
+    throw new Error("conversion did not finish");
+}
+
+test(
+    "validation, upload resync, conversion and cancellation",
+    { skip: !available },
+    async (t) => {
+        const s = await start(t, {
+            CLOUDGRAM_CONVERT_MAX_SOURCE_BYTES: "10000000",
+        });
+        assert.equal((await call(s, "GET", "/status")).body.convert, true);
+        assert.equal(
+            (
+                await call(s, "GET", "/status", undefined, {
+                    Origin: "https://evil.example",
+                })
+            ).status,
+            403,
+        );
+        assert.equal(
+            (await create(s, 1, "exe")).body.error.code,
+            "unsupported_ext",
+        );
+        assert.equal((await create(s, 10000001)).body.error.code, "too_large");
+        const data = source(s);
+        const job = (await create(s, data.length)).body;
+        assert.equal(
+            (await create(s, data.length)).body.error.code,
+            "helper_busy",
+        );
+        assert.equal(
+            (
+                await call(s, "GET", route(job), undefined, {
+                    "X-Job-Token": "wrong",
+                })
+            ).status,
+            403,
+        );
+        const resync = await call(
+            s,
+            "PUT",
+            route(job, "/source?offset=1"),
+            data.subarray(0, 1),
+            auth(job),
+        );
+        assert.equal(resync.status, 409);
+        assert.equal(resync.body.received, 0);
+        assert.equal(
+            (await call(s, "POST", route(job, "/run"), undefined, auth(job)))
+                .status,
+            409,
+        );
+        assert.equal(
+            (
+                await call(
+                    s,
+                    "PUT",
+                    route(job, "/source?offset=0"),
+                    Buffer.alloc(data.length + 1),
+                    auth(job),
+                )
+            ).status,
+            413,
+        );
+        await upload(s, job, data);
+        assert.equal(
+            (await call(s, "POST", route(job, "/run"), undefined, auth(job)))
+                .status,
+            202,
+        );
+        const status = await poll(s, job);
+        assert.equal(status.state, "ready", JSON.stringify(status));
+        assert.match(
+            status.playUrl,
+            /^\/convert\/play\/[a-f0-9]+\/video\.mp4$/,
+        );
+        assert.ok(!status.playUrl.includes(job.token));
+        const output = path.join(
+            s.dir,
+            "cloudgram-helper",
+            `convert-${job.jobId}`,
+            "out.mp4",
+        );
+        const probe = spawnSync(
+            "ffprobe",
+            [
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "json",
+                output,
+            ],
+            { encoding: "utf8" },
+        );
+        assert.equal(probe.status, 0, probe.stderr);
+        assert.deepEqual(
+            JSON.parse(probe.stdout).streams.map((stream) => stream.codec_name),
+            ["h264", "aac"],
+        );
+        assert.equal(
+            (await call(s, "DELETE", route(job), undefined, auth(job))).status,
+            204,
+        );
+        assert.equal(fs.existsSync(path.dirname(output)), false);
+    },
+);
+
+test("disk reservation is enforced", { skip: !available }, async (t) => {
+    const s = await start(t, {
+        CLOUDGRAM_CONVERT_MIN_FREE_BYTES: String(Number.MAX_SAFE_INTEGER),
+    });
+    assert.equal((await create(s, 1)).body.error.code, "disk_full");
+});
+
+test("timeout removes failed files", { skip: !available }, async (t) => {
+    const s = await start(t, { CLOUDGRAM_CONVERT_TIMEOUT_MS: "1" });
+    const data = source(s);
+    const job = (await create(s, data.length)).body;
+    await upload(s, job, data);
+    await call(s, "POST", route(job, "/run"), undefined, auth(job));
+    const status = await poll(s, job);
+    assert.equal(status.state, "failed");
+    assert.equal(status.error.code, "timeout");
+    assert.equal(
+        fs.existsSync(
+            path.join(s.dir, "cloudgram-helper", `convert-${job.jobId}`),
+        ),
+        false,
+    );
+});
+
+test(
+    "delete while converting removes files",
+    { skip: !available },
+    async (t) => {
+        const s = await start(t);
+        const data = source(s);
+        const job = (await create(s, data.length)).body;
+        await upload(s, job, data);
+        await call(s, "POST", route(job, "/run"), undefined, auth(job));
+        assert.equal(
+            (await call(s, "DELETE", route(job), undefined, auth(job))).status,
+            204,
+        );
+        assert.equal(
+            fs.existsSync(
+                path.join(s.dir, "cloudgram-helper", `convert-${job.jobId}`),
+            ),
+            false,
+        );
+    },
+);
+
+test("conversion keeps idle helper alive", { skip: !available }, async (t) => {
+    const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "convert-idle-"));
+    t.after(() => fs.rmSync(fixtureDir, { recursive: true, force: true }));
+    const file = path.join(fixtureDir, "long.mpg");
+    const generated = spawnSync(
+        "ffmpeg",
+        [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=120:size=640x480:rate=15",
+            "-c:v",
+            "mpeg2video",
+            "-threads",
+            "1",
+            file,
+        ],
+        { encoding: "utf8" },
+    );
+    assert.equal(generated.status, 0, generated.stderr);
+    const data = fs.readFileSync(file);
+    const s = await start(t, { CLOUDGRAM_HELPER_IDLE_MS: "300" });
+    const job = (await create(s, data.length)).body;
+    await upload(s, job, data);
+    await call(s, "POST", route(job, "/run"), undefined, auth(job));
+    await delay(450);
+    assert.equal(s.child.exitCode, null);
+    assert.equal(
+        (await call(s, "GET", route(job), undefined, auth(job))).body.state,
+        "converting",
+    );
+    await call(s, "DELETE", route(job), undefined, auth(job));
+});

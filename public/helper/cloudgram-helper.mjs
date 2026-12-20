@@ -67,6 +67,7 @@ const MAX_SESSIONS = 8;
 
 /** id -> { dir, state: uploading|splitting|done|error, parts: [bytes], error } */
 const jobs = new Map();
+const convertJobs = new Map();
 const splitTasks = new Set();
 const splitChildren = new Set();
 const idleObservers = new Set();
@@ -385,6 +386,300 @@ async function split(job, input, size, piece, limit) {
     }
 }
 
+const CONVERT_EXTS = new Set(
+    "avi wmv asf flv mpg mpeg vob 3gp 3g2 rm rmvb divx mts m2ts ts".split(" "),
+);
+const convertLimit = (name, fallback) => {
+    const value = process.env[name];
+    return value !== undefined &&
+        /^\d+$/.test(value) &&
+        Number.isSafeInteger(Number(value))
+        ? Number(value)
+        : fallback;
+};
+const CONVERT_MAX = convertLimit(
+    "CLOUDGRAM_CONVERT_MAX_SOURCE_BYTES",
+    8 * 1024 ** 3,
+);
+const CONVERT_RESERVE = convertLimit(
+    "CLOUDGRAM_CONVERT_MIN_FREE_BYTES",
+    1024 ** 3,
+);
+const CONVERT_TIMEOUT = convertLimit(
+    "CLOUDGRAM_CONVERT_TIMEOUT_MS",
+    2 * 3600 * 1000,
+);
+
+function convertProcess(job, bin, args, progress) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(bin, args, {
+            cwd: job.dir,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "ignore"],
+        });
+        job.child = child;
+        splitChildren.add(child);
+        let output = "";
+        child.stdout.on("data", (data) => {
+            output += data.toString();
+            if (progress) {
+                const lines = output.split(/\r?\n/);
+                output = lines.pop();
+                for (const line of lines) {
+                    const match = /^out_time_(?:us|ms)=(\d+)$/.exec(line);
+                    if (match && job.duration > 0)
+                        job.percent = Math.min(
+                            99,
+                            Math.floor(
+                                (Number(match[1]) / 1000000 / job.duration) *
+                                    100,
+                            ),
+                        );
+                }
+            }
+        });
+        child.once("error", reject);
+        child.once("close", (code) => {
+            splitChildren.delete(child);
+            if (job.child === child) job.child = null;
+            if (code === 0) resolve(output);
+            else reject(new Error("process failed"));
+        });
+    });
+}
+
+async function convertVideo(job) {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        if (job.child) killExtractor(job.child);
+    }, CONVERT_TIMEOUT);
+    try {
+        const probe = JSON.parse(
+            await convertProcess(job, FFPROBE, [
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name:format=duration",
+                "-of",
+                "json",
+                job.source,
+            ]),
+        );
+        if (job.deleted || timedOut) throw new Error("stopped");
+        const video = probe.streams?.find((s) => s.codec_type === "video");
+        const audio = probe.streams?.find((s) => s.codec_type === "audio");
+        if (!video) throw new Error("no video");
+        job.duration = Number(probe.format?.duration) || 0;
+        const args = [
+            "-hide_banner",
+            "-nostdin",
+            "-y",
+            "-i",
+            job.source,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+        ];
+        if (video.codec_name === "h264") args.push("-c:v", "copy");
+        else
+            args.push(
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            );
+        if (audio?.codec_name === "aac") args.push("-c:a", "copy");
+        else args.push("-c:a", "aac", "-b:a", "128k");
+        args.push("-movflags", "+faststart", "-progress", "pipe:1", "out.mp4");
+        await convertProcess(job, FFMPEG, args, true);
+        if (job.deleted || timedOut) throw new Error("stopped");
+        fs.rmSync(path.join(job.dir, job.source), { force: true });
+        job.percent = 100;
+        job.state = "ready";
+    } catch {
+        if (!job.deleted) {
+            job.state = "failed";
+            job.error = { code: timedOut ? "timeout" : "convert_failed" };
+            rm(job.dir);
+        }
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function removeConvertJob(job) {
+    job.deleted = true;
+    job.playToken = null;
+    if (job.uploading) {
+        job.request.destroy();
+        await job.uploadDone;
+    }
+    if (job.child) killExtractor(job.child);
+    if (job.task) await job.task;
+    rm(job.dir);
+}
+
+async function handleConvert(req, res, url, route, state) {
+    if (req.method === "POST" && route.length === 2 && route[1] === "jobs") {
+        let body;
+        try {
+            body = JSON.parse((await readBody(req, 4096)).toString());
+        } catch {
+            return extractError(res, 400, "input");
+        }
+        if (!CONVERT_EXTS.has(body?.ext))
+            return extractError(res, 400, "unsupported_ext");
+        if (
+            !Number.isSafeInteger(body.size) ||
+            body.size <= 0 ||
+            body.size > Math.min(CONVERT_MAX, 8 * 1024 ** 3)
+        )
+            return extractError(res, 413, "too_large");
+        if (
+            [...convertJobs.values()].some((j) =>
+                ["uploading", "converting"].includes(j.state),
+            )
+        )
+            return extractError(res, 409, "helper_busy");
+        if (!has(FFMPEG) || !has(FFPROBE))
+            return extractError(res, 422, "no_ffmpeg");
+        fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
+        const disk = await state.deps.statfs(ROOT);
+        if (
+            Number(disk.bavail) * Number(disk.bsize) <
+            2 * body.size + CONVERT_RESERVE
+        )
+            return extractError(res, 413, "disk_full");
+        if (
+            [...convertJobs.values()].some((j) =>
+                ["uploading", "converting"].includes(j.state),
+            )
+        )
+            return extractError(res, 409, "helper_busy");
+        const id = crypto.randomBytes(16).toString("hex");
+        const token = crypto.randomBytes(32).toString("hex");
+        const dir = path.join(ROOT, `convert-${id}`);
+        fs.mkdirSync(dir, { mode: 0o700 });
+        const source = `source.${body.ext}`;
+        fs.closeSync(fs.openSync(path.join(dir, source), "wx"));
+        convertJobs.set(id, {
+            dir,
+            source,
+            token: Buffer.from(token),
+            playToken: crypto.randomBytes(32).toString("hex"),
+            size: body.size,
+            received: 0,
+            state: "uploading",
+            percent: 0,
+            created: Date.now(),
+        });
+        return reply(res, 201, { jobId: id, token, chunkSize: ARCHIVE_CHUNK });
+    }
+    if (route[1] !== "jobs" || !route[2])
+        return extractError(res, 404, "not_found");
+    const job = convertJobs.get(route[2]);
+    if (!job) return extractError(res, 404, "not_found");
+    const token = Buffer.from(req.headers["x-job-token"] || "");
+    if (
+        token.length !== job.token.length ||
+        !crypto.timingSafeEqual(token, job.token)
+    )
+        return extractError(res, 403, "token");
+    if (req.method === "DELETE" && route.length === 3) {
+        convertJobs.delete(route[2]);
+        await removeConvertJob(job);
+        res.writeHead(204);
+        return res.end();
+    }
+    if (req.method === "GET" && route.length === 3)
+        return reply(res, 200, {
+            state: job.state,
+            progress: { percent: job.percent },
+            ...(job.error ? { error: job.error } : {}),
+            ...(job.state === "ready"
+                ? { playUrl: `/convert/play/${job.playToken}/video.mp4` }
+                : {}),
+        });
+    if (req.method === "POST" && route.length === 4 && route[3] === "run") {
+        if (
+            job.state !== "uploading" ||
+            job.uploading ||
+            job.received !== job.size
+        )
+            return extractError(res, 409, "incomplete");
+        job.state = "converting";
+        job.task = convertVideo(job);
+        splitTasks.add(job.task);
+        void job.task.finally(() => {
+            splitTasks.delete(job.task);
+            notifyIdle();
+        });
+        return reply(res, 202, { state: "converting" });
+    }
+    if (req.method !== "PUT" || route.length !== 4 || route[3] !== "source")
+        return extractError(res, 404, "not_found");
+    if (job.state !== "uploading")
+        return extractError(res, 409, "already_run");
+    const raw = url.searchParams.get("offset");
+    if (
+        raw === null ||
+        !/^\d+$/.test(raw) ||
+        !Number.isSafeInteger(Number(raw))
+    )
+        return extractError(res, 400, "offset");
+    if (job.uploading || Number(raw) !== job.received)
+        return reply(res, 409, { received: job.received });
+    job.uploading = true;
+    job.request = req;
+    let finish;
+    job.uploadDone = new Promise((resolve) => {
+        finish = resolve;
+    });
+    let file;
+    let length = 0;
+    let tooLarge = false;
+    try {
+        file = await fs.promises.open(path.join(job.dir, job.source), "r+");
+        for await (const chunk of req) {
+            length += chunk.length;
+            if (length > ARCHIVE_CHUNK || job.received + length > job.size) {
+                tooLarge = true;
+                break;
+            }
+            let written = 0;
+            while (written < chunk.length) {
+                const result = await file.write(
+                    chunk,
+                    written,
+                    chunk.length - written,
+                    job.received + length - chunk.length + written,
+                );
+                written += result.bytesWritten;
+            }
+        }
+        if (tooLarge || job.deleted) await file.truncate(job.received);
+        else job.received += length;
+    } catch (error) {
+        if (file) await file.truncate(job.received);
+        if (!job.deleted) throw error;
+    } finally {
+        if (file) await file.close();
+        job.uploading = false;
+        finish();
+    }
+    if (job.deleted) return;
+    if (tooLarge) return extractError(res, 413, "too_large");
+    return reply(res, 200, { received: job.received });
+}
+
 function reply(res, code, body) {
     res.writeHead(code, { "Content-Type": "application/json" });
     res.end(JSON.stringify(body));
@@ -443,6 +738,8 @@ async function handle(req, res, state) {
     if (req.headers["x-cloudgram"] !== "1") return deny("header");
 
     if (isExtract) return handleExtract(req, res, url, route, state);
+    if (route[0] === "convert")
+        return handleConvert(req, res, url, route, state);
 
     if (req.method === "GET" && url.pathname === "/status")
         return reply(res, 200, {
@@ -454,6 +751,7 @@ async function handle(req, res, state) {
             players: Object.keys(players()),
             ffmpeg: has(FFMPEG),
             ffprobe: has(FFPROBE),
+            convert: true,
         });
 
     if (req.method === "POST" && url.pathname === "/jobs") {
@@ -1739,6 +2037,12 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
     }
     const sweepExtractJobs = () => {
         const now = state.deps.now();
+        for (const [id, job] of convertJobs) {
+            if (now - job.created >= STALE_MS) {
+                convertJobs.delete(id);
+                void removeConvertJob(job);
+            }
+        }
         for (const [id, job] of state.jobs)
             if (
                 job.uploading
@@ -1860,6 +2164,16 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
     timer.unref();
     const cleanup = () => {
         clearInterval(timer);
+        for (const job of convertJobs.values()) {
+            job.deleted = true;
+            if (job.child) killExtractor(job.child);
+            try {
+                rm(job.dir);
+            } catch {
+                /* continue cleanup */
+            }
+        }
+        convertJobs.clear();
         for (const job of state.jobs.values()) {
             job.deleted = true;
             try { job.controller?.abort(new Error("aborted")); }
