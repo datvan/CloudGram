@@ -80,6 +80,44 @@ test("classifies archive and video probe results", () => {
     );
 });
 
+test("classifies conversion helper capabilities", () => {
+    const classify = (result) => classifyHelper({ need: "convert", result });
+    assert.equal(classify(null), "missing");
+    assert.equal(classify({ status: "unreachable" }), "missing");
+    assert.equal(classify({ status: "outdated", convert: true }), "outdated");
+    assert.equal(classify({ status: "ready" }), "outdated");
+    assert.equal(classify({ status: "no_extractor" }), "outdated");
+    assert.equal(classify({ convert: true, ffmpeg: true }), "no_extractor");
+    assert.equal(classify({ convert: true, ffprobe: true }), "no_extractor");
+    assert.equal(
+        classify({ convert: true, ffmpeg: true, ffprobe: true }),
+        "ready",
+    );
+});
+
+test("describes conversion helper states", () => {
+    const get = (state) => describeHelperState(state, { need: "convert" });
+    assert.equal(
+        get("missing").title,
+        "Chưa chạy helper. Cần helper để chuyển video xem trước.",
+    );
+    assert.equal(get("ready").subtitle, "ffmpeg: có · sẵn sàng chuyển video");
+    assert.equal(
+        get("no_extractor").title,
+        "Helper đang chạy nhưng máy chưa có ffmpeg",
+    );
+    assert.equal(
+        get("no_extractor").subtitle,
+        "Cần ffmpeg để chuyển video xem trước. Cài xong không cần chạy lại helper.",
+    );
+    assert.ok(
+        get("lost").subtitle.includes(
+            'khi thấy "Helper đang chạy" thì mở lại video',
+        ),
+    );
+    assert.ok(!get("lost").subtitle.includes("Giải nén lại"));
+});
+
 test("classifies real archive probe responses and network errors", async () => {
     const response = (status, data) => async () => ({
         status,
