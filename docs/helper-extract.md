@@ -30,18 +30,18 @@ cũ; tiến trình helper cũ cũng được thay thế tự động.
 
 Hộp thoại hiển thị các lỗi sau:
 
-| Mã                | Thông báo                                                                                      |
-| ----------------- | ---------------------------------------------------------------------------------------------- |
-| `helper_missing`  | Chưa thấy CloudGram Helper chạy trên máy này. Chạy lệnh bên dưới rồi thử lại. |
+| Mã                | Thông báo                                                                         |
+| ----------------- | --------------------------------------------------------------------------------- |
+| `helper_missing`  | Chưa thấy CloudGram Helper chạy trên máy này. Chạy lệnh bên dưới rồi thử lại.     |
 | `helper_outdated` | CloudGram Helper trên máy đã cũ. Chạy lại lệnh bên dưới để cập nhật, rồi thử lại. |
-| `no_extractor`    | Máy này chưa có 7-Zip. Cài 7-Zip rồi thử lại (WinRAR riêng chưa đủ).                           |
-| `helper_busy`     | CloudGram Helper đang giải nén file khác. Thử lại sau ít phút.                                 |
-| `archive_unsafe`  | File nén chứa đường dẫn hoặc liên kết không an toàn nên không giải nén.                        |
-| `corrupt`         | Không đọc được file nén này (hỏng hoặc không đúng định dạng).                                  |
-| `unsupported`     | Định dạng hoặc kiểu nén này chưa được hỗ trợ.                                                  |
-| `too_large`       | File nén quá lớn hoặc cần quá nhiều dung lượng trống trên máy.                                 |
-| `timeout`         | Giải nén quá lâu nên đã dừng.                                                                  |
-| `zip_password`    | Sai mật khẩu hoặc file nén cần mật khẩu.                                                       |
+| `no_extractor`    | Máy này chưa có 7-Zip. Cài 7-Zip rồi thử lại (WinRAR riêng chưa đủ).              |
+| `helper_busy`     | CloudGram Helper đang giải nén file khác. Thử lại sau ít phút.                    |
+| `archive_unsafe`  | File nén chứa đường dẫn hoặc liên kết không an toàn nên không giải nén.           |
+| `corrupt`         | Không đọc được file nén này (hỏng hoặc không đúng định dạng).                     |
+| `unsupported`     | Định dạng hoặc kiểu nén này chưa được hỗ trợ.                                     |
+| `too_large`       | File nén quá lớn hoặc cần quá nhiều dung lượng trống trên máy.                    |
+| `timeout`         | Giải nén quá lâu nên đã dừng.                                                     |
+| `zip_password`    | Sai mật khẩu hoặc file nén cần mật khẩu.                                          |
 
 ## Giao thức v1
 
@@ -123,6 +123,11 @@ có thể tin cậy. Chrome có thể hỏi quyền truy cập mạng cục bộ
 được kiểm chứng bằng phiên Chrome thật trong repo**, chỉ có kiểm thử tự động.
 CSP hiện có đã cho phép `http://127.0.0.1:47633` trong `connect-src`, không
 cần đổi CSP; xem [CSP](csp.md).
+
+**Brave:** Brave mặc định chặn trang web kết nối tới localhost, thường không
+hiện lời nhắc. Mở `brave://settings/content/localhostAccess` trong thanh địa
+chỉ Brave và thêm trang này vào danh sách được phép truy cập localhost. Hộp
+thoại tự hiện hướng dẫn này trong Brave.
 
 ## Deploy và rollback
 

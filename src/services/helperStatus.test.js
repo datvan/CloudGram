@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+    BRAVE_LOCALHOST_SETTINGS,
     classifyHelper,
     createHelperWatcher,
     describeHelperState,
@@ -283,6 +284,38 @@ test("hidden tabs pause and resume, including a late probe", async () => {
     watcher.stop();
     resolve({ status: "ready" });
     await tick();
+});
+
+test("describes the Brave localhost permission for missing and lost helpers", () => {
+    assert.equal(
+        BRAVE_LOCALHOST_SETTINGS,
+        "brave://settings/content/localhostAccess",
+    );
+    for (const need of ["archive", "video"]) {
+        for (const state of ["missing", "lost"]) {
+            const text = describeHelperState(state, {
+                need,
+                brave: true,
+                origin: "https://cloudgram.example.com",
+            });
+            assert.equal(
+                text.tipTitle,
+                "Đang dùng Brave? Cho phép trang này truy cập helper",
+            );
+            assert.equal(
+                text.tipBody,
+                "Brave chặn mọi trang web kết nối tới chương trình trên máy, nên dù helper đã chạy trang vẫn báo không thấy. Gõ địa chỉ dưới đây vào thanh địa chỉ của Brave rồi Enter, thêm trang này (https://cloudgram.example.com) vào danh sách được phép truy cập localhost. Xong quay lại đây, trang tự nhận ra, không cần tải lại.",
+            );
+        }
+        assert.equal(
+            describeHelperState("missing", { need, brave: false }).tipTitle,
+            "Đã chạy lệnh mà vẫn không thấy?",
+        );
+        assert.equal(
+            describeHelperState("lost", { need, brave: false }).tipTitle,
+            undefined,
+        );
+    }
 });
 
 test("describes all states for both needs", () => {

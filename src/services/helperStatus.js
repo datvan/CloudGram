@@ -1,5 +1,8 @@
 import { probeExtractHelper } from "./extractHelper.js";
 
+export const BRAVE_LOCALHOST_SETTINGS =
+    "brave://settings/content/localhostAccess";
+
 // The video client keeps its own request headers and timeout.
 async function defaultProbe(need) {
     if (need === "archive") return probeExtractHelper();
@@ -128,8 +131,12 @@ export function createHelperWatcher({
     };
 }
 
-export function describeHelperState(state, { need } = {}) {
+export function describeHelperState(state, { need, brave, origin } = {}) {
     const video = need === "video";
+    const braveTip = {
+        tipTitle: "Đang dùng Brave? Cho phép trang này truy cập helper",
+        tipBody: `Brave chặn mọi trang web kết nối tới chương trình trên máy, nên dù helper đã chạy trang vẫn báo không thấy. Gõ địa chỉ dưới đây vào thanh địa chỉ của Brave rồi Enter, thêm trang này (${origin}) vào danh sách được phép truy cập localhost. Xong quay lại đây, trang tự nhận ra, không cần tải lại.`,
+    };
     switch (state) {
         case "checking":
             return { title: "Đang tìm helper trên máy…" };
@@ -151,9 +158,13 @@ export function describeHelperState(state, { need } = {}) {
                     "Giữ cửa sổ PowerShell mở. Trang này tự nhận ra, không cần làm gì thêm.",
                 ],
                 waiting: "Đang chờ helper… tự kiểm tra lại mỗi 2 giây",
-                tipTitle: "Đã chạy lệnh mà vẫn không thấy?",
-                tipBody:
-                    'Chrome có thể chặn trang kết nối tới helper trên máy. Bấm biểu tượng ổ khóa cạnh địa chỉ trang, chọn Cài đặt trang web, rồi cho phép "Mạng cục bộ". Nếu cửa sổ PowerShell báo thiếu Node.js, cài Node.js 20 trở lên từ nodejs.org rồi chạy lại lệnh.',
+                ...(brave
+                    ? braveTip
+                    : {
+                          tipTitle: "Đã chạy lệnh mà vẫn không thấy?",
+                          tipBody:
+                              'Chrome có thể chặn trang kết nối tới helper trên máy. Bấm biểu tượng ổ khóa cạnh địa chỉ trang, chọn Cài đặt trang web, rồi cho phép "Mạng cục bộ". Nếu cửa sổ PowerShell báo thiếu Node.js, cài Node.js 20 trở lên từ nodejs.org rồi chạy lại lệnh.',
+                      }),
             };
         case "outdated":
             return {
@@ -175,6 +186,7 @@ export function describeHelperState(state, { need } = {}) {
                 title: "Mất kết nối với helper giữa chừng",
                 subtitle:
                     'Có thể cửa sổ PowerShell đã bị đóng. File đã tải lên một phần sẽ được dọn. Chạy lại lệnh bên dưới, khi thấy "Helper đang chạy" thì bấm Giải nén lại.',
+                ...(brave ? braveTip : {}),
             };
         default:
             return {};
