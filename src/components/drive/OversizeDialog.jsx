@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import PropTypes from "prop-types";
 
 import {
@@ -13,7 +13,9 @@ import {
 
 import { LOCAL_HELPER } from "../../config/features";
 import { runCommand } from "../../services/archive/extractMessages";
-import { helperStatus, splitWithHelper } from "../../services/splitHelper";
+import { splitWithHelper } from "../../services/splitHelper";
+import { useHelperStatus } from "../../hooks/useHelperStatus";
+import HelperStatus from "./HelperStatus";
 import { formatSize } from "../../utils/format";
 import {
     FREE_MAX,
@@ -40,23 +42,24 @@ const STAGE = {
  * looked for when this opens; every other state says what to do next.
  */
 function AutoCut({ item, limit, onSend }) {
-    // undefined while looking, null when the helper is not running
-    const [status, setStatus] = useState(undefined);
+    const { state, details, refresh } = useHelperStatus({
+        need: "video",
+        enabled: true,
+    });
     const [busy, setBusy] = useState("");
     const [error, setError] = useState("");
     const [sent, setSent] = useState(0);
+    const [lost, setLost] = useState(false);
+    const sawRecheck = useRef(false);
 
-    const check = () => {
-        setStatus(undefined);
-        helperStatus().then(setStatus);
-    };
     useEffect(() => {
-        let live = true;
-        helperStatus().then((now) => live && setStatus(now));
-        return () => {
-            live = false;
-        };
-    }, []);
+        if (!lost) return;
+        if (state !== "ready") sawRecheck.current = true;
+        else if (sawRecheck.current) {
+            sawRecheck.current = false;
+            setLost(false);
+        }
+    }, [state, lost]);
 
     const cut = async () => {
         setError("");
@@ -75,7 +78,13 @@ function AutoCut({ item, limit, onSend }) {
             if (onSend(item, files)) setSent(files.length);
             else setError("Đang có lượt tải lên khác, đợi xong rồi bấm lại.");
         } catch (err) {
-            setError(err.message);
+            if (err instanceof TypeError) {
+                sawRecheck.current = false;
+                setLost(true);
+                refresh();
+            } else {
+                setError(err.message);
+            }
         }
         setBusy("");
     };
@@ -91,55 +100,43 @@ function AutoCut({ item, limit, onSend }) {
                     : "Tệp gốc vẫn còn nguyên trên máy."}
             </Typography>
         );
-    else if (status === undefined)
-        body = (
-            <Typography {...text}>Đang tìm chương trình hỗ trợ...</Typography>
-        );
-    else if (status === null)
-        body = (
-            <>
-                <Typography {...text}>
-                    Mở PowerShell và dán lệnh sau khi cần tách video (hoặc giải
-                    nén .rar/.7z):{" "}
-                    <code>{runCommand(window.location.origin)}</code>. Giữ cửa
-                    sổ đó mở, helper tự tắt sau 10 phút không dùng. Đóng cửa sổ
-                    hoặc nhấn Ctrl+C để dừng. Chạy lại lệnh để tải helper mới
-                    nhất. Cần Node.js 20 trở lên và 7-Zip để giải nén .rar/.7z.
-                    Sau đó bấm Kiểm tra lại.
-                </Typography>
-                <Button size="small" onClick={check}>
-                    Kiểm tra lại
-                </Button>
-            </>
-        );
-    else if (!status.ffmpeg || !status.ffprobe)
-        body = (
-            <>
-                <Typography {...text}>
-                    Chương trình hỗ trợ đang chạy nhưng máy chưa có ffmpeg. Cài
-                    bằng lệnh{" "}
-                    <code>
-                        {INSTALL[status.platform] ?? "sudo apt install ffmpeg"}
-                    </code>
-                    , rồi bấm Kiểm tra lại.
-                </Typography>
-                <Button size="small" onClick={check}>
-                    Kiểm tra lại
-                </Button>
-            </>
-        );
     else
         body = (
             <>
-                <Typography {...text}>
-                    ffmpeg đã sẵn sàng. Web sẽ cắt rồi tự tải các phần lên, cần
-                    thêm chỗ trống trên ổ đĩa bằng khoảng 2 lần dung lượng tệp.
-                </Typography>
+                <HelperStatus
+                    state={lost ? "lost" : state}
+                    need="video"
+                    command={runCommand(window.location.origin)}
+                    onRecheck={refresh}
+                />
+                {!lost && state === "no_extractor" && (
+                    <Typography {...text}>
+                        Cài bằng lệnh{" "}
+                        <code>
+                            {INSTALL[details?.platform] ??
+                                "sudo apt install ffmpeg"}
+                        </code>
+                        , rồi bấm Kiểm tra lại.
+                    </Typography>
+                )}
+                {!lost && state === "ready" ? (
+                    <Typography {...text}>
+                        ffmpeg đã sẵn sàng. Web sẽ cắt rồi tự tải các phần lên,
+                        cần thêm chỗ trống trên ổ đĩa bằng khoảng 2 lần dung
+                        lượng tệp.
+                    </Typography>
+                ) : (
+                    <Typography {...text}>
+                        {state === "checking" && !lost
+                            ? "Đang kiểm tra helper…"
+                            : "Cần chạy helper trước"}
+                    </Typography>
+                )}
                 <Button
                     size="small"
                     variant="contained"
                     onClick={cut}
-                    disabled={Boolean(busy)}
+                    disabled={Boolean(busy) || lost || state !== "ready"}
                 >
                     Tự cắt và tải lên
                 </Button>
