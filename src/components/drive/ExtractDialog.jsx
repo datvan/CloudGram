@@ -57,17 +57,17 @@ export default function ExtractDialog({
         enabled: needsHelper && !running && !result,
     });
     const [lost, setLost] = useState(false);
-    const sawRecheck = useRef(false);
+    const [probeDone, setProbeDone] = useState(false);
     useEffect(() => {
-        if (!lost || running) return;
-        if (helperState !== "ready") {
-            sawRecheck.current = true;
-        } else if (sawRecheck.current) {
-            setLost(false);
+        if (lost && probeDone && helperState === "ready") setLost(false);
+    }, [helperState, lost, probeDone]);
+    useEffect(() => {
+        if (lost && !running) {
+            refresh().then((state) => {
+                setProbeDone(true);
+                if (state === "ready") setLost(false);
+            });
         }
-    }, [helperState, lost, running]);
-    useEffect(() => {
-        if (lost && !running) refresh();
     }, [lost, running, refresh]);
     const [trashOriginal, setTrashOriginal] = useState(() =>
         readDeletePref(username, "extract"),
@@ -125,7 +125,7 @@ export default function ExtractDialog({
                 needsHelper &&
                 ["helper_missing", "helper_outdated"].includes(e?.code)
             ) {
-                sawRecheck.current = false;
+                setProbeDone(false);
                 setLost(true);
             }
             setError(e);

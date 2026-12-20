@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import PropTypes from "prop-types";
 
 import {
@@ -50,16 +50,11 @@ function AutoCut({ item, limit, onSend }) {
     const [error, setError] = useState("");
     const [sent, setSent] = useState(0);
     const [lost, setLost] = useState(false);
-    const sawRecheck = useRef(false);
+    const [probeDone, setProbeDone] = useState(false);
 
     useEffect(() => {
-        if (!lost) return;
-        if (state !== "ready") sawRecheck.current = true;
-        else if (sawRecheck.current) {
-            sawRecheck.current = false;
-            setLost(false);
-        }
-    }, [state, lost]);
+        if (lost && probeDone && state === "ready") setLost(false);
+    }, [state, lost, probeDone]);
 
     const cut = async () => {
         setError("");
@@ -79,12 +74,14 @@ function AutoCut({ item, limit, onSend }) {
             else setError("Đang có lượt tải lên khác, đợi xong rồi bấm lại.");
         } catch (err) {
             if (err instanceof TypeError) {
-                sawRecheck.current = false;
+                setProbeDone(false);
                 setLost(true);
-                refresh();
-            } else {
-                setError(err.message);
+                refresh().then((state) => {
+                    setProbeDone(true);
+                    if (state === "ready") setLost(false);
+                });
             }
+            setError(err.message);
         }
         setBusy("");
     };
@@ -146,7 +143,7 @@ function AutoCut({ item, limit, onSend }) {
         <Box sx={{ mt: 1 }}>
             {body}
             {busy && <Typography variant="body2">{busy}</Typography>}
-            {error && (
+            {!lost && error && (
                 <Typography variant="body2" color="error">
                     {error}
                 </Typography>

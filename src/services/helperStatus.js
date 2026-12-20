@@ -37,6 +37,8 @@ export function createHelperWatcher({
     let timer = null;
     let inFlight = false;
     let pending = false;
+    let waiting = [];
+    let probing = [];
     let previous;
 
     function cancelTimer() {
@@ -58,6 +60,8 @@ export function createHelperWatcher({
             return;
         }
         inFlight = true;
+        probing = waiting;
+        waiting = [];
         const current = generation;
         let result;
         try {
@@ -66,8 +70,9 @@ export function createHelperWatcher({
             result = null;
         }
         inFlight = false;
+        let state;
         if (active && current === generation && !isHidden()) {
-            const state = classifyHelper({ need, result, format });
+            state = classifyHelper({ need, result, format });
             emit(state, result ?? null);
             if (
                 active &&
@@ -77,6 +82,14 @@ export function createHelperWatcher({
                 !isHidden()
             )
                 timer = setTimer(run, intervalMs);
+        }
+        const completed = probing;
+        probing = [];
+        if (active && current === generation && isHidden()) {
+            waiting = [...completed, ...waiting];
+        } else {
+            for (const resolve of completed)
+                resolve(active && current === generation ? state : undefined);
         }
         if (pending && active && !isHidden()) {
             pending = false;
@@ -97,10 +110,16 @@ export function createHelperWatcher({
             generation++;
             pending = false;
             cancelTimer();
+            for (const resolve of [...waiting, ...probing]) resolve(undefined);
+            waiting = [];
+            probing = [];
         },
         refresh() {
-            if (!active) return;
-            run();
+            if (!active) return Promise.resolve(undefined);
+            return new Promise((resolve) => {
+                waiting.push(resolve);
+                run();
+            });
         },
         resume() {
             if (!active) return;

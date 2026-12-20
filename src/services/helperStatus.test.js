@@ -190,6 +190,59 @@ test("never overlaps, queues refresh, and ignores stopped answers", async () => 
     assert.equal(timers.size, 0);
 });
 
+test("refresh resolves with the next probe state", async () => {
+    let result = { status: "ready" };
+    const watcher = createHelperWatcher({
+        need: "archive",
+        probe: async () => result,
+        onChange: () => {},
+    });
+    watcher.start();
+    await tick();
+    result = { status: "outdated" };
+    assert.equal(await watcher.refresh(), "outdated");
+    watcher.stop();
+    assert.equal(await watcher.refresh(), undefined);
+});
+
+test("refresh during a probe waits for a fresh non-overlapping probe", async () => {
+    const answers = [];
+    let calls = 0;
+    const watcher = createHelperWatcher({
+        need: "archive",
+        probe: () => {
+            calls++;
+            return new Promise((resolve) => answers.push(resolve));
+        },
+        onChange: () => {},
+    });
+    watcher.start();
+    const first = watcher.refresh();
+    const second = watcher.refresh();
+    assert.equal(calls, 1);
+    answers.shift()({ status: "ready" });
+    await tick();
+    assert.equal(calls, 2);
+    answers.shift()({ status: "outdated" });
+    assert.deepEqual(await Promise.all([first, second]), [
+        "outdated",
+        "outdated",
+    ]);
+    watcher.stop();
+});
+
+test("stopping resolves an outstanding refresh with undefined", async () => {
+    const watcher = createHelperWatcher({
+        need: "archive",
+        probe: () => new Promise(() => {}),
+        onChange: () => {},
+    });
+    watcher.start();
+    const result = watcher.refresh();
+    watcher.stop();
+    assert.equal(await result, undefined);
+});
+
 test("hidden tabs pause and resume, including a late probe", async () => {
     const timers = clock();
     let hidden = true;

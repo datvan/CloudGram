@@ -25,6 +25,9 @@ export function useHelperStatus({ need, format, enabled }) {
             watcher.current = null;
         };
     }, [enabled, need, format]);
-    const refresh = useCallback(() => watcher.current?.refresh(), []);
+    const refresh = useCallback(
+        () => watcher.current?.refresh() ?? Promise.resolve(undefined),
+        [],
+    );
     return { ...status, refresh };
 }
