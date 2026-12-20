@@ -124,11 +124,6 @@ có thể tin cậy. Chrome có thể hỏi quyền truy cập mạng cục bộ
 CSP hiện có đã cho phép `http://127.0.0.1:47633` trong `connect-src`, không
 cần đổi CSP; xem [CSP](csp.md).
 
-**Brave:** Brave mặc định chặn trang web kết nối tới localhost, thường không
-hiện lời nhắc. Mở `brave://settings/content/localhostAccess` trong thanh địa
-chỉ Brave và thêm trang này vào danh sách được phép truy cập localhost. Hộp
-thoại tự hiện hướng dẫn này trong Brave.
-
 ## Deploy và rollback
 
 Helper là file tĩnh trong `public/helper`, được Vite đưa vào `dist/helper`.

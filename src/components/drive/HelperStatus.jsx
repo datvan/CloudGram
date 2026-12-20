@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import PropTypes from "prop-types";
 import {
     Alert,
@@ -10,34 +10,12 @@ import {
     Stack,
     Typography,
 } from "@mui/material";
-import {
-    BRAVE_LOCALHOST_SETTINGS,
-    describeHelperState,
-} from "../../services/helperStatus";
+import { describeHelperState } from "../../services/helperStatus";
 
 export default function HelperStatus({ state, need, command, onRecheck }) {
     const [copied, setCopied] = useState(false);
-    const [brave, setBrave] = useState(false);
-    const [tipOverride, setTipOverride] = useState(null);
-    const [settingsCopied, setSettingsCopied] = useState(false);
-    useEffect(() => {
-        let active = true;
-        Promise.resolve()
-            .then(() => navigator.brave?.isBrave?.())
-            .then((isBrave) => {
-                if (active) setBrave(Boolean(isBrave));
-            })
-            .catch(() => {});
-        return () => {
-            active = false;
-        };
-    }, []);
-    const showTip = tipOverride ?? brave;
-    const text = describeHelperState(state, {
-        need,
-        brave,
-        origin: window.location.origin,
-    });
+    const [showTip, setShowTip] = useState(false);
+    const text = describeHelperState(state, { need });
     const commandBox = (
         <Stack direction="row" spacing={1} alignItems="center">
             <Box
@@ -122,11 +100,11 @@ export default function HelperStatus({ state, need, command, onRecheck }) {
                             </Stack>
                         </>
                     )}
-                    {(state === "missing" || (state === "lost" && brave)) && (
+                    {state === "missing" && (
                         <>
                             <Button
                                 sx={{ minHeight: 44 }}
-                                onClick={() => setTipOverride(!showTip)}
+                                onClick={() => setShowTip(!showTip)}
                                 aria-expanded={showTip}
                             >
                                 {showTip ? "Ẩn gợi ý" : text.tipTitle}
@@ -135,44 +113,6 @@ export default function HelperStatus({ state, need, command, onRecheck }) {
                                 <Typography variant="body2">
                                     {text.tipBody}
                                 </Typography>
-                                {brave && (
-                                    <Stack
-                                        direction="row"
-                                        spacing={1}
-                                        alignItems="center"
-                                    >
-                                        <Box
-                                            component="code"
-                                            sx={{
-                                                fontFamily: "monospace",
-                                                userSelect: "all",
-                                                overflowWrap: "anywhere",
-                                                flex: 1,
-                                                p: 1,
-                                                bgcolor: "action.hover",
-                                            }}
-                                        >
-                                            {BRAVE_LOCALHOST_SETTINGS}
-                                        </Box>
-                                        <Button
-                                            sx={{ minHeight: 44, minWidth: 44 }}
-                                            onClick={() => {
-                                                navigator.clipboard
-                                                    ?.writeText(
-                                                        BRAVE_LOCALHOST_SETTINGS,
-                                                    )
-                                                    .then(() =>
-                                                        setSettingsCopied(true),
-                                                    )
-                                                    .catch(() => {});
-                                            }}
-                                        >
-                                            {settingsCopied
-                                                ? "Đã sao chép"
-                                                : "Sao chép địa chỉ"}
-                                        </Button>
-                                    </Stack>
-                                )}
                             </Collapse>
                         </>
                     )}
