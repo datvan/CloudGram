@@ -6,7 +6,11 @@ export function useHelperStatus({ need, format, enabled }) {
     const [status, setStatus] = useState({ state: "checking", details: null });
     const watcher = useRef(null);
     useEffect(() => {
-        if (!enabled || (need === "video" && !LOCAL_HELPER)) return;
+        if (
+            !enabled ||
+            ((need === "video" || need === "convert") && !LOCAL_HELPER)
+        )
+            return;
         const current = createHelperWatcher({
             need,
             format,

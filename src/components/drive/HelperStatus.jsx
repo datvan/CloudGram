@@ -121,14 +121,16 @@ export default function HelperStatus({ state, need, command, onRecheck }) {
                             <Button
                                 sx={{ minHeight: 44 }}
                                 href={
-                                    need === "video"
+                                    need === "video" || need === "convert"
                                         ? "https://ffmpeg.org/download.html"
                                         : "https://www.7-zip.org/"
                                 }
                                 target="_blank"
                                 rel="noopener noreferrer"
                             >
-                                {need === "video" ? "Tải ffmpeg" : "Tải 7-Zip"}
+                                {need === "video" || need === "convert"
+                                    ? "Tải ffmpeg"
+                                    : "Tải 7-Zip"}
                             </Button>
                             <Button sx={{ minHeight: 44 }} onClick={onRecheck}>
                                 Kiểm tra lại
@@ -150,7 +152,7 @@ HelperStatus.propTypes = {
         "no_extractor",
         "lost",
     ]).isRequired,
-    need: PropTypes.oneOf(["archive", "video"]).isRequired,
+    need: PropTypes.oneOf(["archive", "video", "convert"]).isRequired,
     command: PropTypes.string.isRequired,
     onRecheck: PropTypes.func.isRequired,
 };

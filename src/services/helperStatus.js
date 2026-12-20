@@ -15,8 +15,9 @@ export function classifyHelper({ need, result, format }) {
     )
         return "missing";
     if (result.status === "outdated") return "outdated";
+    if (need === "convert" && result.convert !== true) return "outdated";
     if (result.status === "no_extractor") return "no_extractor";
-    if (need === "video")
+    if (need === "video" || need === "convert")
         return result.ffmpeg && result.ffprobe ? "ready" : "no_extractor";
     if (format && !result.formats?.[format]) return "no_extractor";
     return result.status === "ready" ? "ready" : "missing";
@@ -129,20 +130,25 @@ export function createHelperWatcher({
 }
 
 export function describeHelperState(state, { need } = {}) {
-    const video = need === "video";
+    const video = need === "video" || need === "convert";
+    const convert = need === "convert";
     switch (state) {
         case "checking":
             return { title: "Đang tìm helper trên máy…" };
         case "ready":
             return {
                 title: "Helper đang chạy",
-                subtitle: video
+                subtitle: convert
+                    ? "ffmpeg: có · sẵn sàng chuyển video"
+                    : video
                     ? "ffmpeg: có · sẵn sàng tách video"
                     : "7-Zip: có · sẵn sàng giải nén",
             };
         case "missing":
             return {
-                title: video
+                title: convert
+                    ? "Chưa chạy helper. Cần helper để chuyển video xem trước."
+                    : video
                     ? "Chưa chạy helper. Cần helper để tách video."
                     : "Chưa chạy helper. Cần helper để giải nén .rar/.7z.",
                 steps: [
@@ -166,15 +172,18 @@ export function describeHelperState(state, { need } = {}) {
                 title: video
                     ? "Helper đang chạy nhưng máy chưa có ffmpeg"
                     : "Helper đang chạy nhưng máy chưa có 7-Zip",
-                subtitle: video
+                subtitle: convert
+                    ? "Cần ffmpeg để chuyển video xem trước. Cài xong không cần chạy lại helper."
+                    : video
                     ? "Cần ffmpeg để tách video. Cài xong không cần chạy lại helper."
                     : "Cần 7-Zip để mở .rar/.7z. Cài xong không cần chạy lại helper.",
             };
         case "lost":
             return {
                 title: "Mất kết nối với helper giữa chừng",
-                subtitle:
-                    'Có thể cửa sổ PowerShell đã bị đóng. File đã tải lên một phần sẽ được dọn. Chạy lại lệnh bên dưới, khi thấy "Helper đang chạy" thì bấm Giải nén lại.',
+                subtitle: convert
+                    ? 'Có thể cửa sổ PowerShell đã bị đóng. File đã tải lên một phần sẽ được dọn. Chạy lại lệnh bên dưới, khi thấy "Helper đang chạy" thì mở lại video.'
+                    : 'Có thể cửa sổ PowerShell đã bị đóng. File đã tải lên một phần sẽ được dọn. Chạy lại lệnh bên dưới, khi thấy "Helper đang chạy" thì bấm Giải nén lại.',
             };
         default:
             return {};

@@ -67,6 +67,7 @@ const MAX_SESSIONS = 8;
 
 /** id -> { dir, state: uploading|splitting|done|error, parts: [bytes], error } */
 const jobs = new Map();
+const convertJobs = new Map();
 const splitTasks = new Set();
 const splitChildren = new Set();
 const idleObservers = new Set();
@@ -385,6 +386,460 @@ async function split(job, input, size, piece, limit) {
     }
 }
 
+const CONVERT_EXTS = new Set(
+    "avi wmv asf flv mpg mpeg vob 3gp 3g2 rm rmvb divx mts m2ts ts".split(" "),
+);
+const convertLimit = (name, fallback) => {
+    const value = process.env[name];
+    return value !== undefined &&
+        /^\d+$/.test(value) &&
+        Number.isSafeInteger(Number(value))
+        ? Number(value)
+        : fallback;
+};
+const CONVERT_MAX = convertLimit(
+    "CLOUDGRAM_CONVERT_MAX_SOURCE_BYTES",
+    8 * 1024 ** 3,
+);
+const CONVERT_RESERVE = convertLimit(
+    "CLOUDGRAM_CONVERT_MIN_FREE_BYTES",
+    1024 ** 3,
+);
+const CONVERT_TIMEOUT = convertLimit(
+    "CLOUDGRAM_CONVERT_TIMEOUT_MS",
+    2 * 3600 * 1000,
+);
+const CONVERT_READY_KEEP = convertLimit(
+    "CLOUDGRAM_CONVERT_READY_KEEP_MS",
+    30 * 60000,
+);
+
+const GPU_ENCODERS = ["h264_nvenc", "h264_amf", "h264_qsv"];
+const CONVERT_SCALE = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+let convertEncoderPromise;
+
+export function parseH264Encoders(output) {
+    const found = new Set();
+    for (const line of output.split(/\r?\n/)) {
+        const match = /^\s*V[A-Z.]{5}\s+(\S+)/.exec(line);
+        if (match) found.add(match[1]);
+    }
+    return GPU_ENCODERS.filter((encoder) => found.has(encoder));
+}
+
+export function convertEncodeArgs(encoder) {
+    if (encoder === "libx264")
+        return ["-c:v", encoder, "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"];
+    if (encoder === "h264_nvenc")
+        return ["-c:v", encoder, "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"];
+    if (encoder === "h264_amf")
+        return ["-c:v", encoder, "-quality", "speed", "-rc", "vbr_peak", "-b:v", "6M", "-pix_fmt", "yuv420p"];
+    if (encoder === "h264_qsv")
+        return ["-c:v", encoder, "-preset", "veryfast", "-global_quality", "23", "-pix_fmt", "nv12"];
+    return ["-c:v", encoder];
+}
+
+function probeEncoder(job, encoder) {
+    return new Promise((resolve) => {
+        const child = spawn(FFMPEG, [
+            "-hide_banner", "-nostdin", "-f", "lavfi", "-i",
+            "testsrc=duration=0.3:size=640x360:rate=10",
+            "-vf", CONVERT_SCALE, ...convertEncodeArgs(encoder), "-f", "null", "-",
+        ], { stdio: "ignore", windowsHide: true });
+        job.child = child;
+        splitChildren.add(child);
+        const timer = setTimeout(() => killExtractor(child), 20000);
+        child.once("error", () => {});
+        child.once("close", (code) => {
+            clearTimeout(timer);
+            splitChildren.delete(child);
+            if (job.child === child) job.child = null;
+            resolve(code === 0);
+        });
+    });
+}
+
+function chooseConvertEncoder(job, stopped) {
+    if (!convertEncoderPromise) {
+        convertEncoderPromise = (async () => {
+            const override = process.env.CLOUDGRAM_CONVERT_ENCODER || "auto";
+            if (override === "cpu" || override === "libx264") return "libx264";
+            if (!/^[a-z0-9_]+$/.test(override)) return "libx264";
+            let candidates;
+            if (override === "auto") {
+                try {
+                    candidates = parseH264Encoders(await convertProcess(job, FFMPEG, ["-hide_banner", "-encoders"]));
+                } catch {
+                    return "libx264";
+                }
+            } else candidates = [override];
+            for (const encoder of candidates) {
+                if (stopped()) break;
+                if (await probeEncoder(job, encoder))
+                    return GPU_ENCODERS.includes(encoder) ? encoder : "libx264";
+            }
+            return "libx264";
+        })().finally(() => {
+            if (stopped()) convertEncoderPromise = undefined;
+        });
+    }
+    return convertEncoderPromise;
+}
+
+function convertProcess(job, bin, args, progress) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(bin, args, {
+            cwd: job.dir,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "ignore"],
+        });
+        job.child = child;
+        splitChildren.add(child);
+        let output = "";
+        child.stdout.on("data", (data) => {
+            output += data.toString();
+            if (progress) {
+                const lines = output.split(/\r?\n/);
+                output = lines.pop();
+                for (const line of lines) {
+                    const match = /^out_time_(?:us|ms)=(\d+)$/.exec(line);
+                    if (match && job.duration > 0)
+                        job.percent = Math.min(
+                            99,
+                            Math.floor(
+                                (Number(match[1]) / 1000000 / job.duration) *
+                                    100,
+                            ),
+                        );
+                }
+            }
+        });
+        child.once("error", reject);
+        child.once("close", (code) => {
+            splitChildren.delete(child);
+            if (job.child === child) job.child = null;
+            if (code === 0) resolve(output);
+            else reject(new Error("process failed"));
+        });
+    });
+}
+
+async function convertVideo(job) {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        if (job.child) killExtractor(job.child);
+    }, CONVERT_TIMEOUT);
+    try {
+        const probe = JSON.parse(
+            await convertProcess(job, FFPROBE, [
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name:format=duration",
+                "-of",
+                "json",
+                job.source,
+            ]),
+        );
+        if (job.deleted || timedOut) throw new Error("stopped");
+        const video = probe.streams?.find((s) => s.codec_type === "video");
+        const audio = probe.streams?.find((s) => s.codec_type === "audio");
+        if (!video) throw new Error("no video");
+        job.duration = Number(probe.format?.duration) || 0;
+        const args = [
+            "-hide_banner",
+            "-nostdin",
+            "-y",
+            "-i",
+            job.source,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+        ];
+        job.encoder = video.codec_name === "h264"
+            ? "copy"
+            : await chooseConvertEncoder(job, () => job.deleted || timedOut);
+        if (job.deleted || timedOut) throw new Error("stopped");
+        const encode = async () => {
+            const videoArgs = job.encoder === "copy"
+                ? ["-c:v", "copy"]
+                : [...convertEncodeArgs(job.encoder), "-vf", CONVERT_SCALE];
+            const audioArgs = audio?.codec_name === "aac"
+                ? ["-c:a", "copy"]
+                : ["-c:a", "aac", "-b:a", "128k"];
+            await convertProcess(job, FFMPEG, [
+                ...args, ...videoArgs, ...audioArgs,
+                "-movflags", "+faststart", "-progress", "pipe:1", "out.mp4",
+            ], true);
+        };
+        try {
+            await encode();
+        } catch (error) {
+            if (job.encoder === "copy" || job.encoder === "libx264" || job.deleted || timedOut)
+                throw error;
+            job.encoder = "libx264";
+            job.percent = 0;
+            fs.rmSync(path.join(job.dir, "out.mp4"), { force: true });
+            await encode();
+        }
+        if (job.deleted || timedOut) throw new Error("stopped");
+        fs.rmSync(path.join(job.dir, job.source), { force: true });
+        job.percent = 100;
+        job.lastAccess = job.now();
+        job.state = "ready";
+    } catch {
+        if (!job.deleted) {
+            job.state = "failed";
+            job.error = { code: timedOut ? "timeout" : "convert_failed" };
+            rm(job.dir);
+        }
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function removeConvertJob(job) {
+    job.deleted = true;
+    job.playToken = null;
+    const streams = [...job.streams].map(({ stream, res }) => {
+        const closed = stream.closed
+            ? Promise.resolve()
+            : new Promise((resolve) => stream.once("close", resolve));
+        stream.destroy();
+        res.destroy();
+        return closed;
+    });
+    await Promise.all(streams);
+    if (job.uploading) {
+        job.request.destroy();
+        await job.uploadDone;
+    }
+    if (job.child) killExtractor(job.child);
+    if (job.task) await job.task;
+    rm(job.dir);
+}
+
+function playConvert(req, res, token) {
+    const candidate = Buffer.from(token);
+    const job = Array.from(convertJobs.values()).find((entry) => {
+        if (!entry.playToken) return false;
+        const expected = Buffer.from(entry.playToken);
+        return candidate.length === expected.length &&
+            crypto.timingSafeEqual(candidate, expected);
+    });
+    if (!job || job.deleted || job.state !== "ready")
+        return extractError(res, 404, "not_found");
+    job.lastAccess = job.now();
+    const file = path.join(job.dir, "out.mp4");
+    let size;
+    try {
+        size = fs.statSync(file).size;
+    } catch (error) {
+        if (error.code === "ENOENT")
+            return reply(res, 404, { error: { code: "not_found" } });
+        throw error;
+    }
+    let start = 0;
+    let end = size - 1;
+    let status = 200;
+    const headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Type": "video/mp4",
+        "Cache-Control": "no-store",
+    };
+    if (req.headers.range !== undefined) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+        if (match && (match[1] || match[2])) {
+            if (!match[1]) start = Math.max(0, size - Number(match[2]));
+            else {
+                start = Number(match[1]);
+                if (match[2]) end = Math.min(end, Number(match[2]));
+            }
+        }
+        if (!match || (!match[1] && !match[2]) || start > end || start >= size) {
+            res.writeHead(416, { ...headers, "Content-Range": `bytes */${size}` });
+            return res.end();
+        }
+        status = 206;
+        headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
+    }
+    headers["Content-Length"] = Math.max(0, end - start + 1);
+    res.writeHead(status, headers);
+    if (req.method === "HEAD" || size === 0) return res.end();
+    const stream = fs.createReadStream(file, { start, end });
+    const active = { stream, res };
+    job.streams.add(active);
+    res.on("close", () => {
+        job.streams.delete(active);
+        stream.destroy();
+    });
+    stream.on("error", () => res.destroy());
+    stream.pipe(res);
+}
+
+async function handleConvert(req, res, url, route, state) {
+    if (req.method === "POST" && route.length === 2 && route[1] === "jobs") {
+        let body;
+        try {
+            body = JSON.parse((await readBody(req, 4096)).toString());
+        } catch {
+            return extractError(res, 400, "input");
+        }
+        if (!CONVERT_EXTS.has(body?.ext))
+            return extractError(res, 400, "unsupported_ext");
+        if (
+            !Number.isSafeInteger(body.size) ||
+            body.size <= 0 ||
+            body.size > Math.min(CONVERT_MAX, 8 * 1024 ** 3)
+        )
+            return extractError(res, 413, "too_large");
+        if (
+            [...convertJobs.values()].some((j) =>
+                ["uploading", "converting"].includes(j.state),
+            )
+        )
+            return extractError(res, 409, "helper_busy");
+        if (!has(FFMPEG) || !has(FFPROBE))
+            return extractError(res, 422, "no_ffmpeg");
+        fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
+        const disk = await state.deps.statfs(ROOT);
+        if (
+            Number(disk.bavail) * Number(disk.bsize) <
+            2 * body.size + CONVERT_RESERVE
+        )
+            return extractError(res, 413, "disk_full");
+        if (
+            [...convertJobs.values()].some((j) =>
+                ["uploading", "converting"].includes(j.state),
+            )
+        )
+            return extractError(res, 409, "helper_busy");
+        const id = crypto.randomBytes(16).toString("hex");
+        const token = crypto.randomBytes(32).toString("hex");
+        const dir = path.join(ROOT, `convert-${id}`);
+        fs.mkdirSync(dir, { mode: 0o700 });
+        const source = `source.${body.ext}`;
+        fs.closeSync(fs.openSync(path.join(dir, source), "wx"));
+        convertJobs.set(id, {
+            dir,
+            source,
+            token: Buffer.from(token),
+            playToken: crypto.randomBytes(32).toString("hex"),
+            streams: new Set(),
+            size: body.size,
+            received: 0,
+            state: "uploading",
+            percent: 0,
+            lastAccess: state.deps.now(),
+            now: state.deps.now,
+        });
+        return reply(res, 201, { jobId: id, token, chunkSize: ARCHIVE_CHUNK });
+    }
+    if (route[1] !== "jobs" || !route[2])
+        return extractError(res, 404, "not_found");
+    const job = convertJobs.get(route[2]);
+    if (!job) return extractError(res, 404, "not_found");
+    const token = Buffer.from(req.headers["x-job-token"] || "");
+    if (
+        token.length !== job.token.length ||
+        !crypto.timingSafeEqual(token, job.token)
+    )
+        return extractError(res, 403, "token");
+    job.lastAccess = state.deps.now();
+    if (req.method === "DELETE" && route.length === 3) {
+        convertJobs.delete(route[2]);
+        await removeConvertJob(job);
+        res.writeHead(204);
+        return res.end();
+    }
+    if (req.method === "GET" && route.length === 3)
+        return reply(res, 200, {
+            state: job.state,
+            progress: { percent: job.percent },
+            ...(job.encoder ? { encoder: job.encoder } : {}),
+            ...(job.error ? { error: job.error } : {}),
+            ...(job.state === "ready"
+                ? { playUrl: `/convert/play/${job.playToken}/video.mp4` }
+                : {}),
+        });
+    if (req.method === "POST" && route.length === 4 && route[3] === "run") {
+        if (
+            job.state !== "uploading" ||
+            job.uploading ||
+            job.received !== job.size
+        )
+            return extractError(res, 409, "incomplete");
+        job.state = "converting";
+        job.task = convertVideo(job);
+        splitTasks.add(job.task);
+        void job.task.finally(() => {
+            splitTasks.delete(job.task);
+            notifyIdle();
+        });
+        return reply(res, 202, { state: "converting" });
+    }
+    if (req.method !== "PUT" || route.length !== 4 || route[3] !== "source")
+        return extractError(res, 404, "not_found");
+    if (job.state !== "uploading")
+        return extractError(res, 409, "already_run");
+    const raw = url.searchParams.get("offset");
+    if (
+        raw === null ||
+        !/^\d+$/.test(raw) ||
+        !Number.isSafeInteger(Number(raw))
+    )
+        return extractError(res, 400, "offset");
+    if (job.uploading || Number(raw) !== job.received)
+        return reply(res, 409, { received: job.received });
+    job.uploading = true;
+    job.request = req;
+    let finish;
+    job.uploadDone = new Promise((resolve) => {
+        finish = resolve;
+    });
+    let file;
+    let length = 0;
+    let tooLarge = false;
+    try {
+        file = await state.deps.open(path.join(job.dir, job.source), "r+");
+        for await (const chunk of req) {
+            length += chunk.length;
+            if (length > ARCHIVE_CHUNK || job.received + length > job.size) {
+                tooLarge = true;
+                break;
+            }
+            let written = 0;
+            while (written < chunk.length) {
+                const result = await file.write(
+                    chunk,
+                    written,
+                    chunk.length - written,
+                    job.received + length - chunk.length + written,
+                );
+                written += result.bytesWritten;
+            }
+        }
+        if (tooLarge || job.deleted) await file.truncate(job.received);
+        else job.received += length;
+    } catch (error) {
+        if (file) await file.truncate(job.received);
+        if (!job.deleted) {
+            if (error.code === "ENOSPC")
+                return reply(res, 413, { error: { code: "disk_full" } });
+            throw error;
+        }
+    } finally {
+        if (file) await file.close();
+        job.uploading = false;
+        finish();
+    }
+    if (job.deleted) return;
+    if (tooLarge) return extractError(res, 413, "too_large");
+    return reply(res, 200, { received: job.received });
+}
+
 function reply(res, code, body) {
     res.writeHead(code, { "Content-Type": "application/json" });
     res.end(JSON.stringify(body));
@@ -418,6 +873,24 @@ async function handle(req, res, state) {
         return play(req, res, session);
     }
 
+    if (
+        /^\/convert\/play\/[^/]+\/video\.mp4$/.test(url.pathname) &&
+        ["GET", "HEAD"].includes(req.method)
+    ) {
+        if (origin && !ORIGINS.has(origin)) return deny("origin");
+        if (origin) {
+            res.setHeader("Access-Control-Allow-Origin", origin);
+            res.setHeader("Vary", "Origin");
+            res.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges");
+        }
+        try {
+            return playConvert(req, res, route[2]);
+        } catch {
+            if (res.headersSent) return res.destroy();
+            return reply(res, 500, { error: { code: "convert_failed" } });
+        }
+    }
+
     if (!ORIGINS.has(origin)) return deny("origin");
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
@@ -443,6 +916,14 @@ async function handle(req, res, state) {
     if (req.headers["x-cloudgram"] !== "1") return deny("header");
 
     if (isExtract) return handleExtract(req, res, url, route, state);
+    if (route[0] === "convert") {
+        try {
+            return await handleConvert(req, res, url, route, state);
+        } catch {
+            if (res.headersSent) return res.destroy();
+            return reply(res, 500, { error: { code: "convert_failed" } });
+        }
+    }
 
     if (req.method === "GET" && url.pathname === "/status")
         return reply(res, 200, {
@@ -454,6 +935,7 @@ async function handle(req, res, state) {
             players: Object.keys(players()),
             ffmpeg: has(FFMPEG),
             ffprobe: has(FFPROBE),
+            convert: true,
         });
 
     if (req.method === "POST" && url.pathname === "/jobs") {
@@ -1714,6 +2196,7 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         deps: {
             now: deps.now || Date.now,
             statfs: deps.statfs || fs.promises.statfs,
+            open: deps.open || fs.promises.open,
             opendir: deps.opendir || fs.promises.opendir,
             lstat: deps.lstat || fs.promises.lstat,
             randomBytes: deps.randomBytes || crypto.randomBytes,
@@ -1739,6 +2222,12 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
     }
     const sweepExtractJobs = () => {
         const now = state.deps.now();
+        for (const [id, job] of convertJobs) {
+            if (now - job.lastAccess >= STALE_MS) {
+                convertJobs.delete(id);
+                void removeConvertJob(job).finally(notifyIdle);
+            }
+        }
         for (const [id, job] of state.jobs)
             if (
                 job.uploading
@@ -1796,7 +2285,12 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         const hasWork = () =>
             splitTasks.size > 0 ||
             sessions.size > 0 ||
-            [...state.jobs.values()].some(activeJob);
+            [...state.jobs.values()].some(activeJob) ||
+            [...convertJobs.values()].some((job) =>
+                job.state === "uploading" || job.state === "converting" ||
+                (job.state === "ready" &&
+                    state.deps.now() - job.lastAccess < CONVERT_READY_KEEP),
+            );
         const isBusy = () => inFlight > 0 || hasWork();
         const update = (activity = false) => {
             const now = Date.now();
@@ -1860,6 +2354,20 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
     timer.unref();
     const cleanup = () => {
         clearInterval(timer);
+        for (const job of convertJobs.values()) {
+            job.deleted = true;
+            for (const { stream, res } of job.streams) {
+                stream.destroy();
+                res.destroy();
+            }
+            if (job.child) killExtractor(job.child);
+            try {
+                rm(job.dir);
+            } catch {
+                /* continue cleanup */
+            }
+        }
+        convertJobs.clear();
         for (const job of state.jobs.values()) {
             job.deleted = true;
             try { job.controller?.abort(new Error("aborted")); }
