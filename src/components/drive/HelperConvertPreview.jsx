@@ -139,90 +139,79 @@ export default function HelperConvertPreview({
 
     const ready = state === "ready" && !lost;
     const percent = Math.round(progress.percent);
+    if (phase === "playing") return renderPlayer(playUrl);
     return (
         <Paper sx={{ maxWidth: 560, mx: "auto", p: 2 }}>
             <Stack spacing={2}>
-                {phase === "playing" ? (
-                    renderPlayer(playUrl)
-                ) : (
+                <Typography>
+                    Video này lớn ({formatSize(item.size)}) nên trình duyệt
+                    không mở thẳng được. Helper sẽ chuyển sang MP4 trên máy bạn
+                    rồi phát. Máy sẽ chạy khá nặng vài phút.
+                </Typography>
+                <HelperStatus
+                    state={lost ? "lost" : state}
+                    need="convert"
+                    command={runCommand(window.location.origin)}
+                    onRecheck={refresh}
+                />
+                {phase === "working" ? (
                     <>
                         <Typography>
-                            Video này lớn ({formatSize(item.size)}) nên trình
-                            duyệt không mở thẳng được. Helper sẽ chuyển sang MP4
-                            trên máy bạn rồi phát. Máy sẽ chạy khá nặng vài
-                            phút.
+                            {progress.stage === "uploading"
+                                ? "Đang gửi tệp sang helper…"
+                                : "Đang chuyển đổi…"}{" "}
+                            {percent}%
                         </Typography>
-                        <HelperStatus
-                            state={lost ? "lost" : state}
-                            need="convert"
-                            command={runCommand(window.location.origin)}
-                            onRecheck={refresh}
-                        />
-                        {phase === "working" ? (
-                            <>
-                                <Typography>
-                                    {progress.stage === "uploading"
-                                        ? "Đang gửi tệp sang helper…"
-                                        : "Đang chuyển đổi…"}{" "}
-                                    {percent}%
+                        <LinearProgress variant="determinate" value={percent} />
+                        <Button onClick={cancel}>Huỷ</Button>
+                    </>
+                ) : (
+                    <>
+                        {phase === "error" && failure && (
+                            <Alert severity="error">
+                                <AlertTitle>
+                                    {convertMessage(failure.code)}
+                                </AlertTitle>
+                                <Typography variant="body2">
+                                    Lỗi xảy ra ở bước{" "}
+                                    {convertStageLabel(failure.stage)}
                                 </Typography>
-                                <LinearProgress
-                                    variant="determinate"
-                                    value={percent}
-                                />
-                                <Button onClick={cancel}>Huỷ</Button>
-                            </>
-                        ) : (
-                            <>
-                                {phase === "error" && failure && (
-                                    <Alert severity="error">
-                                        <AlertTitle>
-                                            {convertMessage(failure.code)}
-                                        </AlertTitle>
-                                        <Typography variant="body2">
-                                            Lỗi xảy ra ở bước{" "}
-                                            {convertStageLabel(failure.stage)}
-                                        </Typography>
-                                        <Typography variant="body2">
-                                            {failure.detail}
-                                        </Typography>
-                                        <Button
-                                            onClick={() => {
-                                                navigator.clipboard
-                                                    ?.writeText(failure.detail)
-                                                    .then(() => setCopied(true))
-                                                    .catch(() => {});
-                                            }}
-                                        >
-                                            {copied
-                                                ? "Đã sao chép"
-                                                : "Sao chép chi tiết"}
-                                        </Button>
-                                    </Alert>
-                                )}
-                                {!ready && (
-                                    <Typography variant="caption">
-                                        {state === "checking" && !lost
-                                            ? "Đang kiểm tra helper…"
-                                            : "Cần chạy helper trước"}
-                                    </Typography>
-                                )}
-                                <Stack direction="row" spacing={1}>
-                                    <Button
-                                        variant="contained"
-                                        disabled={!ready}
-                                        onClick={start}
-                                    >
-                                        {phase === "error"
-                                            ? "Thử lại"
-                                            : "Chuyển và xem"}
-                                    </Button>
-                                    <Button onClick={onDownload}>
-                                        Tải xuống
-                                    </Button>
-                                </Stack>
-                            </>
+                                <Typography variant="body2">
+                                    {failure.detail}
+                                </Typography>
+                                <Button
+                                    onClick={() => {
+                                        navigator.clipboard
+                                            ?.writeText(failure.detail)
+                                            .then(() => setCopied(true))
+                                            .catch(() => {});
+                                    }}
+                                >
+                                    {copied
+                                        ? "Đã sao chép"
+                                        : "Sao chép chi tiết"}
+                                </Button>
+                            </Alert>
                         )}
+                        {!ready && (
+                            <Typography variant="caption">
+                                {state === "checking" && !lost
+                                    ? "Đang kiểm tra helper…"
+                                    : "Cần chạy helper trước"}
+                            </Typography>
+                        )}
+                        <Stack direction="row" spacing={1}>
+                            <Button
+                                variant="contained"
+                                disabled={!ready}
+                                onClick={start}
+                            >
+                                {phase === "error"
+                                    ? "Thử lại"
+                                    : "Chuyển và xem"}
+                            </Button>
+                            <Button onClick={onDownload}>Tải xuống</Button>
+                        </Stack>
                     </>
                 )}
             </Stack>

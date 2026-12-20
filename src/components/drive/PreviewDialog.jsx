@@ -44,6 +44,8 @@ import { canStream, streamOffReason, streamUrl } from "../../services/stream";
 import { EXTERNAL_PLAYER, LOCAL_HELPER } from "../../config/features";
 import { partChain } from "../../utils/partGroup";
 import VideoPlayer from "./VideoPlayer";
+import HelperConvertPreview from "./HelperConvertPreview";
+import { needsHelperConvert } from "./convertRoute";
 import { prefetch } from "../../services/storyboard";
 import {
     answerPrefetch,
@@ -186,6 +188,12 @@ export default function PreviewDialog({
     const isImage = kind === "image";
     // a streamed video plays as it arrives, so its size does not matter
     const convert = Boolean(item) && kind === "video" && needsConvert(item);
+    const helperConvert =
+        Boolean(item) &&
+        needsHelperConvert(item, kind, {
+            localHelper: LOCAL_HELPER,
+            limitMiB: LIMITS.video,
+        });
     const streaming = kind === "video" && canStream() && !convert;
     // the full player: for a stream, and for a video converted in this tab
     const fullPlayer = streaming || convert;
@@ -521,6 +529,37 @@ export default function PreviewDialog({
     const loading = state.status === "loading" || state.status === "idle";
 
     const body = () => {
+        if (helperConvert)
+            return (
+                <HelperConvertPreview
+                    key={item.id}
+                    item={item}
+                    onDownload={download}
+                    renderPlayer={(url) => (
+                        <VideoPlayer
+                            ref={player}
+                            fullscreenTarget={playerContainer}
+                            parts={group?.chain}
+                            startAt={group?.index}
+                            record={item}
+                            src={url}
+                            local
+                            readOnly={readOnly}
+                            onPlayback={setPlayback}
+                            poster={placeholder}
+                            next={nextVideo}
+                            onNext={nextVideo && (() => onNavigate(nextVideo))}
+                            onPrev={prevVideo && (() => onNavigate(prevVideo))}
+                            onDownload={download}
+                            onExternal={
+                                EXTERNAL_PLAYER && onAction
+                                    ? () => onAction("external", live)
+                                    : undefined
+                            }
+                        />
+                    )}
+                />
+            );
         if (
             isImage &&
             state.status !== "error" &&
