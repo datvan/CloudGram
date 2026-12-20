@@ -5,6 +5,9 @@ import {
     runCommand,
     messageFor,
     progressText,
+    stageLabel,
+    detailLine,
+    GENERIC_MESSAGE,
 } from "./extractMessages.js";
 
 const zipMessages = {
@@ -38,9 +41,62 @@ const helperMessages = {
     aborted: "Giải nén không thành công.",
 };
 
+test("stage labels and safe diagnostic details", () => {
+    assert.deepEqual(
+        [
+            "probe",
+            "download",
+            "send",
+            "extract",
+            "folder",
+            "upload",
+            "other",
+        ].map(stageLabel),
+        [
+            "kiểm tra helper",
+            "tải file nén từ Telegram",
+            "gửi file cho helper",
+            "giải nén",
+            "tạo thư mục",
+            "tải các file lên Telegram",
+            "không rõ",
+        ],
+    );
+    const now = new Date(2026, 11, 20, 9, 5);
+    assert.equal(
+        detailLine({
+            error: { code: "corrupt" },
+            stage: "extract",
+            helperState: "ready",
+            now,
+        }),
+        "bước: giải nén · mã: corrupt · helper: chạy · 20/12 09:05",
+    );
+    const detail = detailLine({
+        error: { message: "secret.rar https://example.com/a password=secret" },
+        stage: "send",
+        now,
+    });
+    assert.ok(!detail.includes("secret"));
+    assert.ok(!detail.includes("https://"));
+    assert.ok(
+        !detailLine({ error: { message: "secret" }, now }).includes("secret"),
+    );
+    for (const [helperState, label] of [
+        ["missing", "không thấy"],
+        ["outdated", "cũ"],
+        ["no_extractor", "thiếu 7-Zip"],
+        ["checking", "không rõ"],
+    ])
+        assert.ok(
+            detailLine({ error: {}, helperState, now }).includes(
+                `helper: ${label}`,
+            ),
+        );
+});
+
 test("helper command uses the origin without trailing slashes", () => {
-    const expected =
-        "irm https://cloudgram.example.com/helper/run.ps1 | iex";
+    const expected = "irm https://cloudgram.example.com/helper/run.ps1 | iex";
     assert.equal(runCommand("https://cloudgram.example.com"), expected);
     assert.equal(runCommand("https://cloudgram.example.com/"), expected);
     assert.equal(runCommand("https://cloudgram.example.com///"), expected);
@@ -67,7 +123,8 @@ test("existing ZIP errors retain their exact text and message fallback", () => {
         ),
         "Không đủ dung lượng trống trên máy để giải nén. (cần 1 MB)",
     );
-    assert.equal(messageFor({}, { kind: "zip" }), "Giải nén không thành công.");
+    assert.equal(GENERIC_MESSAGE, "Giải nén không thành công.");
+    assert.equal(messageFor({}, { kind: "zip" }), GENERIC_MESSAGE);
 });
 
 test("helper errors and password prompts have their specified text", () => {

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import PropTypes from "prop-types";
 import {
     Alert,
+    AlertTitle,
     Box,
     Button,
     Checkbox,
@@ -19,15 +20,19 @@ import {
 import { extractArchive } from "../../services/archive/extractArchive";
 import { isCleanExtraction } from "../../services/archive/isCleanExtraction";
 import {
-    helperHelp,
     runCommand,
     messageFor,
     progressText,
+    stageLabel,
+    detailLine,
+    GENERIC_MESSAGE,
 } from "../../services/archive/extractMessages";
 import { archiveKind } from "./fileTypes";
 import { accountName } from "../../services/account";
 import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
 import DuplicateDialog from "./DuplicateDialog";
+import HelperStatus from "./HelperStatus";
+import { useHelperStatus } from "../../hooks/useHelperStatus";
 
 export default function ExtractDialog({
     item,
@@ -45,6 +50,25 @@ export default function ExtractDialog({
     const [duplicate, setDuplicate] = useState(null);
     const username = accountName();
     const kind = archiveKind(item);
+    const needsHelper = kind === "rar" || kind === "7z";
+    const { state: helperState, refresh } = useHelperStatus({
+        need: "archive",
+        format: needsHelper ? kind : undefined,
+        enabled: needsHelper && !running && !result,
+    });
+    const [lost, setLost] = useState(false);
+    const sawRecheck = useRef(false);
+    useEffect(() => {
+        if (!lost || running) return;
+        if (helperState !== "ready") {
+            sawRecheck.current = true;
+        } else if (sawRecheck.current) {
+            setLost(false);
+        }
+    }, [helperState, lost, running]);
+    useEffect(() => {
+        if (lost && !running) refresh();
+    }, [lost, running, refresh]);
     const [trashOriginal, setTrashOriginal] = useState(() =>
         readDeletePref(username, "extract"),
     );
@@ -63,6 +87,8 @@ export default function ExtractDialog({
         setProgress(null);
         setRunning(true);
         setError(null);
+        setCopied(false);
+        setLost(false);
         setResult(null);
         let clean = false;
         try {
@@ -95,6 +121,13 @@ export default function ExtractDialog({
         } catch (e) {
             if (abort.signal.aborted || e?.name === "AbortError") return;
             if (e?.code === "zip_password") setNeedPassword(true);
+            if (
+                needsHelper &&
+                ["helper_missing", "helper_outdated"].includes(e?.code)
+            ) {
+                sawRecheck.current = false;
+                setLost(true);
+            }
             setError(e);
         } finally {
             // Settle any duplicate prompt abandoned by a parallel upload failure.
@@ -142,6 +175,19 @@ export default function ExtractDialog({
             ? (progress.index / progress.total) * 100
             : null;
     const status = progressText(progress, { kind });
+    const displayHelperState = lost ? "lost" : helperState;
+    const helperReady = !needsHelper || (helperState === "ready" && !lost);
+    const message = error && messageFor(error, { kind });
+    const helperExplainsError =
+        needsHelper &&
+        (lost || ["helper_missing", "helper_outdated"].includes(error?.code));
+    const detail =
+        error &&
+        detailLine({
+            error,
+            stage: error.stage,
+            helperState: needsHelper ? displayHelperState : undefined,
+        });
 
     return (
         <>
@@ -159,6 +205,14 @@ export default function ExtractDialog({
                             một thư mục mới nằm cạnh{" "}
                             {kind === "zip" ? "file ZIP" : "file nén"} này.
                         </Typography>
+                    )}
+                    {needsHelper && !running && !result && (
+                        <HelperStatus
+                            state={displayHelperState}
+                            need="archive"
+                            command={runCommand(window.location.origin)}
+                            onRecheck={refresh}
+                        />
                     )}
                     {!running && !result && (
                         <FormControlLabel
@@ -191,7 +245,11 @@ export default function ExtractDialog({
                             value={password}
                             onChange={(e) => setPassword(e.target.value)}
                             onKeyDown={(e) => {
-                                if (e.key === "Enter" && password)
+                                if (
+                                    e.key === "Enter" &&
+                                    password &&
+                                    helperReady
+                                )
                                     start(password);
                             }}
                             sx={{ mt: 1 }}
@@ -248,79 +306,60 @@ export default function ExtractDialog({
                     )}
                     {error && (
                         <Alert severity="error" sx={{ mt: 1 }}>
-                            {messageFor(error, { kind })}
-                            {helperHelp(error.code) &&
-                                error.code !== "no_extractor" && (
-                                    <Stack spacing={1} sx={{ mt: 1 }}>
+                            {message === GENERIC_MESSAGE ? (
+                                <>
+                                    <AlertTitle>
+                                        Giải nén không thành công
+                                    </AlertTitle>
+                                    <Typography variant="body2">
+                                        Lỗi xảy ra ở bước{" "}
+                                        <b>{stageLabel(error.stage)}</b>.
+                                        {helperState === "ready" &&
+                                        needsHelper &&
+                                        !lost
+                                            ? " Helper đang chạy bình thường."
+                                            : ""}
+                                        {
+                                            ' Thử lại sau ít phút. Nếu vẫn lỗi, bấm "Sao chép chi tiết" và gửi cho người hỗ trợ.'
+                                        }
+                                    </Typography>
+                                </>
+                            ) : (
+                                <>
+                                    {!helperExplainsError && (
                                         <Typography variant="body2">
-                                            Mở PowerShell và dán lệnh sau khi
-                                            cần giải nén .rar/.7z (hoặc tách
-                                            video); giữ cửa sổ đó mở, helper tự
-                                            tắt sau 10 phút không dùng. Đóng cửa
-                                            sổ hoặc nhấn Ctrl+C để dừng.
+                                            {message}
                                         </Typography>
-                                        <Stack
-                                            direction="row"
-                                            spacing={1}
-                                            alignItems="center"
-                                        >
-                                            <Box
-                                                component="code"
-                                                sx={{
-                                                    fontFamily: "monospace",
-                                                    userSelect: "all",
-                                                    wordBreak: "break-all",
-                                                }}
-                                            >
-                                                {runCommand(
-                                                    window.location.origin,
-                                                )}
-                                            </Box>
-                                            <Button
-                                                size="small"
-                                                onClick={() => {
-                                                    if (
-                                                        navigator.clipboard
-                                                            ?.writeText
-                                                    ) {
-                                                        navigator.clipboard
-                                                            .writeText(
-                                                                runCommand(
-                                                                    window
-                                                                        .location
-                                                                        .origin,
-                                                                ),
-                                                            )
-                                                            .then(() =>
-                                                                setCopied(true),
-                                                            )
-                                                            .catch(() => {});
-                                                    }
-                                                }}
-                                            >
-                                                {copied
-                                                    ? "Đã chép"
-                                                    : "Sao chép"}
-                                            </Button>
-                                        </Stack>
-                                        <Typography variant="caption">
-                                            Cần Node.js 20 trở lên và 7-Zip để
-                                            giải nén .rar/.7z. Chạy lại lệnh
-                                            để tải helper mới nhất.
-                                        </Typography>
-                                    </Stack>
-                                )}
-                            {error.code === "no_extractor" && (
-                                <Typography variant="body2" sx={{ mt: 1 }}>
-                                    <a
-                                        href="https://www.7-zip.org/"
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                    >
-                                        Tải 7-Zip
-                                    </a>
-                                </Typography>
+                                    )}
+                                    <Typography variant="body2">
+                                        Lỗi xảy ra ở bước{" "}
+                                        <b>{stageLabel(error.stage)}</b>.
+                                    </Typography>
+                                </>
                             )}
+                            <Box
+                                component="code"
+                                sx={{
+                                    display: "block",
+                                    fontFamily: "monospace",
+                                    overflowWrap: "anywhere",
+                                    p: 1,
+                                    bgcolor: "action.hover",
+                                }}
+                            >
+                                {detail}
+                            </Box>
+                            <Button
+                                sx={{ minHeight: 44 }}
+                                onClick={() => {
+                                    navigator.clipboard
+                                        ?.writeText(detail)
+                                        .then(() => setCopied(true))
+                                        .catch(() => {});
+                                }}
+                            >
+                                {copied ? "Đã sao chép" : "Sao chép chi tiết"}
+                            </Button>
                         </Alert>
                     )}
                     {result && (
@@ -365,7 +404,15 @@ export default function ExtractDialog({
                         </Alert>
                     )}
                 </DialogContent>
-                <DialogActions sx={{ px: 3, pb: 2, gap: 1 }}>
+                <DialogActions
+                    sx={{
+                        px: 3,
+                        pb: 2,
+                        gap: 1,
+                        flexWrap: "wrap",
+                        "& .MuiButton-root": { minHeight: 44 },
+                    }}
+                >
                     {running ? (
                         <>
                             <Button
@@ -390,12 +437,21 @@ export default function ExtractDialog({
                         </Button>
                     ) : (
                         <>
+                            {needsHelper && !helperReady && (
+                                <Typography variant="caption">
+                                    {helperState === "checking" && !lost
+                                        ? "Đang kiểm tra helper…"
+                                        : "Cần chạy helper trước"}
+                                </Typography>
+                            )}
                             <Button color="inherit" onClick={close}>
                                 Huỷ bỏ
                             </Button>
                             <Button
                                 variant="contained"
-                                disabled={needPassword && !password}
+                                disabled={
+                                    (needPassword && !password) || !helperReady
+                                }
                                 onClick={() => start(password)}
                             >
                                 Giải nén
@@ -429,7 +485,11 @@ export default function ExtractDialog({
                         }
                         value={fraction ?? 0}
                     />
-                    <Stack direction="row" spacing={1} sx={{ mt: 1.5 }}>
+                    <Stack
+                        direction="row"
+                        spacing={1}
+                        sx={{ mt: 1.5, "& .MuiButton-root": { minHeight: 44 } }}
+                    >
                         <Button
                             size="small"
                             variant="outlined"

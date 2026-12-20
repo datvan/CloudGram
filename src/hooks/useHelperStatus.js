@@ -2,13 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { LOCAL_HELPER } from "../config/features";
 import { createHelperWatcher } from "../services/helperStatus";
 
-export function useHelperStatus({ need, enabled }) {
+export function useHelperStatus({ need, format, enabled }) {
     const [status, setStatus] = useState({ state: "checking", details: null });
     const watcher = useRef(null);
     useEffect(() => {
         if (!enabled || (need === "video" && !LOCAL_HELPER)) return;
         const current = createHelperWatcher({
             need,
+            format,
             isHidden: () => document.hidden,
             onChange: (state, details) => setStatus({ state, details }),
         });
@@ -23,7 +24,7 @@ export function useHelperStatus({ need, enabled }) {
             current.stop();
             watcher.current = null;
         };
-    }, [enabled, need]);
+    }, [enabled, need, format]);
     const refresh = useCallback(() => watcher.current?.refresh(), []);
     return { ...status, refresh };
 }

@@ -1,3 +1,4 @@
+export const GENERIC_MESSAGE = "Giải nén không thành công.";
 const ERRORS = {
     zip_password: "Sai mật khẩu hoặc file ZIP cần mật khẩu.",
     zip_crc: "File ZIP bị hỏng (sai mã kiểm tra).",
@@ -28,6 +29,44 @@ const ERRORS = {
     helper_failed: "CloudGram Helper gặp lỗi khi giải nén.",
 };
 
+const STAGES = {
+    probe: "kiểm tra helper",
+    download: "tải file nén từ Telegram",
+    send: "gửi file cho helper",
+    extract: "giải nén",
+    folder: "tạo thư mục",
+    upload: "tải các file lên Telegram",
+};
+
+export function stageLabel(stage) {
+    return STAGES[stage] ?? "không rõ";
+}
+
+export function detailLine({ error, stage, helperState, now = new Date() }) {
+    // Arbitrary exception messages can contain secrets or filenames. Only
+    // known machine-readable identifiers are safe to include.
+    const candidate = String(error?.code || error?.message || "");
+    const code =
+        Object.hasOwn(ERRORS, candidate) || candidate === "aborted"
+            ? candidate.slice(0, 80)
+            : "không rõ";
+    const helper =
+        {
+            ready: "chạy",
+            missing: "không thấy",
+            lost: "không thấy",
+            outdated: "cũ",
+            no_extractor: "thiếu 7-Zip",
+        }[helperState] ?? "không rõ";
+    const date = new Date(now);
+    const pad = (value) => String(value).padStart(2, "0");
+    return `bước: ${stageLabel(
+        stage,
+    )} · mã: ${code} · helper: ${helper} · ${pad(date.getDate())}/${pad(
+        date.getMonth() + 1,
+    )} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 const mb = (bytes) => `${Math.ceil(bytes / 1048576)} MB`;
 
 export function messageFor(error, { kind } = {}) {
@@ -48,11 +87,7 @@ export function messageFor(error, { kind } = {}) {
         (error?.code === "zip_password" || error?.message === "zip_password")
     )
         return "Sai mật khẩu hoặc file nén cần mật khẩu.";
-    return (
-        ERRORS[error?.code] ??
-        ERRORS[error?.message] ??
-        "Giải nén không thành công."
-    );
+    return ERRORS[error?.code] ?? ERRORS[error?.message] ?? GENERIC_MESSAGE;
 }
 
 export function progressText(progress, { kind } = {}) {
