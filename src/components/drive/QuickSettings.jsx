@@ -25,6 +25,7 @@ import {
     paritySettingKey,
 } from "../../services/parityRuntime.js";
 import { describeError } from "../../services/api";
+import IngestDialog from "./IngestDialog";
 
 export default function QuickSettings({
     open,
@@ -47,6 +48,7 @@ export default function QuickSettings({
     const [error, setError] = useState(null);
     const [notice, setNotice] = useState(null);
     const [privateTelegram, setPrivateTelegram] = useState(false);
+    const [ingestOpen, setIngestOpen] = useState(false);
     useEffect(() => {
         let active = true;
         if (admin && open && SHARED_TELEGRAM) {
@@ -64,6 +66,7 @@ export default function QuickSettings({
     }, [admin, open]);
     useEffect(() => {
         if (open) {
+            setIngestOpen(false);
             setConfirm(false);
             setPassword("");
             setError(null);
@@ -92,119 +95,134 @@ export default function QuickSettings({
         setBusy(false);
     }
     return (
-        <Dialog
-            open={open}
-            onClose={busy ? undefined : onClose}
-            fullWidth
-            maxWidth="sm"
-        >
-            <form onSubmit={submit}>
-                <DialogTitle>Đăng nhập nhanh bằng Telegram</DialogTitle>
-                <DialogContent>
-                    <Typography variant="body2">
-                        Nhập username để đăng nhập; lần đầu trên máy mới cần
-                        nhập số điện thoại một lần.
-                    </Typography>
-                </DialogContent>
-                <DialogContent>
-                    <FormControlLabel
-                        control={
-                            <Switch
-                                checked={Boolean(quick)}
-                                onChange={() => {
-                                    setConfirm(true);
-                                    setError(null);
-                                }}
-                                disabled={busy || confirm}
-                            />
-                        }
-                        label={quick ? "Đang bật" : "Đang tắt"}
-                    />
-                    {confirm && (
-                        <>
-                            {!quick && (
-                                <Alert severity="warning">
-                                    Khoá được lưu trong Tin nhắn đã lưu của
-                                    Telegram. Bất kỳ ai đọc được Tin nhắn đã lưu
-                                    hoặc chiếm tài khoản Telegram của bạn đều có
-                                    thể đăng nhập CloudGram mà không cần mật
-                                    khẩu. Hãy để tắt nếu bạn không chấp nhận
-                                    điều này.
-                                </Alert>
-                            )}
-                            <TextField
-                                fullWidth
-                                margin="normal"
-                                label="Mật khẩu CloudGram"
-                                type="password"
-                                autoComplete="current-password"
-                                required
-                                value={password}
-                                onChange={(e) => setPassword(e.target.value)}
-                            />
-                        </>
-                    )}
-                    {error && <Alert severity="error">{error}</Alert>}
-                    {notice && <Alert severity="warning">{notice}</Alert>}
-                    {admin && privateTelegram && SHARED_TELEGRAM && (
-                        <Button onClick={onMigrate} disabled={busy}>
-                            Chuyển sang Telegram chung
-                        </Button>
-                    )}
-                </DialogContent>
-                {PARITY && (
+        <>
+            <Dialog
+                open={open}
+                onClose={busy ? undefined : onClose}
+                fullWidth
+                maxWidth="sm"
+            >
+                <form onSubmit={submit}>
+                    <DialogTitle>Đăng nhập nhanh bằng Telegram</DialogTitle>
                     <DialogContent>
-                        <TextField
-                            select
-                            fullWidth
-                            label="Bảo vệ dữ liệu file lớn"
-                            value={parityLevel}
-                            onChange={(event) => {
-                                const value = parityLevelOf(event.target.value);
-                                setParityLevel(value);
-                                try {
-                                    localStorage.setItem(
-                                        paritySettingKey,
-                                        String(value),
-                                    );
-                                } catch {
-                                    /* Storage unavailable. */
-                                }
-                            }}
-                        >
-                            <MenuItem value={0}>Tắt</MenuItem>
-                            <MenuItem value={1}>1 slice dự phòng</MenuItem>
-                            <MenuItem value={2}>2 slice dự phòng</MenuItem>
-                        </TextField>
                         <Typography variant="body2">
-                            Một slice dự phòng thêm khoảng 33% dung lượng với 3
-                            slice, hoặc 50% với 2 slice; dữ liệu nằm trong cùng
-                            tài khoản Telegram.
+                            Nhập username để đăng nhập; lần đầu trên máy mới cần
+                            nhập số điện thoại một lần.
                         </Typography>
                     </DialogContent>
-                )}
-                <DialogActions>
-                    <Button
-                        disabled={busy}
-                        onClick={
-                            confirm
-                                ? () => {
-                                      setConfirm(false);
-                                      setPassword("");
-                                  }
-                                : onClose
-                        }
-                    >
-                        {confirm ? "Huỷ" : "Đóng"}
-                    </Button>
-                    {confirm && (
-                        <Button type="submit" disabled={busy}>
-                            {busy ? "Đang xử lý…" : quick ? "Tắt" : "Bật"}
-                        </Button>
+                    <DialogContent>
+                        <FormControlLabel
+                            control={
+                                <Switch
+                                    checked={Boolean(quick)}
+                                    onChange={() => {
+                                        setConfirm(true);
+                                        setError(null);
+                                    }}
+                                    disabled={busy || confirm}
+                                />
+                            }
+                            label={quick ? "Đang bật" : "Đang tắt"}
+                        />
+                        {confirm && (
+                            <>
+                                {!quick && (
+                                    <Alert severity="warning">
+                                        Khoá được lưu trong Tin nhắn đã lưu của
+                                        Telegram. Bất kỳ ai đọc được Tin nhắn đã
+                                        lưu hoặc chiếm tài khoản Telegram của
+                                        bạn đều có thể đăng nhập CloudGram mà
+                                        không cần mật khẩu. Hãy để tắt nếu bạn
+                                        không chấp nhận điều này.
+                                    </Alert>
+                                )}
+                                <TextField
+                                    fullWidth
+                                    margin="normal"
+                                    label="Mật khẩu CloudGram"
+                                    type="password"
+                                    autoComplete="current-password"
+                                    required
+                                    value={password}
+                                    onChange={(e) =>
+                                        setPassword(e.target.value)
+                                    }
+                                />
+                            </>
+                        )}
+                        {error && <Alert severity="error">{error}</Alert>}
+                        {notice && <Alert severity="warning">{notice}</Alert>}
+                        {admin && privateTelegram && SHARED_TELEGRAM && (
+                            <Button onClick={onMigrate} disabled={busy}>
+                                Chuyển sang Telegram chung
+                            </Button>
+                        )}
+                    </DialogContent>
+                    {PARITY && (
+                        <DialogContent>
+                            <TextField
+                                select
+                                fullWidth
+                                label="Bảo vệ dữ liệu file lớn"
+                                value={parityLevel}
+                                onChange={(event) => {
+                                    const value = parityLevelOf(
+                                        event.target.value,
+                                    );
+                                    setParityLevel(value);
+                                    try {
+                                        localStorage.setItem(
+                                            paritySettingKey,
+                                            String(value),
+                                        );
+                                    } catch {
+                                        /* Storage unavailable. */
+                                    }
+                                }}
+                            >
+                                <MenuItem value={0}>Tắt</MenuItem>
+                                <MenuItem value={1}>1 slice dự phòng</MenuItem>
+                                <MenuItem value={2}>2 slice dự phòng</MenuItem>
+                            </TextField>
+                            <Typography variant="body2">
+                                Một slice dự phòng thêm khoảng 33% dung lượng
+                                với 3 slice, hoặc 50% với 2 slice; dữ liệu nằm
+                                trong cùng tài khoản Telegram.
+                            </Typography>
+                        </DialogContent>
                     )}
-                </DialogActions>
-            </form>
-        </Dialog>
+                    <DialogActions>
+                        <Button
+                            onClick={() => setIngestOpen(true)}
+                            disabled={busy}
+                        >
+                            Kết nối chương trình ngoài
+                        </Button>
+                        <Button
+                            disabled={busy}
+                            onClick={
+                                confirm
+                                    ? () => {
+                                          setConfirm(false);
+                                          setPassword("");
+                                      }
+                                    : onClose
+                            }
+                        >
+                            {confirm ? "Huỷ" : "Đóng"}
+                        </Button>
+                        {confirm && (
+                            <Button type="submit" disabled={busy}>
+                                {busy ? "Đang xử lý…" : quick ? "Tắt" : "Bật"}
+                            </Button>
+                        )}
+                    </DialogActions>
+                </form>
+            </Dialog>
+            {open && ingestOpen && (
+                <IngestDialog open onClose={() => setIngestOpen(false)} />
+            )}
+        </>
     );
 }
 QuickSettings.propTypes = {

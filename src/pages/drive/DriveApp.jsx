@@ -139,6 +139,7 @@ import {
 } from "../../services/account";
 import { describeError } from "../../services/api";
 import { importsBusy } from "../../services/dropboxImport";
+import { startIngestWatcher } from "../../services/ingestInbox";
 import {
     countForever,
     deleteForever,
@@ -472,6 +473,26 @@ export default function DriveApp({ mode, onToggleMode }) {
                 missing: true,
             });
     }, [via]);
+
+    useEffect(() => {
+        let active = true;
+        const stop = startIngestWatcher({
+            onImported: (count, names) => {
+                if (active)
+                    setNotice({
+                        kind: "ingestImported",
+                        severity: "success",
+                        text: `Đã nhập ${count} video từ chương trình ngoài vào thư mục 'Từ gateway'${
+                            names.length === 1 ? `: ${names[0]}` : ""
+                        }`,
+                    });
+            },
+        });
+        return () => {
+            active = false;
+            stop();
+        };
+    }, []);
 
     // the tree's plain copy in Telegram, every 30 minutes (services/treeBackup)
     useEffect(() => {
