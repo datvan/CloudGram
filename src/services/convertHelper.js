@@ -205,6 +205,10 @@ export async function convertWithHelper({
                         0,
                         Math.min(100, status.progress.percent),
                     ),
+                    ...(typeof status.encoder === "string" &&
+                    /^[a-z0-9_]+$/.test(status.encoder)
+                        ? { encoder: status.encoder }
+                        : {}),
                 });
             await pause(delay);
             delay = Math.min(delay * 2, 2000);

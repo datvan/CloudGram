@@ -20,6 +20,21 @@ const STAGES = {
     convert: "chuyển đổi",
 };
 
+export function encoderLabel(encoder) {
+    switch (encoder) {
+        case "h264_nvenc":
+        case "h264_amf":
+        case "h264_qsv":
+            return "Đang chuyển đổi bằng card đồ hoạ…";
+        case "copy":
+            return "Đang đóng gói lại (rất nhanh)…";
+        case "libx264":
+            return "Đang chuyển đổi bằng CPU…";
+        default:
+            return "Đang chuyển đổi…";
+    }
+}
+
 export function convertMessage(code) {
     return Object.hasOwn(MESSAGES, code)
         ? MESSAGES[code]

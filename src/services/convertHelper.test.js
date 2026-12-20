@@ -106,6 +106,29 @@ test("uploads chunks, reports progress and closes the playable job", async () =>
     assert.ok(deleted(f.calls));
 });
 
+for (const encoder of ["h264_nvenc", undefined, "x y; rm", 123]) {
+    test(`forwards only valid encoder strings: ${encoder}`, async () => {
+        const f = fixture({
+            poll: (count) =>
+                response(
+                    count === 1
+                        ? {
+                              state: "converting",
+                              progress: { percent: 42 },
+                              encoder,
+                          }
+                        : { state: "ready", playUrl: "/video.mp4" },
+                ),
+        });
+        await convertWithHelper(f.args);
+        assert.deepEqual(f.progress.at(-1), {
+            stage: "converting",
+            percent: 42,
+            ...(encoder === "h264_nvenc" ? { encoder } : {}),
+        });
+    });
+}
+
 test("resynchronizes a conflicting upload offset", async () => {
     let conflict = true;
     const f = fixture({

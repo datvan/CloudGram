@@ -4,6 +4,7 @@ import {
     convertDetail,
     convertMessage,
     convertStageLabel,
+    encoderLabel,
 } from "./convertMessages.js";
 
 const messages = {
@@ -42,6 +43,19 @@ test("unknown codes and messages are not echoed", () => {
         "bước: không rõ · mã: không rõ · helper: không rõ · 02/01 03:04",
     );
     assert.ok(!detail.includes(secret));
+});
+
+test("encoder labels", () => {
+    for (const encoder of ["h264_nvenc", "h264_amf", "h264_qsv"]) {
+        assert.equal(
+            encoderLabel(encoder),
+            "Đang chuyển đổi bằng card đồ hoạ…",
+        );
+    }
+    assert.equal(encoderLabel("copy"), "Đang đóng gói lại (rất nhanh)…");
+    assert.equal(encoderLabel("libx264"), "Đang chuyển đổi bằng CPU…");
+    assert.equal(encoderLabel(undefined), "Đang chuyển đổi…");
+    assert.equal(encoderLabel("unknown"), "Đang chuyển đổi…");
 });
 
 test("stage labels", () => {

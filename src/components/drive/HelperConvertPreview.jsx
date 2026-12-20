@@ -16,6 +16,7 @@ import {
     convertDetail,
     convertMessage,
     convertStageLabel,
+    encoderLabel,
 } from "../../services/convertMessages";
 import { createRangeReader } from "../../services/convertSource";
 import { formatSize } from "../../utils/format";
@@ -170,7 +171,7 @@ export default function HelperConvertPreview({
                         <Typography>
                             {progress.stage === "uploading"
                                 ? "Đang gửi tệp sang helper…"
-                                : "Đang chuyển đổi…"}{" "}
+                                : encoderLabel(progress.encoder)}{" "}
                             {percent}%
                         </Typography>
                         <LinearProgress variant="determinate" value={percent} />
