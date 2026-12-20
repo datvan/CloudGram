@@ -49,6 +49,11 @@ const ROUTES = {
     "POST /api/lease/release": "release",
     "POST /api/shares": "shares.create",
     "POST /api/dropbox/resolve": "dropbox.resolve",
+    "PUT /api/ingest/key": "ingest.putKey",
+    "GET /api/ingest/key": "ingest.getKey",
+    "POST /api/ingest/tokens": "ingest.createToken",
+    "GET /api/ingest/tokens": "ingest.listTokens",
+    "GET /api/ingest/pubkey": "ingest.pubkey",
     "POST /api/play": "play.create",
     "GET /api/shares": "shares.list",
     "POST /api/log": "diagnosticLog",
@@ -56,6 +61,12 @@ const ROUTES = {
 
 // routes with ids in the path; `raw` takes the body as bytes, not JSON
 const PATTERNS = [
+    {
+        method: "DELETE",
+        re: /^\/api\/ingest\/tokens\/([^/]+)$/,
+        keys: ["id"],
+        handler: "ingest.revokeToken",
+    },
     {
         method: "GET",
         re: /^\/api\/tgxd\/file\/(\d+)$/,
@@ -297,6 +308,11 @@ export function createApiServer(
         };
         const cookies = [];
         const reply = {
+            noContent() {
+                if (cookies.length) headers["Set-Cookie"] = cookies;
+                res.writeHead(204, headers);
+                res.end();
+            },
             async streamTree(meta, legacy, since, openShard) {
                 if (cookies.length) headers["Set-Cookie"] = cookies;
                 const gzip = String(req.headers["accept-encoding"] ?? "")
