@@ -135,6 +135,48 @@ test("retries upload network errors", async () => {
     assert.equal(f.calls.filter((c) => c.method === "PUT").length, 5);
 });
 
+test("abort during job creation deletes the created job", async () => {
+    const controller = new AbortController();
+    const f = fixture();
+    const fetch = f.args.fetch;
+    let finishPost;
+    let postStarted;
+    const started = new Promise((resolve) => {
+        postStarted = resolve;
+    });
+    f.args.fetch = async (url, init) => {
+        if (init.method === "POST") {
+            assert.equal(init.signal, undefined);
+            postStarted();
+            await new Promise((resolve) => {
+                finishPost = resolve;
+            });
+        }
+        return fetch(url, init);
+    };
+    f.args.signal = controller.signal;
+    const conversion = convertWithHelper(f.args);
+    await started;
+    controller.abort();
+    finishPost();
+    await assert.rejects(conversion, { name: "AbortError", code: "aborted" });
+    const cleanup = f.calls.find((call) => call.method === "DELETE");
+    assert.equal(cleanup.url, `${HELPER_URL}/convert/jobs/id`);
+    assert.equal(cleanup.headers["X-Job-Token"], "secret-token");
+});
+
+test("abort before job creation makes no request", async () => {
+    const controller = new AbortController();
+    const f = fixture();
+    controller.abort();
+    f.args.signal = controller.signal;
+    await assert.rejects(convertWithHelper(f.args), {
+        name: "AbortError",
+        code: "aborted",
+    });
+    assert.deepEqual(f.calls, []);
+});
+
 for (const phase of ["upload", "convert"]) {
     test(`abort during ${phase} deletes the job`, async () => {
         const controller = new AbortController();

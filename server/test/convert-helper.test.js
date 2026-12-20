@@ -370,6 +370,14 @@ test(
         assert.equal(head.status, 200);
         assert.equal(Number(head.headers["content-length"]), bytes.length);
         assert.equal(head.body.length, 0);
+        fs.rmSync(output);
+        const missing = await playRequest(s, status.playUrl);
+        assert.equal(missing.status, 404);
+        assert.deepEqual(JSON.parse(missing.body), {
+            error: { code: "not_found" },
+        });
+        assert.ok(!missing.body.toString().includes(s.dir));
+        assert.ok(!missing.body.toString().includes("ENOENT"));
         assert.equal(probe.status, 0, probe.stderr);
         assert.deepEqual(
             JSON.parse(probe.stdout).streams.map((stream) => stream.codec_name),
@@ -497,6 +505,102 @@ test(
                 path.join(s.dir, "cloudgram-helper", `convert-${job.jobId}`),
             ),
             false,
+        );
+    },
+);
+
+test(
+    "upload and ready jobs keep the helper alive temporarily",
+    { skip: !available },
+    async (t) => {
+        const s = await start(t, {
+            CLOUDGRAM_HELPER_IDLE_MS: "250",
+            CLOUDGRAM_CONVERT_READY_KEEP_MS: "700",
+        });
+        const data = source(s);
+        const job = (await create(s, data.length)).body;
+        await delay(600);
+        assert.equal(s.child.exitCode, null);
+        await upload(s, job, data);
+        await call(s, "POST", route(job, "/run"), undefined, auth(job));
+        assert.equal((await poll(s, job)).state, "ready");
+        await delay(400);
+        assert.equal(s.child.exitCode, null);
+        await Promise.race([
+            new Promise((resolve) => s.child.once("exit", resolve)),
+            delay(3000).then(() => {
+                throw new Error("helper did not exit");
+            }),
+        ]);
+        assert.equal(s.child.exitCode, 0);
+    },
+);
+
+test(
+    "convert expiry uses last access and upload disk errors are sanitized",
+    { skip: !available },
+    async (t) => {
+        process.env.CLOUDGRAM_HELPER_NO_START = "1";
+        const { startHelper } = await import(
+            "../../public/helper/cloudgram-helper.mjs"
+        );
+        let now = Date.now();
+        let failWrite = true;
+        const server = await startHelper({
+            port: 0,
+            deps: {
+                now: () => now,
+                open: async (...args) => {
+                    const file = await fs.promises.open(...args);
+                    if (failWrite) {
+                        file.write = async () => {
+                            const error = new Error("private ENOSPC path");
+                            error.code = "ENOSPC";
+                            throw error;
+                        };
+                    }
+                    return file;
+                },
+            },
+        });
+        t.after(() => new Promise((resolve) => server.close(resolve)));
+        const s = { port: server.address().port };
+        const job = (await create(s, 4)).body;
+        const full = await call(
+            s,
+            "PUT",
+            route(job, "/source?offset=0"),
+            Buffer.from("test"),
+            auth(job),
+        );
+        assert.equal(full.status, 413);
+        assert.deepEqual(full.body, { error: { code: "disk_full" } });
+        failWrite = false;
+        assert.equal(
+            (
+                await call(
+                    s,
+                    "PUT",
+                    route(job, "/source?offset=0"),
+                    Buffer.from("test"),
+                    auth(job),
+                )
+            ).body.received,
+            4,
+        );
+        now += 5 * 3600 * 1000;
+        await call(s, "GET", route(job), undefined, auth(job));
+        now += 2 * 3600 * 1000;
+        server.sweepExtractJobs();
+        assert.equal(
+            (await call(s, "GET", route(job), undefined, auth(job))).status,
+            200,
+        );
+        now += 6 * 3600 * 1000;
+        server.sweepExtractJobs();
+        assert.equal(
+            (await call(s, "GET", route(job), undefined, auth(job))).status,
+            404,
         );
     },
 );

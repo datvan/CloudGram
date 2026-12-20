@@ -81,7 +81,7 @@ export async function convertWithHelper({
             clearTimer(timer);
         }
     };
-    const request = async (suffix, init = {}) => {
+    const request = async (suffix, init = {}, cancellable = true) => {
         if (signal?.aborted) throw new HelperError("aborted");
         let response;
         try {
@@ -94,10 +94,10 @@ export async function convertWithHelper({
                             ...(job ? { "X-Job-Token": job.token } : {}),
                             ...init.headers,
                         },
-                        signal,
+                        ...(cancellable ? { signal } : {}),
                     }),
                 ),
-                signal,
+                cancellable ? signal : undefined,
             );
         } catch (error) {
             if (signal?.aborted || error?.name === "AbortError")
@@ -106,10 +106,13 @@ export async function convertWithHelper({
         }
         return response;
     };
-    const data = async (response) => {
+    const data = async (response, cancellable = true) => {
         let body;
         try {
-            body = await abortable(response.json(), signal);
+            body = await abortable(
+                response.json(),
+                cancellable ? signal : undefined,
+            );
         } catch (error) {
             if (signal?.aborted || error?.name === "AbortError")
                 throw new HelperError("aborted");
@@ -122,11 +125,16 @@ export async function convertWithHelper({
 
     try {
         job = await data(
-            await request("/convert/jobs", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name, size, ext }),
-            }),
+            await request(
+                "/convert/jobs",
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ name, size, ext }),
+                },
+                false,
+            ),
+            false,
         );
         if (signal?.aborted) throw new HelperError("aborted");
         stage = "upload";

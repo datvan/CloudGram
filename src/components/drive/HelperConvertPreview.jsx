@@ -96,14 +96,19 @@ export default function HelperConvertPreview({
                 signal: controller.signal,
             });
             if (current.cancelled || controller.signal.aborted) {
-                result.close().catch(() => {});
+                await result.close();
+                if (!current.cancelled) setPhase("idle");
                 return;
             }
             current.result = result;
             setPlayUrl(result.playUrl);
             setPhase("playing");
         } catch (error) {
-            if (current.cancelled || controller.signal.aborted) return;
+            if (current.cancelled) return;
+            if (controller.signal.aborted) {
+                setPhase("idle");
+                return;
+            }
             const helperState =
                 error?.code === "helper_missing" ? "lost" : state;
             setFailure({
@@ -132,9 +137,9 @@ export default function HelperConvertPreview({
 
     function cancel() {
         const current = lifecycle.current;
-        current?.controller?.abort();
-        if (current) current.controller = null;
-        setPhase("idle");
+        if (!current?.controller) return;
+        current.controller.abort();
+        setPhase("cancelling");
     }
 
     const ready = state === "ready" && !lost;
@@ -154,7 +159,13 @@ export default function HelperConvertPreview({
                     command={runCommand(window.location.origin)}
                     onRecheck={refresh}
                 />
-                {phase === "working" ? (
+                {phase === "cancelling" ? (
+                    <>
+                        <Typography>Đang huỷ…</Typography>
+                        <Button disabled>Chuyển và xem</Button>
+                        <Button disabled>Tải xuống</Button>
+                    </>
+                ) : phase === "working" ? (
                     <>
                         <Typography>
                             {progress.stage === "uploading"

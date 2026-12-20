@@ -19,6 +19,10 @@ Cần dung lượng trống ít nhất hai lần nguồn cộng 1 GiB. Mặc đ�
 `CLOUDGRAM_CONVERT_TIMEOUT_MS` thay các giới hạn tương ứng. `FFMPEG` và
 `FFPROBE` chọn chương trình; `CLOUDGRAM_HELPER_PORT` chọn cổng.
 
+Job đang tải lên hoặc chuyển đổi giữ helper hoạt động; job ready giữ helper
+thêm 30 phút kể từ lần truy cập cuối. Job không được truy cập trong 6 giờ
+sẽ hết hạn và URL phát bị thu hồi.
+
 Host phải là loopback đúng cổng; Origin nếu có phải thuộc allowlist. Các
 route điều khiển cần `X-CloudGram: 1`, Origin hợp lệ và, với job đã tạo,
 `X-Job-Token`. Play token ngẫu nhiên riêng là thông tin truy cập tới MP4;

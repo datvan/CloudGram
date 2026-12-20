@@ -409,6 +409,10 @@ const CONVERT_TIMEOUT = convertLimit(
     "CLOUDGRAM_CONVERT_TIMEOUT_MS",
     2 * 3600 * 1000,
 );
+const CONVERT_READY_KEEP = convertLimit(
+    "CLOUDGRAM_CONVERT_READY_KEEP_MS",
+    30 * 60000,
+);
 
 function convertProcess(job, bin, args, progress) {
     return new Promise((resolve, reject) => {
@@ -503,6 +507,7 @@ async function convertVideo(job) {
         if (job.deleted || timedOut) throw new Error("stopped");
         fs.rmSync(path.join(job.dir, job.source), { force: true });
         job.percent = 100;
+        job.lastAccess = job.now();
         job.state = "ready";
     } catch {
         if (!job.deleted) {
@@ -546,8 +551,16 @@ function playConvert(req, res, token) {
     });
     if (!job || job.deleted || job.state !== "ready")
         return extractError(res, 404, "not_found");
+    job.lastAccess = job.now();
     const file = path.join(job.dir, "out.mp4");
-    const size = fs.statSync(file).size;
+    let size;
+    try {
+        size = fs.statSync(file).size;
+    } catch (error) {
+        if (error.code === "ENOENT")
+            return reply(res, 404, { error: { code: "not_found" } });
+        throw error;
+    }
     let start = 0;
     let end = size - 1;
     let status = 200;
@@ -639,7 +652,8 @@ async function handleConvert(req, res, url, route, state) {
             received: 0,
             state: "uploading",
             percent: 0,
-            created: Date.now(),
+            lastAccess: state.deps.now(),
+            now: state.deps.now,
         });
         return reply(res, 201, { jobId: id, token, chunkSize: ARCHIVE_CHUNK });
     }
@@ -653,6 +667,7 @@ async function handleConvert(req, res, url, route, state) {
         !crypto.timingSafeEqual(token, job.token)
     )
         return extractError(res, 403, "token");
+    job.lastAccess = state.deps.now();
     if (req.method === "DELETE" && route.length === 3) {
         convertJobs.delete(route[2]);
         await removeConvertJob(job);
@@ -707,7 +722,7 @@ async function handleConvert(req, res, url, route, state) {
     let length = 0;
     let tooLarge = false;
     try {
-        file = await fs.promises.open(path.join(job.dir, job.source), "r+");
+        file = await state.deps.open(path.join(job.dir, job.source), "r+");
         for await (const chunk of req) {
             length += chunk.length;
             if (length > ARCHIVE_CHUNK || job.received + length > job.size) {
@@ -729,7 +744,11 @@ async function handleConvert(req, res, url, route, state) {
         else job.received += length;
     } catch (error) {
         if (file) await file.truncate(job.received);
-        if (!job.deleted) throw error;
+        if (!job.deleted) {
+            if (error.code === "ENOSPC")
+                return reply(res, 413, { error: { code: "disk_full" } });
+            throw error;
+        }
     } finally {
         if (file) await file.close();
         job.uploading = false;
@@ -783,7 +802,12 @@ async function handle(req, res, state) {
             res.setHeader("Vary", "Origin");
             res.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges");
         }
-        return playConvert(req, res, route[2]);
+        try {
+            return playConvert(req, res, route[2]);
+        } catch {
+            if (res.headersSent) return res.destroy();
+            return reply(res, 500, { error: { code: "convert_failed" } });
+        }
     }
 
     if (!ORIGINS.has(origin)) return deny("origin");
@@ -811,8 +835,14 @@ async function handle(req, res, state) {
     if (req.headers["x-cloudgram"] !== "1") return deny("header");
 
     if (isExtract) return handleExtract(req, res, url, route, state);
-    if (route[0] === "convert")
-        return handleConvert(req, res, url, route, state);
+    if (route[0] === "convert") {
+        try {
+            return await handleConvert(req, res, url, route, state);
+        } catch {
+            if (res.headersSent) return res.destroy();
+            return reply(res, 500, { error: { code: "convert_failed" } });
+        }
+    }
 
     if (req.method === "GET" && url.pathname === "/status")
         return reply(res, 200, {
@@ -2085,6 +2115,7 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         deps: {
             now: deps.now || Date.now,
             statfs: deps.statfs || fs.promises.statfs,
+            open: deps.open || fs.promises.open,
             opendir: deps.opendir || fs.promises.opendir,
             lstat: deps.lstat || fs.promises.lstat,
             randomBytes: deps.randomBytes || crypto.randomBytes,
@@ -2111,9 +2142,9 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
     const sweepExtractJobs = () => {
         const now = state.deps.now();
         for (const [id, job] of convertJobs) {
-            if (now - job.created >= STALE_MS) {
+            if (now - job.lastAccess >= STALE_MS) {
                 convertJobs.delete(id);
-                void removeConvertJob(job);
+                void removeConvertJob(job).finally(notifyIdle);
             }
         }
         for (const [id, job] of state.jobs)
@@ -2173,7 +2204,12 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         const hasWork = () =>
             splitTasks.size > 0 ||
             sessions.size > 0 ||
-            [...state.jobs.values()].some(activeJob);
+            [...state.jobs.values()].some(activeJob) ||
+            [...convertJobs.values()].some((job) =>
+                job.state === "uploading" || job.state === "converting" ||
+                (job.state === "ready" &&
+                    state.deps.now() - job.lastAccess < CONVERT_READY_KEEP),
+            );
         const isBusy = () => inFlight > 0 || hasWork();
         const update = (activity = false) => {
             const now = Date.now();
