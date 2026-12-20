@@ -83,20 +83,20 @@ Browser routes use the session cookie and the same origin and content-type
 checks as the other account routes. Ingest routes use
 `Authorization: Bearer <token>`. Errors keep the shape `{error, ...extra}`.
 
-| Route | Auth | Slice | Purpose |
-| --- | --- | --- | --- |
-| `PUT /api/ingest/key` | session | 1 | register publicKey + privateBlob once; same key again is 200; a different key is 409 `ingest_key_exists` |
-| `GET /api/ingest/key` | session | 1 | `{publicKey, privateBlob}` or 404 `ingest_key_missing` |
-| `POST /api/ingest/tokens` | session | 1 | `{label}` returns `{id, token, label, createdAt}` once; 409 `ingest_key_missing` before a key exists; 409 `too_many_tokens` |
-| `GET /api/ingest/tokens` | session | 1 | `[{id, label, createdAt, lastUsedAt}]` |
-| `DELETE /api/ingest/tokens/:id` | session | 1 | revoke, 204 or 404 |
-| `GET /api/ingest/pubkey` | token | 1 | `{publicKey, keyId}` |
-| `POST /api/ingest/uploads` | token | 2 | `{meta, size, encryptedSize, sealedKey, keyId}` returns `{uploadId, partSize, maxBatch}` |
-| `PUT /api/ingest/uploads/:id/:index` | token | 2 | binary parts, idempotent per index |
-| `POST /api/ingest/uploads/:id/finish` | token | 2 | creates the pending item |
-| `GET /api/ingest/pending` | session | 2 | list pending items |
-| `POST /api/ingest/pending/:id/ack` | session | 2 | browser committed the tree record |
-| `DELETE /api/ingest/pending/:id` | session | 2 | owner discards the item |
+| Route                                 | Auth    | Slice | Purpose                                                                                                                     |
+| ------------------------------------- | ------- | ----- | --------------------------------------------------------------------------------------------------------------------------- |
+| `PUT /api/ingest/key`                 | session | 1     | register publicKey + privateBlob once; same key again is 200; a different key is 409 `ingest_key_exists`                    |
+| `GET /api/ingest/key`                 | session | 1     | `{publicKey, privateBlob}` or 404 `ingest_key_missing`                                                                      |
+| `POST /api/ingest/tokens`             | session | 1     | `{label}` returns `{id, token, label, createdAt}` once; 409 `ingest_key_missing` before a key exists; 409 `too_many_tokens` |
+| `GET /api/ingest/tokens`              | session | 1     | `[{id, label, createdAt, lastUsedAt}]`                                                                                      |
+| `DELETE /api/ingest/tokens/:id`       | session | 1     | revoke, 204 or 404                                                                                                          |
+| `GET /api/ingest/pubkey`              | token   | 1     | `{publicKey, keyId}`                                                                                                        |
+| `POST /api/ingest/uploads`            | token   | 2     | `{meta, size, encryptedSize, sealedKey, keyId}` returns `{uploadId, partSize, maxBatch}`                                    |
+| `PUT /api/ingest/uploads/:id/:index`  | token   | 2     | binary parts, idempotent per index                                                                                          |
+| `POST /api/ingest/uploads/:id/finish` | token   | 2     | creates the pending item                                                                                                    |
+| `GET /api/ingest/pending`             | session | 2     | list pending items                                                                                                          |
+| `POST /api/ingest/pending/:id/ack`    | session | 2     | browser committed the tree record                                                                                           |
+| `DELETE /api/ingest/pending/:id`      | session | 2     | owner discards the item                                                                                                     |
 
 Storage on the user record in `db.json`:
 `user.ingest = {publicKey, keyId, privateBlob, createdAt, tokens:[{id, hash, label, createdAt, lastUsedAt}], pending:[...]}`.
@@ -104,15 +104,15 @@ Storage on the user record in `db.json`:
 
 ## Slices
 
-| # | Module | Files (new in bold) | Depends on |
-| --- | --- | --- | --- |
-| 1 | key registry and tokens | **server/ingest.js**, server/http.js, server/app.js, **server/test/ingest-keys.test.js** | none |
-| 2 | upload through the Telegram proxy and pending list | server/ingest.js, server/test/ingest-upload.test.js | 1 |
-| 3a | browser: create keypair when the vault opens, register it | src/services/ingestKey.js, call site in src/services/account.js, test | 1 |
-| 3b | browser: list pending items, unwrap, write the tree record, ack | src/services/ingestInbox.js, test | 2, 3a |
-| 3c | browser: token screen (create, copy once, revoke) | src UI file, test | 1 |
-| 4 | gateway client (separate repo): encrypt stream, upload, retry, wire into the split decision with fallback to bot parts | gateway repo | 2 |
-| 5 | deploy and live test (owner's go-ahead only) | none | all |
+| #   | Module                                                                                                                 | Files (new in bold)                                                                      | Depends on |
+| --- | ---------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ---------- |
+| 1   | key registry and tokens                                                                                                | **server/ingest.js**, server/http.js, server/app.js, **server/test/ingest-keys.test.js** | none       |
+| 2   | upload through the Telegram proxy and pending list                                                                     | server/ingest.js, server/test/ingest-upload.test.js                                      | 1          |
+| 3a  | browser: create keypair when the vault opens, register it                                                              | src/services/ingestKey.js, call site in src/services/account.js, test                    | 1          |
+| 3b  | browser: list pending items, unwrap, write the tree record, ack                                                        | src/services/ingestInbox.js, test                                                        | 2, 3a      |
+| 3c  | browser: token screen (create, copy once, revoke)                                                                      | src UI file, test                                                                        | 1          |
+| 4   | gateway client (separate repo): encrypt stream, upload, retry, wire into the split decision with fallback to bot parts | gateway repo                                                                             | 2          |
+| 5   | deploy and live test (owner's go-ahead only)                                                                           | none                                                                                     | all        |
 
 Slice 5 needs the Cloudflare rate-limit rule to exclude `/api/ingest`
 (the rule lives in the dashboard, not in the repo) and a real 800 MB to 2 GB
@@ -120,22 +120,22 @@ transfer through the proxied site.
 
 ## Risks and open questions
 
-- **R1 reader of the message.** Non-admin accounts upload and read through
-  the shared root Telegram session. Admin accounts upload with their own
-  GramJS session in the browser. An ingested message is sent by the root
-  session, so an admin browser may not be able to read it. Slice 2 starts by
-  checking which role the owner's account has and which session reads it
-  (see `src/services/account.js` around the upload and read client choice).
-  If it does not work for admin accounts, slice 3b gets a fallback that reads
-  through the proxy.
-- **R2 real Telegram never exercised.** The repo notes say runtime with a
-  real Telegram account has not been tested. Slice 5 may expose existing
-  faults, not only new ones.
-- **R3 baseline tests.** On `origin/main` 9e61399 the server suite already
-  has failures in this Windows environment (88 of 774 with
-  `npm --prefix server test`). Judge each slice only by its own tests and
-  by "no new failures".
-- **R4 public fork.** Tokens and the key routes are security sensitive.
-  Constant-time comparison, no token in logs, no secrets in error bodies.
-- **R5 request size.** nginx allows 70 MB per ordinary request; ingest
-  batches stay at most 4 MiB, like the proxy.
+-   **R1 reader of the message.** Non-admin accounts upload and read through
+    the shared root Telegram session. Admin accounts upload with their own
+    GramJS session in the browser. An ingested message is sent by the root
+    session, so an admin browser may not be able to read it. Slice 2 starts by
+    checking which role the owner's account has and which session reads it
+    (see `src/services/account.js` around the upload and read client choice).
+    If it does not work for admin accounts, slice 3b gets a fallback that reads
+    through the proxy.
+-   **R2 real Telegram never exercised.** The repo notes say runtime with a
+    real Telegram account has not been tested. Slice 5 may expose existing
+    faults, not only new ones.
+-   **R3 baseline tests.** On `origin/main` 9e61399 the server suite already
+    has failures in this Windows environment (88 of 774 with
+    `npm --prefix server test`). Judge each slice only by its own tests and
+    by "no new failures".
+-   **R4 public fork.** Tokens and the key routes are security sensitive.
+    Constant-time comparison, no token in logs, no secrets in error bodies.
+-   **R5 request size.** nginx allows 70 MB per ordinary request; ingest
+    batches stay at most 4 MiB, like the proxy.
