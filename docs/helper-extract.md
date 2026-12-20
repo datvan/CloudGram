@@ -43,10 +43,13 @@ Hộp thoại hiển thị các lỗi sau:
 | `timeout`         | Giải nén quá lâu nên đã dừng.                                                     |
 | `zip_password`    | Sai mật khẩu hoặc file nén cần mật khẩu.                                          |
 
+Xem thêm [chuyển đổi video bằng helper](helper-convert.md).
+
 ## Giao thức v1
 
 Địa chỉ mặc định là `http://127.0.0.1:47633`. Mọi request trừ OPTIONS cần
-`X-CloudGram: 1`; các route theo job còn cần `X-Job-Token: <token>`. Host và
+`X-CloudGram: 1`, trừ route phát video chuyển đổi; các route theo job còn
+cần `X-Job-Token: <token>`. Host và
 Origin phải hợp lệ như mô tả bên dưới. JSON request dùng `Content-Type:
 application/json`; PUT gửi byte thô. Lỗi JSON có dạng
 `{"error":{"code":"...","message":"..."}}`.
@@ -89,7 +92,8 @@ Helper chỉ nghe trên `127.0.0.1` và do người dùng tự khởi động. H
 nằm trong allowlist: `__CLOUDGRAM_ORIGIN__` được thay lúc build bằng
 `https://` cộng `VITE_SITE_HOST`, cùng các origin phát triển localhost cổng
 5173 và các origin bổ sung trong `CLOUDGRAM_ORIGINS`. Ngoài preflight, request
-phải có `X-CloudGram: 1`; mỗi job có token ngẫu nhiên riêng để truy cập.
+phải có `X-CloudGram: 1`, trừ route phát video chuyển đổi; mỗi job có token
+ngẫu nhiên riêng để truy cập.
 
 Trước khi tạo job, helper kiểm tra kích thước, định dạng, số slot và dung lượng
 trống ít nhất hai lần kích thước archive cộng 1 GiB. Sau listing, helper từ chối

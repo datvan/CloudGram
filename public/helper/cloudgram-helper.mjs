@@ -518,6 +518,15 @@ async function convertVideo(job) {
 async function removeConvertJob(job) {
     job.deleted = true;
     job.playToken = null;
+    const streams = [...job.streams].map(({ stream, res }) => {
+        const closed = stream.closed
+            ? Promise.resolve()
+            : new Promise((resolve) => stream.once("close", resolve));
+        stream.destroy();
+        res.destroy();
+        return closed;
+    });
+    await Promise.all(streams);
     if (job.uploading) {
         job.request.destroy();
         await job.uploadDone;
@@ -525,6 +534,56 @@ async function removeConvertJob(job) {
     if (job.child) killExtractor(job.child);
     if (job.task) await job.task;
     rm(job.dir);
+}
+
+function playConvert(req, res, token) {
+    const candidate = Buffer.from(token);
+    const job = Array.from(convertJobs.values()).find((entry) => {
+        if (!entry.playToken) return false;
+        const expected = Buffer.from(entry.playToken);
+        return candidate.length === expected.length &&
+            crypto.timingSafeEqual(candidate, expected);
+    });
+    if (!job || job.deleted || job.state !== "ready")
+        return extractError(res, 404, "not_found");
+    const file = path.join(job.dir, "out.mp4");
+    const size = fs.statSync(file).size;
+    let start = 0;
+    let end = size - 1;
+    let status = 200;
+    const headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Type": "video/mp4",
+        "Cache-Control": "no-store",
+    };
+    if (req.headers.range !== undefined) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+        if (match && (match[1] || match[2])) {
+            if (!match[1]) start = Math.max(0, size - Number(match[2]));
+            else {
+                start = Number(match[1]);
+                if (match[2]) end = Math.min(end, Number(match[2]));
+            }
+        }
+        if (!match || (!match[1] && !match[2]) || start > end || start >= size) {
+            res.writeHead(416, { ...headers, "Content-Range": `bytes */${size}` });
+            return res.end();
+        }
+        status = 206;
+        headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
+    }
+    headers["Content-Length"] = Math.max(0, end - start + 1);
+    res.writeHead(status, headers);
+    if (req.method === "HEAD" || size === 0) return res.end();
+    const stream = fs.createReadStream(file, { start, end });
+    const active = { stream, res };
+    job.streams.add(active);
+    res.on("close", () => {
+        job.streams.delete(active);
+        stream.destroy();
+    });
+    stream.on("error", () => res.destroy());
+    stream.pipe(res);
 }
 
 async function handleConvert(req, res, url, route, state) {
@@ -575,6 +634,7 @@ async function handleConvert(req, res, url, route, state) {
             source,
             token: Buffer.from(token),
             playToken: crypto.randomBytes(32).toString("hex"),
+            streams: new Set(),
             size: body.size,
             received: 0,
             state: "uploading",
@@ -711,6 +771,19 @@ async function handle(req, res, state) {
         if (!session || !["GET", "HEAD"].includes(req.method))
             return reply(res, 404, { error: "not found" });
         return play(req, res, session);
+    }
+
+    if (
+        /^\/convert\/play\/[^/]+\/video\.mp4$/.test(url.pathname) &&
+        ["GET", "HEAD"].includes(req.method)
+    ) {
+        if (origin && !ORIGINS.has(origin)) return deny("origin");
+        if (origin) {
+            res.setHeader("Access-Control-Allow-Origin", origin);
+            res.setHeader("Vary", "Origin");
+            res.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges");
+        }
+        return playConvert(req, res, route[2]);
     }
 
     if (!ORIGINS.has(origin)) return deny("origin");
@@ -2166,6 +2239,10 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         clearInterval(timer);
         for (const job of convertJobs.values()) {
             job.deleted = true;
+            for (const { stream, res } of job.streams) {
+                stream.destroy();
+                res.destroy();
+            }
             if (job.child) killExtractor(job.child);
             try {
                 rm(job.dir);

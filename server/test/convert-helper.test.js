@@ -82,6 +82,27 @@ function call(s, method, url, body, headers = {}) {
         req.end(body);
     });
 }
+function playRequest(s, url, options = {}) {
+    return new Promise((resolve, reject) => {
+        const req = http.request(
+            { host: "127.0.0.1", port: s.port, path: url, ...options },
+            (res) => {
+                const chunks = [];
+                res.on("data", (chunk) => chunks.push(chunk));
+                res.on("end", () =>
+                    resolve({
+                        status: res.statusCode,
+                        headers: res.headers,
+                        body: Buffer.concat(chunks),
+                    }),
+                );
+                res.on("error", reject);
+            },
+        );
+        req.on("error", reject);
+        req.end();
+    });
+}
 const create = (s, size, ext = "mpg") =>
     call(
         s,
@@ -224,6 +245,63 @@ test(
             /^\/convert\/play\/[a-f0-9]+\/video\.mp4$/,
         );
         assert.ok(!status.playUrl.includes(job.token));
+        const playToken = status.playUrl.split("/")[3];
+        assert.equal(
+            (await playRequest(s, status.playUrl.replace(playToken, job.token)))
+                .status,
+            404,
+        );
+        assert.equal(
+            (await playRequest(s, status.playUrl.replace(playToken, "unknown")))
+                .status,
+            404,
+        );
+        assert.equal(
+            (
+                await playRequest(s, route(job), {
+                    headers: { Origin: "http://localhost:5173" },
+                })
+            ).status,
+            403,
+        );
+        assert.equal(
+            (
+                await call(s, "GET", route(job), undefined, {
+                    "X-Job-Token": playToken,
+                })
+            ).status,
+            403,
+        );
+        assert.equal(
+            (
+                await call(s, "DELETE", route(job), undefined, {
+                    "X-Job-Token": playToken,
+                })
+            ).status,
+            403,
+        );
+        assert.equal(
+            (
+                await playRequest(s, status.playUrl, {
+                    headers: { Host: "evil.example" },
+                })
+            ).status,
+            403,
+        );
+        assert.equal(
+            (await call(s, "GET", status.playUrl + "/extra")).status,
+            404,
+        );
+        assert.equal(
+            (
+                await call(
+                    s,
+                    "GET",
+                    status.playUrl.replace("video.mp4", "other.mp4"),
+                )
+            ).status,
+            404,
+        );
         const output = path.join(
             s.dir,
             "cloudgram-helper",
@@ -243,6 +321,55 @@ test(
             ],
             { encoding: "utf8" },
         );
+        const bytes = fs.readFileSync(output);
+        const full = await playRequest(s, status.playUrl);
+        assert.equal(full.status, 200);
+        assert.equal(Number(full.headers["content-length"]), bytes.length);
+        assert.equal(full.headers["content-type"], "video/mp4");
+        assert.equal(full.headers["accept-ranges"], "bytes");
+        assert.equal(full.headers["cache-control"], "no-store");
+        assert.deepEqual(full.body, bytes);
+        for (const [range, start, end] of [
+            ["bytes=2-10", 2, 10],
+            ["bytes=10-", 10, bytes.length - 1],
+            ["bytes=-7", bytes.length - 7, bytes.length - 1],
+        ]) {
+            const result = await playRequest(s, status.playUrl, {
+                headers: { Range: range, Origin: "http://localhost:5173" },
+            });
+            assert.equal(result.status, 206);
+            assert.equal(
+                result.headers["access-control-allow-origin"],
+                "http://localhost:5173",
+            );
+            assert.equal(
+                result.headers["content-range"],
+                `bytes ${start}-${end}/${bytes.length}`,
+            );
+            assert.equal(
+                Number(result.headers["content-length"]),
+                end - start + 1,
+            );
+            assert.deepEqual(result.body, bytes.subarray(start, end + 1));
+        }
+        for (const range of [
+            `bytes=${bytes.length}-`,
+            "bytes=0-1,3-4",
+            "bytes=-0",
+        ]) {
+            const result = await playRequest(s, status.playUrl, {
+                headers: { Range: range },
+            });
+            assert.equal(result.status, 416);
+            assert.equal(
+                result.headers["content-range"],
+                `bytes */${bytes.length}`,
+            );
+        }
+        const head = await playRequest(s, status.playUrl, { method: "HEAD" });
+        assert.equal(head.status, 200);
+        assert.equal(Number(head.headers["content-length"]), bytes.length);
+        assert.equal(head.body.length, 0);
         assert.equal(probe.status, 0, probe.stderr);
         assert.deepEqual(
             JSON.parse(probe.stdout).streams.map((stream) => stream.codec_name),
@@ -253,6 +380,78 @@ test(
             204,
         );
         assert.equal(fs.existsSync(path.dirname(output)), false);
+        assert.equal((await playRequest(s, status.playUrl)).status, 404);
+    },
+);
+
+test(
+    "active playback prevents idle exit and is revoked on delete",
+    { skip: !available },
+    async (t) => {
+        const s = await start(t, { CLOUDGRAM_HELPER_IDLE_MS: "1500" });
+        const data = source(s);
+        const job = (await create(s, data.length)).body;
+        await upload(s, job, data);
+        await call(s, "POST", route(job, "/run"), undefined, auth(job));
+        const status = await poll(s, job);
+        assert.equal(status.state, "ready");
+        const output = path.join(
+            s.dir,
+            "cloudgram-helper",
+            `convert-${job.jobId}`,
+            "out.mp4",
+        );
+        fs.truncateSync(output, 128 * 1024 * 1024);
+        const response = await new Promise((resolve, reject) => {
+            const req = http.get(
+                { host: "127.0.0.1", port: s.port, path: status.playUrl },
+                resolve,
+            );
+            req.on("error", reject);
+        });
+        response.pause();
+        const closed = new Promise((resolve) =>
+            response.once("close", resolve),
+        );
+        await delay(2000);
+        assert.equal(s.child.exitCode, null);
+        assert.equal(
+            (await call(s, "DELETE", route(job), undefined, auth(job))).status,
+            204,
+        );
+        response.resume();
+        await closed;
+        assert.equal(response.complete, false);
+        assert.equal((await playRequest(s, status.playUrl)).status, 404);
+    },
+);
+
+test(
+    "play token cannot access an uploading job",
+    { skip: !available },
+    async (t) => {
+        const preload = `import crypto from "node:crypto";
+let next = 1;
+const original = crypto.randomBytes;
+crypto.randomBytes = function(size, ...args) {
+    return size === 32 && !args.length ? Buffer.alloc(size, next++) : original.call(this, size, ...args);
+};`;
+        const s = await start(t, {
+            NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(
+                preload,
+            )}`,
+        });
+        const job = (await create(s, 1)).body;
+        const next = (parseInt(job.token.slice(0, 2), 16) + 1) & 255;
+        const token = Buffer.alloc(32, next).toString("hex");
+        assert.equal(
+            (await playRequest(s, `/convert/play/${token}/video.mp4`)).status,
+            404,
+        );
+        assert.equal(
+            (await call(s, "DELETE", route(job), undefined, auth(job))).status,
+            204,
+        );
     },
 );
 
