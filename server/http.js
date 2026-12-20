@@ -54,6 +54,8 @@ const ROUTES = {
     "POST /api/ingest/tokens": "ingest.createToken",
     "GET /api/ingest/tokens": "ingest.listTokens",
     "GET /api/ingest/pubkey": "ingest.pubkey",
+    "POST /api/ingest/uploads": "ingest.startUpload",
+    "GET /api/ingest/pending": "ingest.listPending",
     "POST /api/play": "play.create",
     "GET /api/shares": "shares.list",
     "POST /api/log": "diagnosticLog",
@@ -61,6 +63,37 @@ const ROUTES = {
 
 // routes with ids in the path; `raw` takes the body as bytes, not JSON
 const PATTERNS = [
+    {
+        method: "PUT",
+        re: /^\/api\/ingest\/uploads\/([^/]+)\/([^/]+)$/,
+        keys: ["id", "index"],
+        handler: "ingest.putPart",
+        raw: true,
+    },
+    {
+        method: "POST",
+        re: /^\/api\/ingest\/uploads\/([^/]+)\/finish$/,
+        keys: ["id"],
+        handler: "ingest.finishUpload",
+    },
+    {
+        method: "DELETE",
+        re: /^\/api\/ingest\/uploads\/([^/]+)$/,
+        keys: ["id"],
+        handler: "ingest.cancelUpload",
+    },
+    {
+        method: "POST",
+        re: /^\/api\/ingest\/pending\/([^/]+)\/ack$/,
+        keys: ["id"],
+        handler: "ingest.removePending",
+    },
+    {
+        method: "DELETE",
+        re: /^\/api\/ingest\/pending\/([^/]+)$/,
+        keys: ["id"],
+        handler: "ingest.removePending",
+    },
     {
         method: "DELETE",
         re: /^\/api\/ingest\/tokens\/([^/]+)$/,
@@ -263,7 +296,10 @@ export function createApiServer(
         let request;
         const writeLog = (record) => log.log?.(JSON.stringify(record));
         if (diagLog) {
-            if (found?.handler !== "tgxPart")
+            if (
+                found?.handler !== "tgxPart" &&
+                found?.handler !== "ingest.putPart"
+            )
                 req.on("data", (chunk) => {
                     inputBytes += chunk.length;
                 });
@@ -438,7 +474,14 @@ export function createApiServer(
                     // say where they come from
                     if (!type.startsWith("application/octet-stream"))
                         throw new HttpError(415, "bytes_required");
-                    if (origin && req.headers.origin !== origin)
+                    if (
+                        origin &&
+                        req.headers.origin !== origin &&
+                        !(
+                            found.handler === "ingest.putPart" &&
+                            !req.headers.origin
+                        )
+                    )
                         throw new HttpError(403, "bad_origin");
                 } else if (!type.startsWith("application/json")) {
                     throw new HttpError(415, "json_required");
@@ -478,11 +521,14 @@ export function createApiServer(
                                   : LIMITS.body,
                           ),
                 raw:
-                    found.raw && found.handler !== "tgxPart"
+                    found.raw &&
+                    found.handler !== "tgxPart" &&
+                    found.handler !== "ingest.putPart"
                         ? await readBytes(req, SHARE_LIMITS.chunkBytes)
                         : undefined,
                 readBody:
-                    found.handler === "tgxPart"
+                    found.handler === "tgxPart" ||
+                    found.handler === "ingest.putPart"
                         ? () => {
                               if (diagLog)
                                   req.on("data", (chunk) => {

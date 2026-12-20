@@ -89,10 +89,212 @@ export async function authenticateIngestToken(db, request, now = Date.now) {
 }
 
 export class Ingest {
-    constructor({ db, authenticate, now }) {
+    constructor({ db, authenticate, now, tgx }) {
         this.db = db;
         this.authenticate = authenticate;
         this.now = now;
+        this.tgx = tgx;
+        this.uploads = new Map();
+        this.starts = new Map();
+    }
+
+    async token(req) {
+        const auth = await authenticateIngestToken(this.db, req, this.now);
+        if (!auth) throw new HttpError(401, "invalid_ingest_token");
+        const user = Object.values(this.db.data.users).find(
+            (item) => item.id === auth.userId,
+        );
+        return { ...auth, user };
+    }
+
+    cleanUploads() {
+        const cutoff = this.now() - 6 * 60 * 60 * 1000;
+        for (const [id, upload] of this.uploads)
+            if (upload.createdAt <= cutoff && !upload.finishing)
+                this.uploads.delete(id);
+        for (const [id, time] of this.starts)
+            if (time <= cutoff) this.starts.delete(id);
+    }
+
+    async startUpload(req) {
+        const { user, userId, tokenId } = await this.token(req);
+        const { meta, size, encryptedSize, sealedKey, keyId } = req.body;
+        if (
+            Object.keys(req.body).length !== 5 ||
+            Object.keys(req.body).some(
+                (key) =>
+                    ![
+                        "meta",
+                        "size",
+                        "encryptedSize",
+                        "sealedKey",
+                        "keyId",
+                    ].includes(key),
+            ) ||
+            !meta ||
+            typeof meta !== "object" ||
+            Array.isArray(meta) ||
+            Object.keys(meta).length !== 2 ||
+            Object.keys(meta).some((key) => !["iv", "ct"].includes(key)) ||
+            decodeBase64(meta.iv, 12)?.length !== 12 ||
+            !(decodeBase64(meta.ct, 2048)?.length >= 17)
+        )
+            throw new HttpError(400, "ingest_bad_meta");
+        if (
+            !Number.isSafeInteger(size) ||
+            size < 1 ||
+            !Number.isSafeInteger(encryptedSize) ||
+            encryptedSize !== size + Math.max(1, Math.ceil(size / 524288)) * 16
+        )
+            throw new HttpError(400, "ingest_bad_size");
+        if (encryptedSize > 2097152000)
+            throw new HttpError(413, "file_too_large");
+        if (keyId !== user.ingest.keyId)
+            throw new HttpError(409, "ingest_key_mismatch");
+        if (decodeBase64(sealedKey, 384)?.length !== 384)
+            throw new HttpError(400, "ingest_bad_sealed_key");
+        this.cleanUploads();
+        const active = [...this.uploads.values()].filter(
+            (item) => item.userId === userId,
+        );
+        const pending = user.ingest.pending;
+        if (
+            pending.length >= 200 ||
+            pending.reduce((sum, item) => sum + item.encryptedSize, 0) +
+                active.reduce((sum, item) => sum + item.encryptedSize, 0) +
+                encryptedSize >
+                10 * 1024 ** 3
+        )
+            throw new HttpError(409, "ingest_quota");
+        const time = this.now();
+        if (
+            active.filter((item) => item.tokenId === tokenId).length >= 2 ||
+            (this.starts.has(tokenId) && time - this.starts.get(tokenId) < 1000)
+        )
+            throw new HttpError(429, "busy");
+        const upload = {
+            userId,
+            tokenId,
+            meta,
+            size,
+            encryptedSize,
+            sealedKey,
+            keyId,
+            createdAt: time,
+        };
+        const reservation = Symbol();
+        this.uploads.set(reservation, upload);
+        this.starts.set(tokenId, time);
+        try {
+            const { uploadId } = await this.tgx.startUpload(userId, {
+                size: encryptedSize,
+                parts: Math.ceil(encryptedSize / 524288),
+            });
+            this.uploads.delete(reservation);
+            this.uploads.set(uploadId, upload);
+            return { uploadId, partSize: 524288, maxBatch: 8 };
+        } catch (error) {
+            this.uploads.delete(reservation);
+            throw error;
+        }
+    }
+
+    ownedUpload(userId, id) {
+        this.cleanUploads();
+        const upload = this.uploads.get(id);
+        if (!upload || upload.userId !== userId)
+            throw new HttpError(404, "not_found");
+        return upload;
+    }
+
+    async putPart(req) {
+        const { userId } = await this.token(req);
+        this.ownedUpload(userId, req.params.id);
+        const index = Number(req.params.index);
+        if (!/^\d+$/.test(req.params.index) || !Number.isSafeInteger(index))
+            throw new HttpError(400, "bad_chunk");
+        if (Number(req.headers["content-length"]) > 8 * 524288)
+            throw new HttpError(413, "too_large");
+        return this.tgx.putPart(userId, req.params.id, index, req.readBody);
+    }
+
+    async finishUpload(req) {
+        const { user, userId } = await this.token(req);
+        const existing = user.ingest.pending.find(
+            (item) => item.uploadId === req.params.id,
+        );
+        if (existing)
+            return { pendingId: existing.id, messageId: existing.messageId };
+        const upload = this.ownedUpload(userId, req.params.id);
+        if (!upload.finishing) {
+            upload.finishing = (async () => {
+                const { message } = await this.tgx.finishUpload(
+                    userId,
+                    req.params.id,
+                    {
+                        name: `cg-${randomBytes(8).toString("hex")}.bin`,
+                        mime: "application/octet-stream",
+                        forceDocument: true,
+                    },
+                );
+                const item = {
+                    id: randomBytes(8).toString("hex"),
+                    uploadId: req.params.id,
+                    meta: upload.meta,
+                    size: upload.size,
+                    encryptedSize: upload.encryptedSize,
+                    messageId: message.id,
+                    sealedKey: upload.sealedKey,
+                    keyId: upload.keyId,
+                    createdAt: upload.createdAt,
+                    tokenId: upload.tokenId,
+                };
+                user.ingest.pending.push(item);
+                try {
+                    await this.db.save();
+                } catch (error) {
+                    user.ingest.pending.splice(
+                        user.ingest.pending.indexOf(item),
+                        1,
+                    );
+                    throw error;
+                }
+                this.uploads.delete(req.params.id);
+                return { pendingId: item.id, messageId: item.messageId };
+            })();
+        }
+        try {
+            return await upload.finishing;
+        } catch (error) {
+            upload.finishing = null;
+            throw error;
+        }
+    }
+
+    async cancelUpload(req, res) {
+        const { userId } = await this.token(req);
+        this.ownedUpload(userId, req.params.id);
+        await this.tgx.cancelUpload(userId, req.params.id);
+        this.uploads.delete(req.params.id);
+        res.noContent();
+    }
+
+    async listPending(req, res) {
+        const { user } = await this.authenticate(req, res);
+        return (user.ingest?.pending ?? []).map(
+            ({ tokenId, uploadId, ...item }) => item,
+        );
+    }
+
+    async removePending(req, res) {
+        const { user } = await this.authenticate(req, res);
+        const pending = user.ingest?.pending;
+        const index =
+            pending?.findIndex((item) => item.id === req.params.id) ?? -1;
+        if (index < 0) throw new HttpError(404, "ingest_pending_missing");
+        pending.splice(index, 1);
+        await this.db.save();
+        res.noContent();
     }
 
     async putKey(req, res) {
@@ -178,11 +380,7 @@ export class Ingest {
     }
 
     async pubkey(req) {
-        const auth = await authenticateIngestToken(this.db, req, this.now);
-        if (!auth) throw new HttpError(401, "invalid_ingest_token");
-        const user = Object.values(this.db.data.users).find(
-            (item) => item.id === auth.userId,
-        );
+        const { user } = await this.token(req);
         return { publicKey: user.ingest.publicKey, keyId: user.ingest.keyId };
     }
 }

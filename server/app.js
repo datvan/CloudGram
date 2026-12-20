@@ -252,6 +252,7 @@ export class CloudGramApi {
         this.ingest = new Ingest({
             db,
             now,
+            tgx,
             authenticate: (req, res) => this.authenticate(req, res),
         });
     }

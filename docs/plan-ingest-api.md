@@ -62,6 +62,10 @@ keyId          first 16 hex chars of sha256(SPKI DER)
 privateBlob    {v:1, iv:<b64 12 bytes>, ct:<b64>}  AES-256-GCM under the DEK,
                AAD "cg-ingest-key-v1", plaintext = PKCS8 DER
 fileKeyJson    {"v":1,"key":<b64 32>,"nonce":<b64 4>,"chunk":524288,"size":<plain bytes>}
+meta           {iv:<b64 12 bytes>, ct:<b64 17..2048 bytes>}  AES-256-GCM under the
+               FILE key (the one in fileKeyJson), AAD "cg-ingest-meta-v1",
+               plaintext = UTF-8 JSON {"name":<string>,"mime":<string>}.
+               The server never sees the file name or mime type.
 sealedKey      base64 of RSA-OAEP(SHA-256, no label) over UTF-8 fileKeyJson
 token          cgi_<12 hex>_<43 base64url>
 ```
@@ -69,8 +73,8 @@ token          cgi_<12 hex>_<43 base64url>
 Pending item (server record, per account):
 
 ```
-{id, name, mime, size, encryptedSize, messageId, sealedKey, keyId,
- createdAt, tokenId}
+{id, meta, size, encryptedSize, messageId, sealedKey, keyId,
+ createdAt, tokenId, uploadId}
 ```
 
 ## API
@@ -87,7 +91,7 @@ checks as the other account routes. Ingest routes use
 | `GET /api/ingest/tokens` | session | 1 | `[{id, label, createdAt, lastUsedAt}]` |
 | `DELETE /api/ingest/tokens/:id` | session | 1 | revoke, 204 or 404 |
 | `GET /api/ingest/pubkey` | token | 1 | `{publicKey, keyId}` |
-| `POST /api/ingest/uploads` | token | 2 | `{name, mime, size, encryptedSize, sealedKey, keyId}` returns `{uploadId, partSize, maxBatch}` |
+| `POST /api/ingest/uploads` | token | 2 | `{meta, size, encryptedSize, sealedKey, keyId}` returns `{uploadId, partSize, maxBatch}` |
 | `PUT /api/ingest/uploads/:id/:index` | token | 2 | binary parts, idempotent per index |
 | `POST /api/ingest/uploads/:id/finish` | token | 2 | creates the pending item |
 | `GET /api/ingest/pending` | session | 2 | list pending items |
