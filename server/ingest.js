@@ -107,6 +107,10 @@ export class Ingest {
         return { ...auth, user };
     }
 
+    async maxEncryptedBytes() {
+        return (await this.tgx?.isPremium?.()) ? 4194304000 : 2097152000;
+    }
+
     cleanUploads() {
         const cutoff = this.now() - 6 * 60 * 60 * 1000;
         for (const [id, upload] of this.uploads)
@@ -147,7 +151,7 @@ export class Ingest {
             encryptedSize !== size + Math.max(1, Math.ceil(size / 524288)) * 16
         )
             throw new HttpError(400, "ingest_bad_size");
-        if (encryptedSize > 2097152000)
+        if (encryptedSize > (await this.maxEncryptedBytes()))
             throw new HttpError(413, "file_too_large");
         if (keyId !== user.ingest.keyId)
             throw new HttpError(409, "ingest_key_mismatch");
@@ -381,6 +385,10 @@ export class Ingest {
 
     async pubkey(req) {
         const { user } = await this.token(req);
-        return { publicKey: user.ingest.publicKey, keyId: user.ingest.keyId };
+        return {
+            publicKey: user.ingest.publicKey,
+            keyId: user.ingest.keyId,
+            maxEncryptedBytes: await this.maxEncryptedBytes(),
+        };
     }
 }

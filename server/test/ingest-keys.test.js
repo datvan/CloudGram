@@ -210,6 +210,7 @@ test("ingest key and token registry HTTP lifecycle", async () => {
                     .update(Buffer.from(good, "base64"))
                     .digest("hex")
                     .slice(0, 16),
+                maxEncryptedBytes: 2097152000,
             },
         });
         assert.equal((await call("GET", "/tokens")).body[0].lastUsedAt, now);

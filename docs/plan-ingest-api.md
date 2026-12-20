@@ -30,7 +30,8 @@ public key, so the server never sees a plaintext file or key.
    `cg-file-v1:<index>:<isLast 0|1>`. The browser then treats the result as a
    normal single-message encrypted file (`sentAs: "file"`, `enc`).
 3. **One Telegram message per ingested file.** Encrypted size must be at most
-   2,097,152,000 bytes (the proxy's per-message cap). Bigger files are
+   2,097,152,000 bytes, or 4,194,304,000 bytes when the shared Telegram
+   account has Premium. Bigger files are
    rejected with `file_too_large` and the caller falls back to its old path.
    Multi-message split records use a separate key per slice and are out of
    scope.
@@ -90,7 +91,7 @@ checks as the other account routes. Ingest routes use
 | `POST /api/ingest/tokens`             | session | 1     | `{label}` returns `{id, token, label, createdAt}` once; 409 `ingest_key_missing` before a key exists; 409 `too_many_tokens` |
 | `GET /api/ingest/tokens`              | session | 1     | `[{id, label, createdAt, lastUsedAt}]`                                                                                      |
 | `DELETE /api/ingest/tokens/:id`       | session | 1     | revoke, 204 or 404                                                                                                          |
-| `GET /api/ingest/pubkey`              | token   | 1     | `{publicKey, keyId}`                                                                                                        |
+| `GET /api/ingest/pubkey`              | token   | 1     | `{publicKey, keyId, maxEncryptedBytes}`                                                                                     |
 | `POST /api/ingest/uploads`            | token   | 2     | `{meta, size, encryptedSize, sealedKey, keyId}` returns `{uploadId, partSize, maxBatch}`                                    |
 | `PUT /api/ingest/uploads/:id/:index`  | token   | 2     | binary parts, idempotent per index                                                                                          |
 | `POST /api/ingest/uploads/:id/finish` | token   | 2     | creates the pending item                                                                                                    |

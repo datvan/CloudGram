@@ -49,6 +49,9 @@ async function fixture(t) {
         expiresAt: now + 100000000,
     };
     const tgx = {
+        async isPremium() {
+            return !!this.premium;
+        },
         async startUpload(user, body) {
             calls.push(["start", user, body]);
             if (this.error) throw this.error;
@@ -206,6 +209,38 @@ test("start validation and proxy error passthrough", async (t) => {
         status: 429,
         body: { error: "busy" },
     });
+});
+
+test("encrypted upload limits follow premium status", async (t) => {
+    const f = await fixture(t);
+    for (const [premium, limit] of [
+        [false, 2097152000],
+        [true, 4194304000],
+    ]) {
+        f.tgx.premium = premium;
+        assert.equal(
+            (await f.call("GET", "/ingest/pubkey")).body.maxEncryptedBytes,
+            limit,
+        );
+        const size = limit - (limit / 524288) * 16;
+        assert.deepEqual(
+            await f.call("POST", "/ingest/uploads", {
+                ...meta,
+                size: size + 1,
+                encryptedSize: limit + 1,
+            }),
+            { status: 413, body: { error: "file_too_large" } },
+        );
+        const accepted = await f.call("POST", "/ingest/uploads", {
+            ...meta,
+            size,
+            encryptedSize: limit,
+        });
+        assert.equal(accepted.status, 200);
+        assert.equal(f.calls.at(-1)[2].parts, limit / 524288);
+        await f.call("DELETE", `/ingest/uploads/${accepted.body.uploadId}`);
+        f.advance();
+    }
 });
 
 test("encrypted metadata validation rejects plaintext and malformed fields", async (t) => {

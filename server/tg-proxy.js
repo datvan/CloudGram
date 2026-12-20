@@ -31,6 +31,9 @@ function view(message) {
 
 export function gramTelegram(client) {
     return {
+        getMe() {
+            return client.getMe();
+        },
         async savePart(upload, index, bytes) {
             const fields = { fileId: upload.fileId, filePart: index, bytes };
             const request = upload.big
@@ -111,6 +114,7 @@ export class TelegramProxy {
                 "getMessages",
                 "getFile",
                 "deleteMessages",
+                "getMe",
             ].map((name) => [
                 name,
                 (...args) =>
@@ -137,6 +141,29 @@ export class TelegramProxy {
         this.rates = new Map();
         this.telegramActive = 0;
         this.telegramQueue = [];
+    }
+
+    async isPremium() {
+        if (this.premiumCache && this.now() < this.premiumCache.expires)
+            return this.premiumCache.value;
+        if (!this.premiumPending) {
+            this.premiumPending = (async () => {
+                let value = false;
+                let ttl = 60_000;
+                try {
+                    value = !!(await this.telegram.getMe())?.premium;
+                    ttl = 60 * 60_000;
+                } catch {
+                    // A failed lookup must not grant the higher limit.
+                }
+                this.premiumCache = { value, expires: this.now() + ttl };
+                return value;
+            })();
+            this.premiumPending.finally(() => {
+                this.premiumPending = null;
+            });
+        }
+        return this.premiumPending;
     }
 
     async #telegramCall(name, fn) {
@@ -285,9 +312,11 @@ export class TelegramProxy {
             if (
                 !Number.isSafeInteger(size) ||
                 size < 1 ||
-                size > 4000 * PART ||
+                size > 8000 * PART ||
                 parts !== Math.ceil(size / PART)
             )
+                throw new HttpError(400, "bad_size");
+            if (size > 4000 * PART && !(await this.isPremium()))
                 throw new HttpError(400, "bad_size");
             if (
                 [...this.uploads.values()].filter((u) => u.user === user)
