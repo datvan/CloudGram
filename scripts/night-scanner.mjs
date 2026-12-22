@@ -284,7 +284,7 @@ export async function runBrowser({
     }
 }
 
-function taskXml() {
+export function taskXml() {
     const escape = (value) =>
         value
             .replaceAll("&", "&amp;")
@@ -296,8 +296,10 @@ function taskXml() {
     )}</UserId></LogonTrigger></Triggers><Principals><Principal id="Author"><UserId>${escape(
         user,
     )}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT8H</ExecutionTimeLimit></Settings><Actions Context="Author"><Exec><Command>${escape(
+        join(process.env.SystemRoot, "System32", "conhost.exe"),
+    )}</Command><Arguments>--headless &quot;${escape(
         process.execPath,
-    )}</Command><Arguments>&quot;${escape(
+    )}&quot; &quot;${escape(
         script,
     )}&quot; run</Arguments><WorkingDirectory>${escape(
         root,

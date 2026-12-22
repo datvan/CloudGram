@@ -4,7 +4,28 @@ import { createServer } from "node:http";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runBrowser } from "./night-scanner.mjs";
+import { fileURLToPath } from "node:url";
+import { runBrowser, taskXml } from "./night-scanner.mjs";
+
+test("scheduled task runs node through headless conhost", () => {
+    const escape = (value) =>
+        value
+            .replaceAll("&", "&amp;")
+            .replaceAll("<", "&lt;")
+            .replaceAll('"', "&quot;");
+    const command = escape(
+        join(process.env.SystemRoot, "System32", "conhost.exe"),
+    );
+    const node = escape(process.execPath);
+    const script = escape(
+        fileURLToPath(new URL("./night-scanner.mjs", import.meta.url)),
+    );
+    assert.ok(
+        taskXml().includes(
+            `<Exec><Command>${command}</Command><Arguments>--headless &quot;${node}&quot; &quot;${script}&quot; run</Arguments>`,
+        ),
+    );
+});
 
 test(
     "dedicated hidden Chrome enables scheduler through UI and closes without user tabs",
