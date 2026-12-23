@@ -31,6 +31,7 @@ import VolumeUpIcon from "@mui/icons-material/VolumeUp";
 import VolumeDownIcon from "@mui/icons-material/VolumeDown";
 import VolumeOffIcon from "@mui/icons-material/VolumeOff";
 import SettingsIcon from "@mui/icons-material/Settings";
+import ClosedCaptionIcon from "@mui/icons-material/ClosedCaption";
 import LabelIcon from "@mui/icons-material/Label";
 import LabelOutlinedIcon from "@mui/icons-material/LabelOutlined";
 import PictureInPictureAltIcon from "@mui/icons-material/PictureInPictureAlt";
@@ -50,6 +51,8 @@ import {
 } from "../../services/stream";
 import { probeLength } from "../../services/partProbe";
 import LabelPicker from "./LabelPicker";
+import SubtitleMenu from "./SubtitleMenu";
+import useSubtitles from "./useSubtitles";
 import { useDrive } from "../../services/drive";
 import { isOnline } from "../../services/telegram";
 import {
@@ -88,6 +91,7 @@ const DEFAULT_PREFS = {
     autoStart: true,
     volume: 1,
     muted: false,
+    subtitleLanguage: "off",
 };
 
 /** Where `id` was left, in seconds, or 0. */
@@ -407,9 +411,10 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     const [fullscreen, setFullscreen] = useState(false);
     const [shown, setShown] = useState(true);
     const [menu, setMenu] = useState(null);
+    const [subtitleMenu, setSubtitleMenu] = useState(null);
     // where the label box opens (the button it hangs from), or null
     const [labelAt, setLabelAt] = useState(null);
-    const { byId } = useDrive();
+    const { byId, records } = useDrive();
     const labelled = Boolean((byId.get(record.id) ?? record).labels?.length);
     const [speedMenu, setSpeedMenu] = useState(false);
     const [error, setError] = useState(null);
@@ -1067,7 +1072,24 @@ const VideoPlayer = forwardRef(function VideoPlayer(
             <VolumeUpIcon />
         );
     const controlsVisible =
-        shown || paused || Boolean(menu) || Boolean(labelAt);
+        shown ||
+        paused ||
+        Boolean(menu) ||
+        Boolean(labelAt) ||
+        Boolean(subtitleMenu);
+    const subtitles = useSubtitles({
+        record: chain[part],
+        records,
+        video,
+        active: slots.active,
+        preference: prefs.subtitleLanguage,
+        setPrefs,
+        flash,
+        visible: controlsVisible,
+        offset: grouped ? offsetOf(part) : 0,
+        group: chain[0].id,
+        menuOpen: Boolean(subtitleMenu),
+    });
 
     return (
         <Box
@@ -1631,6 +1653,12 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                         </Control>
                     )}
                     <Control
+                        title="Phụ đề"
+                        onClick={(e) => setSubtitleMenu(e.currentTarget)}
+                    >
+                        <ClosedCaptionIcon />
+                    </Control>
+                    <Control
                         title="Cài đặt"
                         onClick={(e) => {
                             setSpeedMenu(false);
@@ -1669,6 +1697,13 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                     onClose={() => setLabelAt(null)}
                 />
             )}
+
+            <SubtitleMenu
+                anchor={subtitleMenu}
+                container={box.current}
+                onClose={() => setSubtitleMenu(null)}
+                subtitles={subtitles}
+            />
 
             <Menu
                 anchorEl={menu}

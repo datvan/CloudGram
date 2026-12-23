@@ -14,6 +14,7 @@ import { encryptedRange, filePart } from "../utils/transfer";
 import { messagesOf } from "../utils/splitPlan";
 import { typeOf } from "../utils/thumbnails";
 import { STREAM_GUARD } from "../config/security";
+import { nextStreamQueue } from "./streamSchedule";
 
 const MB = 1024 * 1024;
 const PART = MB;
@@ -43,12 +44,14 @@ const parts = new Map();
 let held = 0;
 
 const urgent = [];
+const subtitle = [];
 const ahead = [];
 // storyboard frames: only when nothing the player wants is waiting, one at a
 // time, so a slot is always free for the player
 const idle = [];
 let active = 0;
 let idleActive = 0;
+let subtitleActive = 0;
 
 /** Telegram requests running and waiting, for the external player's status */
 export const streamQueue = () => ({
@@ -83,18 +86,28 @@ export function setBitrate(fileId, bytesPerSecond) {
 
 function pump() {
     while (active < AT_ONCE) {
-        let task = urgent.shift() ?? ahead.shift();
-        const quiet = !task && idleActive === 0 && active < AT_ONCE - 1;
-        if (quiet) task = idle.shift();
-        if (!task) return;
+        const name = nextStreamQueue({
+            urgent: urgent.length,
+            subtitle: subtitle.length,
+            ahead: ahead.length,
+            idle: idle.length,
+            active,
+            subtitleActive,
+            idleActive,
+            limit: AT_ONCE,
+        });
+        if (!name) return;
+        const task = { urgent, subtitle, ahead, idle }[name].shift();
         task.queued = false;
         active += 1;
-        if (quiet) idleActive += 1;
+        if (name === "idle") idleActive += 1;
+        if (name === "subtitle") subtitleActive += 1;
         task.job()
             .then(task.resolve, task.reject)
             .finally(() => {
                 active -= 1;
-                if (quiet) idleActive -= 1;
+                if (name === "idle") idleActive -= 1;
+                if (name === "subtitle") subtitleActive -= 1;
                 pump();
             });
     }
@@ -239,25 +252,34 @@ function trim() {
     }
 }
 
-function part(fileId, index, now) {
+function part(fileId, index, now, forSubtitle = false) {
     const key = `${fileId}:${index}`;
     const known = parts.get(key);
     if (known) {
         // most recently used goes last, so trim() drops it last
         parts.delete(key);
         parts.set(key, known);
-        // asked ahead of time, needed now: it jumps the line
-        if (now && known.task.queued) {
-            const at = ahead.indexOf(known.task);
-            if (at >= 0) {
-                ahead.splice(at, 1);
-                urgent.push(known.task);
+        // Promote queued read-ahead or subtitle work when needed sooner.
+        if (known.task.queued && (forSubtitle || now)) {
+            const destination = forSubtitle ? subtitle : urgent;
+            const candidates = forSubtitle ? [ahead] : [ahead, subtitle];
+            const queue = candidates.find((candidate) =>
+                candidate.includes(known.task),
+            );
+            if (queue) {
+                queue.splice(queue.indexOf(known.task), 1);
+                destination.push(known.task);
+                pump();
             }
         }
         return known.promise;
     }
     const entry = { size: 0 };
-    entry.task = enqueue(() => fetchPart(fileId, index), now);
+    entry.task = enqueue(
+        () => fetchPart(fileId, index),
+        now,
+        forSubtitle ? subtitle : now ? urgent : ahead,
+    );
     entry.task.fileId = fileId;
     entry.task.index = index;
     entry.promise = entry.task.promise.then(
@@ -309,22 +331,32 @@ function readAhead(fileId, file, last) {
         if (task.fileId === fileId && task.index > last && task.index <= end)
             continue;
         ahead.splice(i, 1);
-        parts.delete(`${fileId}:${task.index}`);
+        parts.delete(`${task.fileId}:${task.index}`);
         task.reject(new Error("dropped"));
     }
     for (let index = last + 1; index <= end; index += 1)
         part(fileId, index, false).catch(() => {});
 }
 
+async function subtitlePart(fileId, index) {
+    for (;;) {
+        try {
+            return await part(fileId, index, false, true);
+        } catch (error) {
+            if (error.message !== "dropped") throw error;
+        }
+    }
+}
+
 /** The answer to one range the service worker passed on. */
-async function answer({ fileId, start, end, quiet }) {
+async function answer({ fileId, start, end, quiet, isolated, forSubtitle }) {
     if (!isOnline()) return { error: "offline" };
     let file;
     try {
         file = await info(fileId);
     } catch (error) {
         console.log(error);
-        failed.add(fileId);
+        if (!isolated) failed.add(fileId);
         return { error: error.missing ? "missing" : "failed" };
     }
     const { size } = file;
@@ -342,18 +374,19 @@ async function answer({ fileId, start, end, quiet }) {
         const wanted = [];
         for (let index = first; index <= last; index += 1)
             wanted.push(
-                // a storyboard's frames are not kept: they would push out
-                // parts the player is about to use
-                quiet && !parts.has(`${fileId}:${index}`)
-                    ? enqueue(() => fetchPart(fileId, index), false, idle)
+                forSubtitle
+                    ? subtitlePart(fileId, index)
+                    : quiet && !parts.has(`${fileId}:${index}`)
+                    ? // Storyboard frames are not kept, to leave room for playback.
+                      enqueue(() => fetchPart(fileId, index), false, idle)
                           .promise
                     : part(fileId, index, true),
             );
-        if (!quiet) readAhead(fileId, file, last);
+        if (!quiet && !isolated && !forSubtitle) readAhead(fileId, file, last);
         chunks = await Promise.all(wanted);
     } catch (error) {
         console.log(error);
-        if (!quiet) failed.add(fileId);
+        if (!quiet && !isolated) failed.add(fileId);
         return { error: "failed" };
     }
     const out = new Uint8Array(stop - start + 1);
@@ -368,7 +401,7 @@ async function answer({ fileId, start, end, quiet }) {
         }
     });
     const bytes = filled === out.length ? out : out.slice(0, filled);
-    failed.delete(fileId);
+    if (!isolated) failed.delete(fileId);
     return { start, size, type: file.type, bytes: bytes.buffer };
 }
 
@@ -376,9 +409,20 @@ async function answer({ fileId, start, end, quiet }) {
  * Bytes `start`..`end` of a video (at most two parts), read for a program
  * other than the player in this page: { start, size, type, bytes }.
  */
-export async function readRange(record, start, end) {
+export async function readRange(
+    record,
+    start,
+    end,
+    { isolated = false, forSubtitle = false } = {},
+) {
     streamUrl(record, { quiet: true });
-    const result = await answer({ fileId: record.file_id, start, end });
+    const result = await answer({
+        fileId: record.file_id,
+        start,
+        end,
+        isolated: isolated || forSubtitle,
+        forSubtitle,
+    });
     if (result.error) throw new Error(result.error);
     return result;
 }
