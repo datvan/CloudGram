@@ -30,6 +30,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 
 import { Dropbox } from "./dropbox.js";
+import { Ingest } from "./ingest.js";
 import { Play } from "./play.js";
 import { Shares } from "./shares.js";
 import { sanitizeDiag } from "./diagSchema.js";
@@ -248,6 +249,12 @@ export class CloudGramApi {
             fetch: dropboxFetch,
             authenticate: (req, res) => this.authenticate(req, res),
         });
+        this.ingest = new Ingest({
+            db,
+            now,
+            tgx,
+            authenticate: (req, res) => this.authenticate(req, res),
+        });
     }
 
     #isAdmin(user) {
@@ -289,6 +296,7 @@ export class CloudGramApi {
             delete user.recovery;
             delete user.quick;
             delete user.session;
+            delete user.ingest;
             await this.db.deleteTree(user.id);
             this.#dropSessions(name);
         }

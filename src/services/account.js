@@ -2,6 +2,7 @@ import { diag, swallow } from "./diag";
 import { startThumbMigration, stopThumbMigration } from "./thumbMigrate";
 import { createProxyClient } from "./proxyClient";
 import { resetReadKey } from "./tgProxy";
+import { clearIngestKey, ensureIngestKey } from "./ingestKey";
 /**
  * The sign-in flow, from a local CloudGram account down to a live Telegram
  * connection:
@@ -458,6 +459,7 @@ export function logoutOthers() {
  * which is what unlinkTelegram() is for.
  */
 export async function logout() {
+    clearIngestKey();
     stopThumbMigration();
     // Invalidate in-memory uploads before any asynchronous logout work.
     resetReadKey();
@@ -502,6 +504,7 @@ export async function logout() {
 
 async function enter(key) {
     dek = key;
+    ensureIngestKey(key);
     set({ phase: "connecting", username: account.username });
     try {
         await openDrive(dek, account.username);

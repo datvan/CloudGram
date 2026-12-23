@@ -33,6 +33,7 @@ async function request(method, path, body, signal, keepalive) {
 }
 
 async function parse(res) {
+    if (res.status === 204) return;
     let data = {};
     let code;
     try {
@@ -83,6 +84,17 @@ export const api = {
     recover: (body) => request("POST", "/auth/recover", body),
     setRecovery: (body) => request("POST", "/auth/recovery", body),
     me: () => request("GET", "/me"),
+    ingestGetKey: () => request("GET", "/ingest/key"),
+    ingestPutKey: (body) => request("PUT", "/ingest/key", body),
+    ingestCreateToken: (label) => request("POST", "/ingest/tokens", { label }),
+    ingestListTokens: () => request("GET", "/ingest/tokens"),
+    ingestRevokeToken: (id) =>
+        request("DELETE", `/ingest/tokens/${encodeURIComponent(id)}`),
+    ingestListPending: () => request("GET", "/ingest/pending"),
+    ingestAck: (id) =>
+        request("POST", `/ingest/pending/${encodeURIComponent(id)}/ack`),
+    ingestRemovePending: (id) =>
+        request("DELETE", `/ingest/pending/${encodeURIComponent(id)}`),
     issueTelegramSession: () => request("POST", "/tg/session"),
     approveTelegram: (token) => request("POST", "/tg/approve", { token }),
     getSession: () => request("GET", "/vault/session"),

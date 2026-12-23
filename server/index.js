@@ -55,16 +55,18 @@ async function telegramClient() {
     return connecting;
 }
 const telegram = Object.fromEntries(
-    ["invoke", "getMessages", "sendFile", "deleteMessages"].map((method) => [
-        method,
-        async (...args) => {
-            const current = generation;
-            const connected = await telegramClient();
-            if (current !== generation)
-                throw new HttpError(503, "telegram_busy");
-            return connected[method](...args);
-        },
-    ]),
+    ["invoke", "getMessages", "sendFile", "deleteMessages", "getMe"].map(
+        (method) => [
+            method,
+            async (...args) => {
+                const current = generation;
+                const connected = await telegramClient();
+                if (current !== generation)
+                    throw new HttpError(503, "telegram_busy");
+                return connected[method](...args);
+            },
+        ],
+    ),
 );
 const tgx = new TelegramProxy({
     owners,

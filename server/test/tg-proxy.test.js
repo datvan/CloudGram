@@ -8,6 +8,58 @@ import { TelegramProxy, gramTelegram } from "../tg-proxy.js";
 import { Api } from "telegram";
 import bigInt from "big-integer";
 
+test("premium lookup caches successes and retries failures after a minute", async () =>
+    fixture(async ({ proxy, telegram, tick }) => {
+        let calls = 0;
+        let premium = true;
+        let fail = false;
+        telegram.getMe = async () => {
+            calls++;
+            if (fail) throw new Error("unavailable");
+            return { premium };
+        };
+        assert.deepEqual(
+            await Promise.all([proxy.isPremium(), proxy.isPremium()]),
+            [true, true],
+        );
+        assert.equal(calls, 1);
+        premium = false;
+        tick(3599999);
+        assert.equal(await proxy.isPremium(), true);
+        tick(1);
+        assert.equal(await proxy.isPremium(), false);
+        assert.equal(calls, 2);
+        tick(3600000);
+        fail = true;
+        assert.equal(await proxy.isPremium(), false);
+        fail = false;
+        premium = true;
+        tick(59999);
+        assert.equal(await proxy.isPremium(), false);
+        tick(1);
+        assert.equal(await proxy.isPremium(), true);
+        assert.equal(calls, 4);
+    }));
+
+test("proxy enforces premium upload size and part limits", async () =>
+    fixture(async ({ proxy, telegram, tick }) => {
+        let premium = false;
+        telegram.getMe = async () => ({ premium });
+        const part = 524288;
+        await proxy.startUpload("a", { size: 4000 * part, parts: 4000 });
+        await assert.rejects(
+            proxy.startUpload("a", { size: 4000 * part + 1, parts: 4001 }),
+            code("bad_size"),
+        );
+        premium = true;
+        tick(3600000);
+        await proxy.startUpload("a", { size: 8000 * part, parts: 8000 });
+        await assert.rejects(
+            proxy.startUpload("a", { size: 8000 * part + 1, parts: 8001 }),
+            code("bad_size"),
+        );
+    }));
+
 test("global Telegram queue times out", async () =>
     fixture(
         async ({ proxy, telegram, owners }) => {
