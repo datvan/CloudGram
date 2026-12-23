@@ -52,6 +52,14 @@ import {
 import { probeLength } from "../../services/partProbe";
 import LabelPicker from "./LabelPicker";
 import SubtitleMenu from "./SubtitleMenu";
+import SubtitleOverlay from "./SubtitleOverlay";
+import SubtitleStylePanel from "./SubtitleStylePanel";
+import {
+    DEFAULT_STYLE,
+    stepSize,
+    validStyle,
+} from "../../utils/subtitles/style.js";
+import { validPosition } from "../../utils/subtitles/position.js";
 import useSubtitles from "./useSubtitles";
 import { useDrive } from "../../services/drive";
 import { isOnline } from "../../services/telegram";
@@ -92,6 +100,9 @@ const DEFAULT_PREFS = {
     volume: 1,
     muted: false,
     subtitleLanguage: "off",
+    subtitleLastLanguage: "off",
+    subtitlePosition: null,
+    subtitleStyle: DEFAULT_STYLE,
 };
 
 /** Where `id` was left, in seconds, or 0. */
@@ -122,6 +133,7 @@ const HIDE_AFTER = 2500;
 const COUNTDOWN = 5;
 const white = { color: "#fff" };
 const NO_RECORD = {};
+const SAMPLE_CUES = ["Phụ đề mẫu"];
 
 function formatTime(seconds) {
     if (!Number.isFinite(seconds)) return "0:00";
@@ -132,7 +144,7 @@ function formatTime(seconds) {
     return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
 }
 
-function Control({ title, onClick, children }) {
+function Control({ title, onClick, children, active }) {
     return (
         <Tooltip title={title} placement="top">
             <IconButton
@@ -141,7 +153,19 @@ function Control({ title, onClick, children }) {
                     // a focused button would take Space for itself
                     e.currentTarget.blur();
                 }}
-                sx={white}
+                sx={{
+                    ...white,
+                    ...(active && {
+                        "&::after": {
+                            content: '""',
+                            position: "absolute",
+                            bottom: 3,
+                            width: 20,
+                            height: 3,
+                            bgcolor: "red",
+                        },
+                    }),
+                }}
                 aria-label={title}
             >
                 {children}
@@ -151,6 +175,7 @@ function Control({ title, onClick, children }) {
 }
 
 Control.propTypes = {
+    active: PropTypes.bool,
     title: PropTypes.string,
     onClick: PropTypes.func,
     children: PropTypes.node,
@@ -377,6 +402,20 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     ref,
 ) {
     const box = useRef(null);
+    const controlBar = useRef(null);
+    const [controlHeight, setControlHeight] = useState(0);
+    const [playerWidth, setPlayerWidth] = useState(Infinity);
+    useEffect(() => {
+        const bar = controlBar.current;
+        const update = () => {
+            setControlHeight(bar.offsetHeight);
+            setPlayerWidth(bar.offsetWidth);
+        };
+        const observer = new ResizeObserver(update);
+        observer.observe(bar);
+        update();
+        return () => observer.disconnect();
+    }, []);
     // The video being watched. Parts of one video (`parts`: the records, in
     // order) play through two <video> elements: while one plays the other
     // holds the next part, so the switch has no pause and the seek bar spans
@@ -398,9 +437,19 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     const pending = useRef(null);
     // what the callbacks below need and must not go stale on; set each render
     const g = useRef({});
-    const [prefs, setPrefsState] = useState(() =>
-        readJson(PREFS, DEFAULT_PREFS),
-    );
+    const [prefs, setPrefsState] = useState(() => {
+        const stored = readJson(PREFS, DEFAULT_PREFS);
+        return {
+            ...stored,
+            subtitlePosition: validPosition(stored.subtitlePosition),
+            subtitleStyle: validStyle(stored.subtitleStyle),
+            subtitleLastLanguage:
+                stored.subtitleLastLanguage === "off" &&
+                stored.subtitleLanguage !== "off"
+                    ? stored.subtitleLanguage
+                    : stored.subtitleLastLanguage,
+        };
+    });
     const [paused, setPaused] = useState(true);
     const [started, setStarted] = useState(false);
     const [time, setTime] = useState(0);
@@ -412,6 +461,8 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     const [shown, setShown] = useState(true);
     const [menu, setMenu] = useState(null);
     const [subtitleMenu, setSubtitleMenu] = useState(null);
+    const [styleAnchor, setStyleAnchor] = useState(null);
+    const subtitlesRef = useRef(null);
     // where the label box opens (the button it hangs from), or null
     const [labelAt, setLabelAt] = useState(null);
     const { byId, records } = useDrive();
@@ -827,11 +878,25 @@ const VideoPlayer = forwardRef(function VideoPlayer(
         v.load();
     }, [time]);
 
+    const changeSubtitleSize = useCallback(
+        (direction) => {
+            const size = stepSize(prefs.subtitleStyle.size, direction);
+            setPrefs({ subtitleStyle: { ...prefs.subtitleStyle, size } });
+            flash(`Cỡ chữ ${size}%`);
+        },
+        [prefs.subtitleStyle, setPrefs, flash],
+    );
+
     useImperativeHandle(
         ref,
         () => ({
             /** Act on a key from the dialog; true when it was the player's. */
             handleKey(e) {
+                if (styleAnchor && e.key === "Escape") {
+                    e.preventDefault();
+                    setStyleAnchor(null);
+                    return true;
+                }
                 if (e.ctrlKey || e.metaKey || e.altKey) return false;
                 const step = SPEEDS.indexOf(rate);
                 const keys = {
@@ -844,6 +909,10 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                     ArrowUp: () => setVolume(prefs.volume + 0.05),
                     ArrowDown: () => setVolume(prefs.volume - 0.05),
                     m: toggleMute,
+                    c: () => subtitlesRef.current.toggle(),
+                    "+": () => changeSubtitleSize(1),
+                    "=": () => changeSubtitleSize(1),
+                    "-": () => changeSubtitleSize(-1),
                     f: toggleFullscreen,
                     Home: () => seek(0),
                     End: () => seek(g.current.total()),
@@ -869,8 +938,10 @@ const VideoPlayer = forwardRef(function VideoPlayer(
         [
             toggle,
             skip,
+            styleAnchor,
             setVolume,
             prefs.volume,
+            changeSubtitleSize,
             toggleMute,
             toggleFullscreen,
             seek,
@@ -1076,20 +1147,23 @@ const VideoPlayer = forwardRef(function VideoPlayer(
         paused ||
         Boolean(menu) ||
         Boolean(labelAt) ||
-        Boolean(subtitleMenu);
+        Boolean(subtitleMenu) ||
+        Boolean(styleAnchor);
     const subtitles = useSubtitles({
         record: chain[part],
         records,
         video,
         active: slots.active,
         preference: prefs.subtitleLanguage,
+        lastLanguage: prefs.subtitleLastLanguage,
         setPrefs,
         flash,
-        visible: controlsVisible,
         offset: grouped ? offsetOf(part) : 0,
         group: chain[0].id,
         menuOpen: Boolean(subtitleMenu),
     });
+
+    subtitlesRef.current = subtitles;
 
     return (
         <Box
@@ -1144,6 +1218,22 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                     {...events}
                 />
             ))}
+
+            <SubtitleOverlay
+                cues={
+                    styleAnchor && !subtitles.activeCues.length
+                        ? SAMPLE_CUES
+                        : subtitles.activeCues
+                }
+                style={prefs.subtitleStyle}
+                bottom={controlsVisible ? controlHeight : 0}
+                position={prefs.subtitlePosition}
+                onPosition={(subtitlePosition) =>
+                    setPrefs({ subtitlePosition })
+                }
+                onClick={toggle}
+                onDoubleClick={toggleFullscreen}
+            />
 
             {grid && (
                 <Stack
@@ -1535,6 +1625,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
             )}
 
             <Box
+                ref={controlBar}
                 sx={{
                     position: "absolute",
                     left: 0,
@@ -1555,7 +1646,19 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                     onSeek={seek}
                     board={board}
                 />
-                <Stack direction="row" alignItems="center" sx={{ pb: 0.5 }}>
+                <Stack
+                    direction="row"
+                    alignItems="center"
+                    sx={{
+                        pb: 0.5,
+                        ...(playerWidth < 500 && {
+                            "& .MuiIconButton-root": {
+                                p: 0.375,
+                                flexShrink: 0,
+                            },
+                        }),
+                    }}
+                >
                     <Control
                         title={paused ? "Phát (K)" : "Tạm dừng (K)"}
                         onClick={toggle}
@@ -1575,11 +1678,13 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                         alignItems="center"
                         sx={{
                             "& .volume": { width: 0, opacity: 0 },
-                            "&:hover .volume, &:focus-within .volume": {
-                                width: 64,
-                                opacity: 1,
-                                mx: 1,
-                            },
+                            ...(playerWidth >= 500 && {
+                                "&:hover .volume, &:focus-within .volume": {
+                                    width: 64,
+                                    opacity: 1,
+                                    mx: 1,
+                                },
+                            }),
                         }}
                     >
                         <Control
@@ -1614,6 +1719,11 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                             ml: 1,
                             fontVariantNumeric: "tabular-nums",
                             whiteSpace: "nowrap",
+                            ...(playerWidth < 500 && {
+                                minWidth: 0,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                            }),
                         }}
                     >
                         {formatTime(time)} / {formatTime(duration)}
@@ -1646,6 +1756,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                             onClick={(e) => {
                                 const box =
                                     e.currentTarget.getBoundingClientRect();
+                                setStyleAnchor(null);
                                 setLabelAt({ top: box.top, left: box.left });
                             }}
                         >
@@ -1654,20 +1765,25 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                     )}
                     <Control
                         title="Phụ đề"
-                        onClick={(e) => setSubtitleMenu(e.currentTarget)}
+                        active={Boolean(subtitles.selected)}
+                        onClick={(e) => {
+                            setStyleAnchor(null);
+                            setSubtitleMenu(e.currentTarget);
+                        }}
                     >
                         <ClosedCaptionIcon />
                     </Control>
                     <Control
                         title="Cài đặt"
                         onClick={(e) => {
+                            setStyleAnchor(null);
                             setSpeedMenu(false);
                             setMenu(e.currentTarget);
                         }}
                     >
                         <SettingsIcon />
                     </Control>
-                    {document.pictureInPictureEnabled && (
+                    {playerWidth >= 400 && document.pictureInPictureEnabled && (
                         <Control title="Cửa sổ nổi" onClick={togglePip}>
                             <PictureInPictureAltIcon />
                         </Control>
@@ -1703,6 +1819,20 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                 container={box.current}
                 onClose={() => setSubtitleMenu(null)}
                 subtitles={subtitles}
+                hasPosition={Boolean(prefs.subtitlePosition)}
+                onResetPosition={() => setPrefs({ subtitlePosition: null })}
+                onStyle={() => {
+                    setStyleAnchor(subtitleMenu);
+                    setSubtitleMenu(null);
+                }}
+            />
+            <SubtitleStylePanel
+                anchor={styleAnchor}
+                container={box.current}
+                controlHeight={controlHeight}
+                style={prefs.subtitleStyle}
+                onChange={(subtitleStyle) => setPrefs({ subtitleStyle })}
+                onClose={() => setStyleAnchor(null)}
             />
 
             <Menu

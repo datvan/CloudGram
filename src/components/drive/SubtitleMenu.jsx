@@ -8,6 +8,9 @@ export default function SubtitleMenu({
     container,
     onClose,
     subtitles,
+    hasPosition,
+    onResetPosition,
+    onStyle,
 }) {
     const { matched, others, selected, choose, loading, error, retry } =
         subtitles;
@@ -47,6 +50,17 @@ export default function SubtitleMenu({
                 <ListItemIcon>{!selected && <CheckIcon />}</ListItemIcon>
                 Tắt phụ đề
             </MenuItem>
+            <MenuItem onClick={onStyle}>Tuỳ chỉnh giao diện...</MenuItem>
+            {hasPosition && (
+                <MenuItem
+                    onClick={() => {
+                        onResetPosition();
+                        onClose();
+                    }}
+                >
+                    Đặt lại vị trí phụ đề
+                </MenuItem>
+            )}
             {loading && (
                 <MenuItem disabled>Đang đọc phụ đề trong file…</MenuItem>
             )}
@@ -72,4 +86,7 @@ SubtitleMenu.propTypes = {
     container: PropTypes.object,
     onClose: PropTypes.func.isRequired,
     subtitles: PropTypes.object.isRequired,
+    hasPosition: PropTypes.bool.isRequired,
+    onResetPosition: PropTypes.func.isRequired,
+    onStyle: PropTypes.func.isRequired,
 };
