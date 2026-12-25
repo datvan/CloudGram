@@ -12,8 +12,6 @@ import {
     DialogTitle,
     FormControlLabel,
     LinearProgress,
-    Paper,
-    Stack,
     TextField,
     Typography,
 } from "@mui/material";
@@ -32,6 +30,7 @@ import { accountName } from "../../services/account";
 import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
 import DuplicateDialog from "./DuplicateDialog";
 import HelperStatus from "./HelperStatus";
+import MiniTask from "./MiniTask";
 import { useHelperStatus } from "../../hooks/useHelperStatus";
 
 export default function ExtractDialog({
@@ -461,53 +460,22 @@ export default function ExtractDialog({
                 </DialogActions>
             </Dialog>
             {minimized && running && (
-                <Paper
-                    elevation={8}
-                    sx={{
-                        position: "fixed",
-                        left: 16,
-                        bottom: 16,
-                        width: 320,
-                        maxWidth: "calc(100vw - 32px)",
-                        p: 2,
-                        zIndex: (theme) => theme.zIndex.snackbar,
-                    }}
+                <MiniTask
+                    title={`Giải nén ${item.name}`}
+                    text={status}
+                    progress={fraction}
+                    onExpand={() => setMinimized(false)}
                 >
-                    <Typography variant="subtitle2" noWrap>
-                        Giải nén {item.name}
-                    </Typography>
-                    <Typography variant="body2" noWrap sx={{ my: 0.5 }}>
-                        {status}
-                    </Typography>
-                    <LinearProgress
-                        variant={
-                            fraction === null ? "indeterminate" : "determinate"
-                        }
-                        value={fraction ?? 0}
-                    />
-                    <Stack
-                        direction="row"
-                        spacing={1}
-                        sx={{ mt: 1.5, "& .MuiButton-root": { minHeight: 44 } }}
+                    <Button
+                        size="small"
+                        color="error"
+                        variant="contained"
+                        disabled={progress?.phase === "finalizing"}
+                        onClick={close}
                     >
-                        <Button
-                            size="small"
-                            variant="outlined"
-                            onClick={() => setMinimized(false)}
-                        >
-                            Mở rộng
-                        </Button>
-                        <Button
-                            size="small"
-                            color="error"
-                            variant="contained"
-                            disabled={progress?.phase === "finalizing"}
-                            onClick={close}
-                        >
-                            Dừng
-                        </Button>
-                    </Stack>
-                </Paper>
+                        Dừng
+                    </Button>
+                </MiniTask>
             )}
         </>
     );

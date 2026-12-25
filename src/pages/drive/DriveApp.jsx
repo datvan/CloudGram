@@ -88,6 +88,7 @@ import TransferPanel from "../../components/drive/TransferPanel";
 import OversizeDialog from "../../components/drive/OversizeDialog";
 import DuplicateDialog from "../../components/drive/DuplicateDialog";
 import ExtractDialog from "../../components/drive/ExtractDialog";
+import { MiniTaskStack } from "../../components/drive/MiniTask";
 import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
 import DuplicateScanDialog from "../../components/drive/DuplicateScanDialog";
 import { isArchiveFile } from "../../components/drive/fileTypes";
@@ -695,7 +696,15 @@ export default function DriveApp({ mode, onToggleMode }) {
                 break;
             }
             case "extract":
-                if (single && isArchiveFile(single)) setExtracting(single);
+                if (single && isArchiveFile(single)) {
+                    if (extracting && extracting.id !== single.id)
+                        setNotice({
+                            kind: "extractBusy",
+                            severity: "info",
+                            text: "Đang giải nén tệp khác. Đợi xong hoặc dừng tệp đó trước.",
+                        });
+                    else if (!extracting) setExtracting(single);
+                }
                 break;
             case "repair": {
                 const repairIds = targets
@@ -1725,6 +1734,7 @@ export default function DriveApp({ mode, onToggleMode }) {
                 bgcolor: "background.default",
             }}
         >
+            <MiniTaskStack />
             <TopBar
                 onMenu={() => setNavOpen(true)}
                 mode={mode}
