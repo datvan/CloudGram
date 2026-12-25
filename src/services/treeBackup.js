@@ -16,6 +16,7 @@ import {
 import { fetchFile, locate } from "../utils/downloadFile";
 import { allMessageIdsOf, isRecoveryDocument } from "../utils/recoveryIds";
 import { uploadParts } from "../utils/transfer";
+import { checkUploadScope, uploadScope } from "./uploadLog";
 
 export const BACKUP_PREFIX = "cloudgram-cay-thu-muc-";
 const EVERY = 30 * 60 * 1000;
@@ -81,7 +82,9 @@ export async function listBackups() {
 
 /** Send a copy now if the tree changed since the last one; true if sent. */
 export function backupNow({ force = false } = {}) {
+    const scope = uploadScope();
     running ??= (async () => {
+        checkUploadScope(scope);
         const { records: files, labels } = getSnapshot();
         if (!files.length || !isOnline()) return false;
         // labels are records too, kept apart in the snapshot
@@ -116,11 +119,17 @@ export function backupNow({ force = false } = {}) {
                 type: "application/octet-stream",
             },
         );
+        checkUploadScope(scope);
         const client = getClient();
+        const parts = await uploadParts(client, file, {
+            onProgress: () => checkUploadScope(scope),
+        });
+        checkUploadScope(scope);
         await client.sendFile("me", {
-            file: await uploadParts(client, file),
+            file: parts,
             forceDocument: true,
         });
+        checkUploadScope(scope);
         try {
             localStorage.setItem(hashKey, hash);
         } catch {
@@ -130,6 +139,7 @@ export function backupNow({ force = false } = {}) {
             .filter((b) => !b.legacy)
             .slice(KEEP)
             .map((b) => b.id);
+        checkUploadScope(scope);
         if (old.length)
             await client.deleteMessages("me", old, { revoke: true });
         return true;
@@ -156,6 +166,8 @@ export function stopTreeBackup() {
 
 /** Read backup message `id` and put back what is missing; returns a count. */
 export async function restoreBackup(id) {
+    const scope = uploadScope();
+    checkUploadScope(scope);
     const blob = await fetchFile("tree-backup", id, { quiet: true });
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const data =
@@ -169,6 +181,7 @@ export async function restoreBackup(id) {
             : JSON.parse(new TextDecoder().decode(bytes));
     if (data?.app !== "cloudgram" || !Array.isArray(data.records))
         throw new Error("File này không phải bản sao cây thư mục CloudGram.");
+    checkUploadScope(scope);
     const count = restoreRecords(data.records);
     await flush();
     return count;
@@ -190,13 +203,22 @@ function guessName(message, file) {
  * `onProgress(scanned, added)` is called as it goes.
  */
 export async function importFromTelegram(onProgress) {
-    const known = new Set(getSnapshot().records.flatMap(allMessageIdsOf));
+    const scope = uploadScope();
+    checkUploadScope(scope);
+    const client = getClient();
+    const newest = await client.getMessages("me", { limit: 1 });
+    checkUploadScope(scope);
+    const maxId = newest[0]?.id ?? 0;
+    let known = new Set(getSnapshot().records.flatMap(allMessageIdsOf));
+    let refreshedAt = Date.now();
     let folder = null;
     let scanned = 0;
     let added = 0;
-    for await (const message of getClient().iterMessages("me", {
+    for await (const message of client.iterMessages("me", {
         reverse: true,
     })) {
+        checkUploadScope(scope);
+        if (message.id > maxId) break;
         scanned += 1;
         if (scanned % 200 === 0) onProgress?.(scanned, added);
         if (!message.media || known.has(message.id)) continue;
@@ -213,6 +235,12 @@ export async function importFromTelegram(onProgress) {
             continue;
         const file = locate(message.media);
         if (!file) continue;
+        if (Date.now() - refreshedAt > 1000) {
+            known = new Set(getSnapshot().records.flatMap(allMessageIdsOf));
+            refreshedAt = Date.now();
+        }
+        if (known.has(message.id)) continue;
+        checkUploadScope(scope);
         folder ??= createFolder("Nhập từ Telegram", null);
         const record = createFile({
             name: guessName(message, file),
@@ -222,9 +250,11 @@ export async function importFromTelegram(onProgress) {
             createdAt: message.date * 1000,
         });
         update(record.id, { file_id: message.id });
+        known.add(message.id);
         added += 1;
     }
     onProgress?.(scanned, added);
+    checkUploadScope(scope);
     await flush();
     return { scanned, added };
 }

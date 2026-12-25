@@ -324,10 +324,11 @@ export default function DriveApp({ mode, onToggleMode }) {
         navOpen
     );
     function openTask(task, expand = true) {
-        setTasks((current) => [
-            ...current.filter((item) => item.key !== task.key),
-            task,
-        ]);
+        setTasks((current) =>
+            current.some((item) => item.key === task.key)
+                ? current
+                : [...current, task],
+        );
         if (expand) setExpanded(task.key);
     }
     function minimizeTask() {
@@ -793,7 +794,12 @@ export default function DriveApp({ mode, onToggleMode }) {
                 ids.forEach(retryUpload);
                 break;
             case "share":
-                if (single) setDialog({ type: "share", id: single.id });
+                if (single)
+                    openTask({
+                        key: `share:${single.id}`,
+                        type: "share",
+                        id: single.id,
+                    });
                 break;
             case "external":
                 if (single) setDialog({ type: "external", item: single });
@@ -1684,7 +1690,8 @@ export default function DriveApp({ mode, onToggleMode }) {
         } else if (action === "unlink") setDialog({ type: "unlink" });
         else if (action === "recovery") setDialog({ type: "recovery" });
         else if (action === "ingest") setDialog({ type: "ingest" });
-        else if (action === "backup") setDialog({ type: "backup" });
+        else if (action === "backup")
+            openTask({ key: "backup", type: "backup" });
     }
 
     // a new folder or search starts again from the first page (ItemViews)
@@ -2706,10 +2713,20 @@ export default function DriveApp({ mode, onToggleMode }) {
                 open={dialog?.type === "ingest"}
                 onClose={() => setDialog(null)}
             />
-            <BackupDialog
-                open={dialog?.type === "backup"}
-                onClose={() => setDialog(null)}
-            />
+            {tasks
+                .filter((task) => task.type === "backup")
+                .map((task) => (
+                    <BackupDialog
+                        key={task.key}
+                        open={expanded === task.key}
+                        onExpand={() => setExpanded(task.key)}
+                        onMinimize={minimizeTask}
+                        onClose={() => closeTask(task.key)}
+                        onAttention={() => {
+                            if (canInterrupt) setExpanded(task.key);
+                        }}
+                    />
+                ))}
             <RecoveryDialog
                 open={dialog?.type === "recovery"}
                 onPasswordRequired={() =>
@@ -2734,18 +2751,28 @@ export default function DriveApp({ mode, onToggleMode }) {
                     });
                 }}
             />
-            <ShareDialog
-                open={dialog?.type === "share"}
-                id={dialog?.id}
-                onClose={() => setDialog(null)}
-                onNotice={(text) =>
-                    setNotice({
-                        kind: "dialogNotice",
-                        severity: "success",
-                        text,
-                    })
-                }
-            />
+            {tasks
+                .filter((task) => task.type === "share")
+                .map((task) => (
+                    <ShareDialog
+                        key={task.key}
+                        open={expanded === task.key}
+                        id={task.id}
+                        onExpand={() => setExpanded(task.key)}
+                        onMinimize={minimizeTask}
+                        onClose={() => closeTask(task.key)}
+                        onAttention={() => {
+                            if (canInterrupt) setExpanded(task.key);
+                        }}
+                        onNotice={(text) =>
+                            setNotice({
+                                kind: "dialogNotice",
+                                severity: "success",
+                                text,
+                            })
+                        }
+                    />
+                ))}
             <DropboxDialog
                 open={expanded === "dropbox"}
                 target={dropboxTask?.target ?? null}
