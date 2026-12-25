@@ -26,7 +26,7 @@ import {
     removeRecords,
     wasDeleted,
 } from "./drive";
-import { startImport } from "./dropboxImport";
+import { startImport, startUpdate } from "./dropboxImport";
 import {
     TAB,
     claim,
@@ -447,7 +447,10 @@ export async function resume(found, granted, onProgress) {
     };
     const links = new Map();
     for (const entry of mine.imports) {
-        links.set(`${entry.parentID}\n${entry.link}`, entry);
+        links.set(
+            `${entry.parentID}\n${entry.link}\n${Boolean(entry.update)}`,
+            entry,
+        );
         dropEntry(entry.id);
     }
 
@@ -527,11 +530,15 @@ export async function resume(found, granted, onProgress) {
         const dropbox = entry?.source?.dropbox;
         if (dropbox) {
             const parent = entry.source.parent ?? null;
-            links.set(`${parent}\n${dropbox}`, {
-                link: dropbox,
-                parentID: parent,
-                asMedia: entry.asMedia,
-            });
+            links.set(
+                `${parent}\n${dropbox}\n${Boolean(entry.source.update)}`,
+                {
+                    link: dropbox,
+                    parentID: parent,
+                    asMedia: entry.asMedia,
+                    update: entry.source.update,
+                },
+            );
             done += 1;
             continue;
         }
@@ -589,8 +596,9 @@ export async function resume(found, granted, onProgress) {
     if (!current()) return result;
     tell(true);
 
-    for (const { link, parentID, asMedia } of links.values()) {
-        startImport([link], parentID, { asMedia });
+    for (const { link, parentID, asMedia, update } of links.values()) {
+        if (update) startUpdate(parentID, link, { asMedia });
+        else startImport([link], parentID, { asMedia });
         result.links += 1;
     }
     return result;
