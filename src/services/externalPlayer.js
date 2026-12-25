@@ -163,6 +163,7 @@ export async function startRelay(record) {
             sent: state.sent,
             // polls still asking the server for chunks (WORKERS when well)
             alive: state.alive,
+            stopped: state.stopped,
             reading: state.reading.size,
             seconds: Math.round(
                 (Date.now() - Math.min(Date.now(), ...state.reading.values())) /

@@ -43,6 +43,7 @@ import { describeError } from "../../services/api";
 import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
 import { formatSize } from "../../utils/format";
 import { pathTo } from "../../utils/tree";
+import MiniTask from "./MiniTask";
 
 /** New folder and rename share this: a title, one name field, OK. */
 export function NameDialog({
@@ -510,28 +511,38 @@ RecoveryDialog.propTypes = {
  * The tree's copies in Telegram: make one now, put one back, or bring in
  * files that are in Saved Messages but nowhere in the tree.
  */
-export function BackupDialog({ open, onClose }) {
+export function BackupDialog({
+    open,
+    onClose,
+    onExpand,
+    onMinimize,
+    onAttention,
+}) {
     const admin = useSelector((state) => state.auth.admin);
     const [backups, setBackups] = useState(null);
     const [busy, setBusy] = useState(null);
     const [message, setMessage] = useState(null);
     const [error, setError] = useState(null);
+    const [progress, setProgress] = useState(null);
+    const attention = useRef(onAttention);
+    attention.current = onAttention;
 
     const load = () =>
         listBackups().then(setBackups, (e) => setError(describeError(e)));
 
     useEffect(() => {
-        if (!admin || !open) return;
-        setBackups(null);
-        setMessage(null);
-        setError(null);
-        load();
-    }, [admin, open]);
+        if (admin) load();
+    }, [admin]);
+
+    useEffect(() => {
+        if (error) attention.current();
+    }, [error]);
 
     async function act(what, job) {
         setBusy(what);
         setError(null);
         setMessage(null);
+        setProgress(null);
         try {
             setMessage(await job());
         } catch (e) {
@@ -542,93 +553,131 @@ export function BackupDialog({ open, onClose }) {
 
     if (!admin) return null;
 
+    const label = {
+        backup: "Đang sao lưu…",
+        restore: "Đang khôi phục…",
+        import: "Đang nhập file từ Telegram…",
+    }[busy];
     return (
-        <Dialog
-            open={open}
-            onClose={busy ? undefined : onClose}
-            fullWidth
-            maxWidth="sm"
-        >
-            <DialogTitle>Sao lưu cây thư mục</DialogTitle>
-            <DialogContent sx={{ display: "grid", gap: 2 }}>
-                <Typography variant="body2" color="text.secondary">
-                    Cứ 30 phút, nếu có thay đổi, CloudGram gửi một bản sao cây
-                    thư mục (tên, thư mục, vị trí file) vào Saved Messages. Bản
-                    sao không cần mật khẩu để mở, nên mất tài khoản vẫn dựng lại
-                    được. Giữ 10 bản mới nhất.
-                </Typography>
-                {busy && <LinearProgress />}
-                {message && <Alert severity="success">{message}</Alert>}
-                {error && <Alert severity="error">{error}</Alert>}
-                {!backups ? (
-                    !error && <LinearProgress />
-                ) : backups.length === 0 ? (
-                    <Typography variant="body2">
-                        Chưa có bản sao nào.
+        <>
+            {!open && (busy || message || error) && (
+                <MiniTask
+                    title="Sao lưu cây thư mục"
+                    text={
+                        error ||
+                        message ||
+                        `${label}${progress ? ` · ${progress}` : ""}`
+                    }
+                    progress={busy ? null : undefined}
+                    error={Boolean(error)}
+                    onExpand={onExpand}
+                >
+                    {!busy && <Button onClick={onClose}>Đóng</Button>}
+                </MiniTask>
+            )}
+            <Dialog
+                open={open}
+                onClose={busy ? onMinimize : onClose}
+                fullWidth
+                maxWidth="sm"
+            >
+                <DialogTitle>Sao lưu cây thư mục</DialogTitle>
+                <DialogContent sx={{ display: "grid", gap: 2 }}>
+                    <Typography variant="body2" color="text.secondary">
+                        Cứ 30 phút, nếu có thay đổi, CloudGram gửi một bản sao
+                        cây thư mục (tên, thư mục, vị trí file) vào Saved
+                        Messages. Bản sao không cần mật khẩu để mở, nên mất tài
+                        khoản vẫn dựng lại được. Giữ 10 bản mới nhất.
                     </Typography>
-                ) : (
-                    <List dense disablePadding>
-                        {backups.map((b) => (
-                            <ListItemButton
-                                key={b.id}
-                                disabled={Boolean(busy)}
-                                onClick={() =>
-                                    act("restore", async () => {
-                                        const n = await restoreBackup(b.id);
-                                        return n
-                                            ? `Đã đưa lại ${n} mục từ bản sao.`
-                                            : "Mọi mục trong bản sao này đều đang có, không có gì để đưa lại.";
-                                    })
-                                }
-                            >
-                                <ListItemText
-                                    primary={b.date.toLocaleString("vi-VN")}
-                                    secondary={`${formatSize(
-                                        b.size,
-                                    )} · bấm để khôi phục những mục bị thiếu`}
-                                />
-                            </ListItemButton>
-                        ))}
-                    </List>
-                )}
-            </DialogContent>
-            <DialogActions sx={{ flexWrap: "wrap", gap: 1 }}>
-                <Button
-                    disabled={Boolean(busy)}
-                    onClick={() =>
-                        act("import", async () => {
-                            const { added } = await importFromTelegram();
-                            return added
-                                ? `Đã nhập ${added} file vào thư mục "Nhập từ Telegram".`
-                                : "Mọi file trong Saved Messages đều đã có trong CloudGram.";
-                        })
-                    }
-                >
-                    Nhập file từ Telegram
-                </Button>
-                <Button
-                    disabled={Boolean(busy)}
-                    onClick={() =>
-                        act("backup", async () => {
-                            await backupNow({ force: true });
-                            await load();
-                            return "Đã gửi một bản sao vào Saved Messages.";
-                        })
-                    }
-                >
-                    Sao lưu ngay
-                </Button>
-                <Button onClick={onClose} disabled={Boolean(busy)}>
-                    Đóng
-                </Button>
-            </DialogActions>
-        </Dialog>
+                    {busy && (
+                        <>
+                            <Typography variant="body2">
+                                {label}
+                                {progress ? ` · ${progress}` : ""}
+                            </Typography>
+                            <LinearProgress />
+                        </>
+                    )}
+                    {message && <Alert severity="success">{message}</Alert>}
+                    {error && <Alert severity="error">{error}</Alert>}
+                    {!backups ? (
+                        !error && <LinearProgress />
+                    ) : backups.length === 0 ? (
+                        <Typography variant="body2">
+                            Chưa có bản sao nào.
+                        </Typography>
+                    ) : (
+                        <List dense disablePadding>
+                            {backups.map((b) => (
+                                <ListItemButton
+                                    key={b.id}
+                                    disabled={Boolean(busy)}
+                                    onClick={() =>
+                                        act("restore", async () => {
+                                            const n = await restoreBackup(b.id);
+                                            return n
+                                                ? `Đã đưa lại ${n} mục từ bản sao.`
+                                                : "Mọi mục trong bản sao này đều đang có, không có gì để đưa lại.";
+                                        })
+                                    }
+                                >
+                                    <ListItemText
+                                        primary={b.date.toLocaleString("vi-VN")}
+                                        secondary={`${formatSize(
+                                            b.size,
+                                        )} · bấm để khôi phục những mục bị thiếu`}
+                                    />
+                                </ListItemButton>
+                            ))}
+                        </List>
+                    )}
+                </DialogContent>
+                <DialogActions sx={{ flexWrap: "wrap", gap: 1 }}>
+                    <Button
+                        disabled={Boolean(busy)}
+                        onClick={() =>
+                            act("import", async () => {
+                                const { added } = await importFromTelegram(
+                                    (scanned, added) =>
+                                        setProgress(
+                                            `Đã xem ${scanned} tin, thêm ${added} file`,
+                                        ),
+                                );
+                                return added
+                                    ? `Đã nhập ${added} file vào thư mục "Nhập từ Telegram".`
+                                    : "Mọi file trong Saved Messages đều đã có trong CloudGram.";
+                            })
+                        }
+                    >
+                        Nhập file từ Telegram
+                    </Button>
+                    <Button
+                        disabled={Boolean(busy)}
+                        onClick={() =>
+                            act("backup", async () => {
+                                await backupNow({ force: true });
+                                await load();
+                                return "Đã gửi một bản sao vào Saved Messages.";
+                            })
+                        }
+                    >
+                        Sao lưu ngay
+                    </Button>
+                    <Button onClick={busy ? onMinimize : onClose}>
+                        {busy ? "Thu nhỏ" : "Đóng"}
+                    </Button>
+                </DialogActions>
+            </Dialog>
+        </>
     );
 }
 
 BackupDialog.propTypes = {
     open: PropTypes.bool,
     onClose: PropTypes.func,
+    onExpand: PropTypes.func,
+    onMinimize: PropTypes.func,
+    onAttention: PropTypes.func,
 };
 
 const COMPRESS_KEY = "cloudgram.compressMedia";

@@ -10,6 +10,8 @@ import { api, ApiError, putShareChunk } from "./api";
 import { flush, getRecord, update } from "./drive";
 import { encryptChunk, encryptMeta, newShareKey } from "./shareCrypto";
 import { fetchFile } from "../utils/downloadFile";
+import { checkUploadScope, uploadScope } from "./uploadLog";
+import { UPLOAD_OWNER } from "../config/security";
 
 const PARALLEL = 3;
 
@@ -25,8 +27,11 @@ export const isExpired = (share) =>
  * Telegram) and then "upload" (to the VPS).
  */
 export async function createShare(record, days, onProgress = () => {}) {
+    const scope = uploadScope();
+    const fileId = record.file_id;
+    checkUploadScope(scope);
     onProgress("download", 0);
-    const blob = await fetchFile(record.id, record.file_id);
+    const blob = await fetchFile(record.id, fileId);
     const { key, secret } = await newShareKey();
     const meta = await encryptMeta(key, {
         name: record.name,
@@ -34,6 +39,7 @@ export async function createShare(record, days, onProgress = () => {}) {
         size: blob.size,
     });
 
+    checkUploadScope(scope);
     const { id, chunkSize, chunks } = await api.createShare({
         bytes: blob.size,
         days,
@@ -51,11 +57,9 @@ export async function createShare(record, days, onProgress = () => {}) {
                     (index + 1) * chunkSize,
                 );
                 const plain = new Uint8Array(await part.arrayBuffer());
-                await putShareChunk(
-                    id,
-                    index,
-                    await encryptChunk(key, index, plain),
-                );
+                const encrypted = await encryptChunk(key, index, plain);
+                checkUploadScope(scope);
+                await putShareChunk(id, index, encrypted);
                 done += 1;
                 onProgress("upload", done / chunks);
             }
@@ -63,7 +67,13 @@ export async function createShare(record, days, onProgress = () => {}) {
         await Promise.all(
             Array.from({ length: Math.min(PARALLEL, chunks) }, worker),
         );
+        checkUploadScope(scope);
         const view = await api.completeShare(id);
+        checkUploadScope(scope);
+        const current = getRecord(record.id);
+        if (!current) throw new Error("Tệp đã bị xoá trong lúc tạo link.");
+        if (current.file_id !== fileId)
+            throw new Error("Tệp đã thay đổi trong lúc tạo link, hãy tạo lại.");
 
         const share = {
             id,
@@ -72,7 +82,7 @@ export async function createShare(record, days, onProgress = () => {}) {
             expiresAt: view.expiresAt,
         };
         // the old link, if any, is replaced; its copy is not needed any more
-        const previous = getRecord(record.id)?.share;
+        const previous = current.share;
         update(record.id, { share }, { immediate: true });
         // the old link goes only once the vault holds the new one, or a
         // reload could bring back a pointer to a deleted share
@@ -80,10 +90,14 @@ export async function createShare(record, days, onProgress = () => {}) {
             () => true,
             () => false,
         );
-        if (previous && saved) await removeOnServer(previous.id);
+        if (previous && saved) {
+            checkUploadScope(scope);
+            await removeOnServer(previous.id);
+        }
         return share;
     } catch (error) {
-        await removeOnServer(id);
+        if (!UPLOAD_OWNER || (scope && scope === uploadScope()))
+            await removeOnServer(id);
         throw error;
     }
 }
@@ -98,7 +112,9 @@ async function removeOnServer(id) {
 }
 
 export async function revokeShare(record) {
+    const scope = uploadScope();
     if (record.share) await removeOnServer(record.share.id);
+    checkUploadScope(scope);
     update(record.id, { share: undefined }, { immediate: true });
     await flush().catch(() => {});
 }

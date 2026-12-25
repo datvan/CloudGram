@@ -88,6 +88,7 @@ import TransferPanel from "../../components/drive/TransferPanel";
 import OversizeDialog from "../../components/drive/OversizeDialog";
 import DuplicateDialog from "../../components/drive/DuplicateDialog";
 import ExtractDialog from "../../components/drive/ExtractDialog";
+import { MiniTaskStack } from "../../components/drive/MiniTask";
 import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
 import DuplicateScanDialog from "../../components/drive/DuplicateScanDialog";
 import { isArchiveFile } from "../../components/drive/fileTypes";
@@ -275,9 +276,15 @@ export default function DriveApp({ mode, onToggleMode }) {
     const [duplicates, setDuplicates] = useState(null);
     const [extracting, setExtracting] = useState(null);
     const [duplicateScanOpen, setDuplicateScanOpen] = useState(false);
+    const [extractMinimized, setExtractMinimized] = useState(false);
+    const [scanMinimized, setScanMinimized] = useState(false);
     const duplicateSchedule = useDuplicateSchedule();
     const [elsewhere, setElsewhere] = useState(null);
     const [oversize, setOversize] = useState(null);
+    const cutBusy = useRef(false);
+    const reportCutBusy = useRef((busy) => {
+        cutBusy.current = busy;
+    }).current;
     // picked or dropped files still being read or checked (ScanDialog)
     const [scanning, setScanning] = useState(null);
     const [layout, setLayout] = useState(() =>
@@ -300,6 +307,69 @@ export default function DriveApp({ mode, onToggleMode }) {
     const [details, setDetails] = useState(false);
     const [preview, setPreview] = useState(null);
     const [dialog, setDialog] = useState(null);
+    const [expanded, setExpanded] = useState(null);
+    const [tasks, setTasks] = useState([]);
+    const dropboxOpened = useRef(0);
+    const dropboxTask = tasks.find((task) => task.key === "dropbox");
+    const canInterruptWithoutScan = !(
+        dialog ||
+        expanded ||
+        preview ||
+        menu ||
+        newMenu ||
+        sortMenu ||
+        filterMenu ||
+        labelPicker ||
+        conflict ||
+        duplicates ||
+        elsewhere ||
+        (duplicateScanOpen && !scanMinimized) ||
+        (extracting && !extractMinimized) ||
+        navOpen
+    );
+    const canInterrupt = canInterruptWithoutScan && !scanning;
+    const canInterruptRef = useRef(canInterrupt);
+    canInterruptRef.current = canInterrupt;
+    const canInterruptWithoutScanRef = useRef(canInterruptWithoutScan);
+    canInterruptWithoutScanRef.current = canInterruptWithoutScan;
+    function openTask(task, expand = true) {
+        setTasks((current) =>
+            current.some((item) => item.key === task.key)
+                ? task.type === "dropbox"
+                    ? current.map((item) =>
+                          item.key === task.key ? task : item,
+                      )
+                    : current
+                : [...current, task],
+        );
+        if (expand) setExpanded(task.key);
+    }
+    function minimizeTask() {
+        setExpanded(null);
+    }
+    function closeTask(key) {
+        setTasks((current) => current.filter((task) => task.key !== key));
+        setExpanded((current) => (current === key ? null : current));
+    }
+    function showDropboxJob(job) {
+        const folder = job?.parentID ? byId.get(job.parentID) : null;
+        const targetFolder =
+            folder?.type === "folder" && !isHidden(byId, folder) ? folder : null;
+        openTask({
+            key: "dropbox",
+            type: "dropbox",
+            update:
+                job?.mode === "update"
+                    ? { id: job.parentID, name: job.name, needsLink: false }
+                    : undefined,
+            target: job ? targetFolder?.id ?? null : dropboxTask?.target ?? null,
+            targetName: job
+                ? targetFolder
+                    ? `“${targetFolder.name}”`
+                    : "Drive của tôi"
+                : dropboxTask?.targetName ?? "Drive của tôi",
+        });
+    }
     const [migrationResume, setMigrationResume] = useState(false);
     const [migrationScan, setMigrationScan] = useState(0);
     useEffect(() => {
@@ -527,7 +597,12 @@ export default function DriveApp({ mode, onToggleMode }) {
             const uploading = Store.getState().progress.activeProgress.some(
                 (p) => p.type === "UPLOADING" || p.type === "QUEUED",
             );
-            if (drive.getSnapshot().dirty || uploading || importsBusy()) {
+            if (
+                drive.getSnapshot().dirty ||
+                uploading ||
+                importsBusy() ||
+                cutBusy.current
+            ) {
                 event.preventDefault();
                 event.returnValue = "";
             }
@@ -687,15 +762,31 @@ export default function DriveApp({ mode, onToggleMode }) {
                     ? root
                     : single;
                 const needsLink = !target.dropbox?.link;
-                if (!needsLink) startUpdate(target.id);
-                setDialog({
-                    type: "dropbox",
-                    update: { id: target.id, name: target.name, needsLink },
-                });
+                if (!needsLink) {
+                    startUpdate(target.id);
+                    minimizeTask();
+                }
+                dropboxOpened.current += 1;
+                openTask(
+                    {
+                        key: "dropbox",
+                        type: "dropbox",
+                        update: { id: target.id, name: target.name, needsLink },
+                    },
+                    needsLink,
+                );
                 break;
             }
             case "extract":
-                if (single && isArchiveFile(single)) setExtracting(single);
+                if (single && isArchiveFile(single)) {
+                    if (extracting && extracting.id !== single.id)
+                        setNotice({
+                            kind: "dialogNotice",
+                            severity: "info",
+                            text: "Đang giải nén tệp khác. Đợi xong hoặc dừng tệp đó trước.",
+                        });
+                    else if (!extracting) setExtracting(single);
+                }
                 break;
             case "repair": {
                 const repairIds = targets
@@ -728,10 +819,20 @@ export default function DriveApp({ mode, onToggleMode }) {
                 ids.forEach(retryUpload);
                 break;
             case "share":
-                if (single) setDialog({ type: "share", id: single.id });
+                if (single)
+                    openTask({
+                        key: `share:${single.id}`,
+                        type: "share",
+                        id: single.id,
+                    });
                 break;
             case "external":
-                if (single) setDialog({ type: "external", item: single });
+                if (single)
+                    openTask({
+                        key: `external:${single.id}`,
+                        type: "external",
+                        item: single,
+                    });
                 break;
             case "rename":
                 if (single) setDialog({ type: "rename", item: single });
@@ -1157,11 +1258,14 @@ export default function DriveApp({ mode, onToggleMode }) {
                     return choice;
                 },
                 // not waited for: the rest of the batch uploads meanwhile
-                onTooBig: (files, limit) =>
+                onTooBig: (files, limit) => {
                     setOversize((now) => ({
                         files: [...(now?.files ?? []), ...files],
                         limit,
-                    })),
+                    }));
+                    const expand = canInterruptWithoutScanRef.current;
+                    openTask({ key: "oversize", type: "oversize" }, expand);
+                },
                 onElsewhere: async (found) => {
                     if (run.link) return run.link;
                     const link = await new Promise((resolve) =>
@@ -1547,7 +1651,15 @@ export default function DriveApp({ mode, onToggleMode }) {
 
     useEffect(() => {
         const onKey = (event) => {
-            if (dialog || preview || menu) return;
+            if (
+                dialog ||
+                expanded ||
+                preview ||
+                menu ||
+                (extracting && !extractMinimized) ||
+                (duplicateScanOpen && !scanMinimized)
+            )
+                return;
             const tag = event.target.tagName;
             if (tag === "INPUT" || tag === "TEXTAREA") return;
             if (
@@ -1619,7 +1731,8 @@ export default function DriveApp({ mode, onToggleMode }) {
         } else if (action === "unlink") setDialog({ type: "unlink" });
         else if (action === "recovery") setDialog({ type: "recovery" });
         else if (action === "ingest") setDialog({ type: "ingest" });
-        else if (action === "backup") setDialog({ type: "backup" });
+        else if (action === "backup")
+            openTask({ key: "backup", type: "backup" });
     }
 
     // a new folder or search starts again from the first page (ItemViews)
@@ -1669,14 +1782,17 @@ export default function DriveApp({ mode, onToggleMode }) {
                       ? byId.get(item.parent)?.name ?? "—"
                       : "Drive của tôi";
 
-    const openDropbox = () =>
-        setDialog({
+    const openDropbox = () => {
+        dropboxOpened.current += 1;
+        openTask({
+            key: "dropbox",
             type: "dropbox",
             target: uploadTarget,
             targetName: currentFolder
                 ? `“${currentFolder.name}”`
                 : "Drive của tôi",
         });
+    };
 
     const sidebar = (
         <Sidebar
@@ -1686,6 +1802,7 @@ export default function DriveApp({ mode, onToggleMode }) {
             onImportDropbox={openDropbox}
             onFindDuplicates={() => {
                 setNavOpen(false);
+                setScanMinimized(false);
                 setDuplicateScanOpen(true);
             }}
             onNavigate={() => setNavOpen(false)}
@@ -1725,6 +1842,7 @@ export default function DriveApp({ mode, onToggleMode }) {
                 bgcolor: "background.default",
             }}
         >
+            <MiniTaskStack />
             <TopBar
                 onMenu={() => setNavOpen(true)}
                 mode={mode}
@@ -2637,10 +2755,20 @@ export default function DriveApp({ mode, onToggleMode }) {
                 open={dialog?.type === "ingest"}
                 onClose={() => setDialog(null)}
             />
-            <BackupDialog
-                open={dialog?.type === "backup"}
-                onClose={() => setDialog(null)}
-            />
+            {tasks
+                .filter((task) => task.type === "backup")
+                .map((task) => (
+                    <BackupDialog
+                        key={task.key}
+                        open={expanded === task.key}
+                        onExpand={() => setExpanded(task.key)}
+                        onMinimize={minimizeTask}
+                        onClose={() => closeTask(task.key)}
+                        onAttention={() => {
+                            if (canInterrupt) setExpanded(task.key);
+                        }}
+                    />
+                ))}
             <RecoveryDialog
                 open={dialog?.type === "recovery"}
                 onPasswordRequired={() =>
@@ -2665,24 +2793,40 @@ export default function DriveApp({ mode, onToggleMode }) {
                     });
                 }}
             />
-            <ShareDialog
-                open={dialog?.type === "share"}
-                id={dialog?.id}
-                onClose={() => setDialog(null)}
-                onNotice={(text) =>
-                    setNotice({
-                        kind: "dialogNotice",
-                        severity: "success",
-                        text,
-                    })
-                }
-            />
+            {tasks
+                .filter((task) => task.type === "share")
+                .map((task) => (
+                    <ShareDialog
+                        key={task.key}
+                        open={expanded === task.key}
+                        id={task.id}
+                        onExpand={() => setExpanded(task.key)}
+                        onMinimize={minimizeTask}
+                        onClose={() => closeTask(task.key)}
+                        onAttention={() => {
+                            if (canInterrupt) setExpanded(task.key);
+                        }}
+                        onNotice={(text) =>
+                            setNotice({
+                                kind: "dialogNotice",
+                                severity: "success",
+                                text,
+                            })
+                        }
+                    />
+                ))}
             <DropboxDialog
-                open={dialog?.type === "dropbox"}
-                target={dialog?.target ?? null}
-                targetName={dialog?.targetName}
-                update={dialog?.update}
-                onClose={() => setDialog(null)}
+                open={expanded === "dropbox"}
+                target={dropboxTask?.target ?? null}
+                targetName={dropboxTask?.targetName}
+                update={dropboxTask?.update}
+                opened={dropboxOpened.current}
+                onMinimize={minimizeTask}
+                onClose={() => closeTask("dropbox")}
+                onExpand={showDropboxJob}
+                onAttention={(job) => {
+                    if (canInterrupt) showDropboxJob(job);
+                }}
             />
             <UploadModeDialog
                 open={dialog?.type === "uploadMode"}
@@ -2705,7 +2849,15 @@ export default function DriveApp({ mode, onToggleMode }) {
             {extracting && (
                 <ExtractDialog
                     item={extracting}
-                    onClose={() => setExtracting(null)}
+                    minimized={extractMinimized}
+                    onMinimizedChange={setExtractMinimized}
+                    onAttention={() => {
+                        if (canInterruptRef.current) setExtractMinimized(false);
+                    }}
+                    onClose={() => {
+                        setExtracting(null);
+                        setExtractMinimized(false);
+                    }}
                     onDone={(name) =>
                         setNotice({
                             kind: "extractDone",
@@ -2717,6 +2869,8 @@ export default function DriveApp({ mode, onToggleMode }) {
             )}
             {duplicateScanOpen && (
                 <DuplicateScanDialog
+                    minimized={scanMinimized}
+                    onMinimizedChange={setScanMinimized}
                     username={accountName()}
                     onTrashDuplicates={(ids, text) => {
                         drive.trash(ids);
@@ -2737,9 +2891,13 @@ export default function DriveApp({ mode, onToggleMode }) {
                     scheduleControls={duplicateSchedule}
                     folderId={folderId}
                     folderName={currentFolder?.name ?? "Drive của tôi"}
-                    onClose={() => setDuplicateScanOpen(false)}
+                    onClose={() => {
+                        setDuplicateScanOpen(false);
+                        setScanMinimized(false);
+                    }}
                     onOpen={(record) => {
                         setDuplicateScanOpen(false);
+                        setScanMinimized(false);
                         const path = record.parent
                             ? `/folder/${record.parent}`
                             : "/";
@@ -2769,17 +2927,41 @@ export default function DriveApp({ mode, onToggleMode }) {
                 }}
             />
 
-            <ExternalPlayerDialog
-                item={dialog?.type === "external" ? dialog.item : null}
-                onClose={() => setDialog(null)}
-            />
+            {tasks
+                .filter((task) => task.type === "external")
+                .map((task) => (
+                    <ExternalPlayerDialog
+                        key={task.key}
+                        item={task.item}
+                        open={expanded === task.key}
+                        onExpand={() => setExpanded(task.key)}
+                        onMinimize={minimizeTask}
+                        onClose={() => closeTask(task.key)}
+                        onAttention={() => {
+                            if (canInterrupt) setExpanded(task.key);
+                        }}
+                    />
+                ))}
 
-            <OversizeDialog
-                files={oversize?.files}
-                limit={oversize?.limit}
-                onSend={sendPieces}
-                onClose={() => setOversize(null)}
-            />
+            {oversize && tasks.some((task) => task.key === "oversize") && (
+                <OversizeDialog
+                    files={oversize.files}
+                    limit={oversize.limit}
+                    open={expanded === "oversize"}
+                    onExpand={() => setExpanded("oversize")}
+                    onMinimize={minimizeTask}
+                    onAttention={() => {
+                        if (canInterrupt) setExpanded("oversize");
+                    }}
+                    onBusy={reportCutBusy}
+                    canSend={() => !activeRun.current}
+                    onSend={sendPieces}
+                    onClose={() => {
+                        setOversize(null);
+                        closeTask("oversize");
+                    }}
+                />
+            )}
 
             <UploadElsewhereDialog
                 found={elsewhere?.found}

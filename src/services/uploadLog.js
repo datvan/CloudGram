@@ -22,7 +22,7 @@ import { swallow } from "./diag";
 import { v4 as uuid4 } from "uuid";
 
 import { decryptJson, encryptJson } from "./crypto";
-import { LOG_OWNER } from "../config/security";
+import { LOG_OWNER, UPLOAD_OWNER } from "../config/security";
 
 const DB = "CloudGramUploads";
 const ENTRIES = "entries";
@@ -43,6 +43,10 @@ let key = null;
 let scope = null;
 let scopeController = null;
 export const uploadScope = () => scope;
+export function checkUploadScope(captured) {
+    if (UPLOAD_OWNER && (!captured || captured !== scope))
+        throw new Error("Tài khoản đã thay đổi.");
+}
 export const uploadScopeSignal = (captured) =>
     captured && captured === scope
         ? scopeController.signal

@@ -7,7 +7,6 @@ import {
     Checkbox,
     FormControlLabel,
     MenuItem,
-    Paper,
     TextField,
     DialogActions,
     DialogContent,
@@ -28,6 +27,7 @@ import {
 } from "../../services/duplicateClean";
 import { readDeletePref, writeDeletePref } from "../../utils/deletePrefs";
 import { pathTo } from "../../utils/tree";
+import MiniTask from "./MiniTask";
 
 const runManualScan = (options) =>
     navigator.locks.request(
@@ -50,6 +50,8 @@ export default function DuplicateScanDialog({
     onTrashDuplicates,
     onClose,
     onOpen,
+    minimized,
+    onMinimizedChange,
     run = runManualScan,
 }) {
     useDrive();
@@ -62,7 +64,6 @@ export default function DuplicateScanDialog({
     const activeRun = useRef(null);
     const [scope, setScope] = useState("folder");
     const [recursive, setRecursive] = useState(false);
-    const [minimized, setMinimized] = useState(false);
     const [auto, setAuto] = useState(() =>
         readDeletePref(username, "duplicate-auto", false),
     );
@@ -232,24 +233,10 @@ export default function DuplicateScanDialog({
     };
     if (minimized) {
         return (
-            <Paper
-                elevation={8}
-                sx={{
-                    position: "fixed",
-                    left: 16,
-                    bottom: 168,
-                    width: 320,
-                    maxWidth: {
-                        xs: "calc(100vw - 104px)",
-                        sm: "calc(100vw - 32px)",
-                    },
-                    p: 2,
-                    zIndex: (theme) => theme.zIndex.snackbar,
-                }}
-            >
-                <Typography variant="subtitle2">Quét file trùng</Typography>
-                <Typography variant="body2" sx={{ my: 0.5 }}>
-                    {cleanError
+            <MiniTask
+                title="Quét file trùng"
+                text={
+                    cleanError
                         ? `Không thể chuyển vào thùng rác: ${cleanError}`
                         : summary
                         ? summary.text
@@ -267,46 +254,39 @@ export default function DuplicateScanDialog({
                         ? "Đã dừng quét."
                         : result
                         ? "Quét đã dừng do lỗi."
-                        : "Chưa bắt đầu quét."}
-                </Typography>
+                        : "Chưa bắt đầu quét."
+                }
+                progress={
+                    running
+                        ? progress?.total
+                            ? (progress.scanned / progress.total) * 100
+                            : null
+                        : undefined
+                }
+                onExpand={() => onMinimizedChange(false)}
+            >
                 {running && (
-                    <LinearProgress
-                        variant={
-                            progress?.total ? "determinate" : "indeterminate"
-                        }
-                        value={
-                            progress?.total
-                                ? (progress.scanned / progress.total) * 100
-                                : 0
-                        }
-                    />
-                )}
-                <Stack direction="row" spacing={1} sx={{ mt: 1.5 }}>
                     <Button
                         size="small"
-                        variant="outlined"
-                        onClick={() => setMinimized(false)}
+                        color="error"
+                        onClick={() => controller.current?.abort()}
                     >
-                        Mở rộng
+                        Dừng quét
                     </Button>
-                    {running && (
-                        <Button
-                            size="small"
-                            color="error"
-                            onClick={() => controller.current?.abort()}
-                        >
-                            Dừng quét
-                        </Button>
-                    )}
-                    <Button size="small" onClick={close}>
-                        Đóng
-                    </Button>
-                </Stack>
-            </Paper>
+                )}
+                <Button size="small" onClick={close}>
+                    Đóng
+                </Button>
+            </MiniTask>
         );
     }
     return (
-        <Dialog open onClose={close} fullWidth maxWidth="sm">
+        <Dialog
+            open
+            onClose={running ? () => onMinimizedChange(true) : close}
+            fullWidth
+            maxWidth="sm"
+        >
             <DialogTitle>Tìm file trùng trong thư viện</DialogTitle>
             <DialogContent>
                 <Stack spacing={2}>
@@ -529,7 +509,10 @@ export default function DuplicateScanDialog({
                             Dọn file trùng
                         </Button>
                     )}
-                <Button variant="outlined" onClick={() => setMinimized(true)}>
+                <Button
+                    variant="outlined"
+                    onClick={() => onMinimizedChange(true)}
+                >
                     Thu nhỏ
                 </Button>
                 {running ? (
@@ -625,5 +608,7 @@ DuplicateScanDialog.propTypes = {
     folderName: PropTypes.string,
     onClose: PropTypes.func.isRequired,
     onOpen: PropTypes.func.isRequired,
+    minimized: PropTypes.bool,
+    onMinimizedChange: PropTypes.func.isRequired,
     run: PropTypes.func,
 };
