@@ -80,6 +80,13 @@ export default function ShareDialog({
     useEffect(() => {
         if (error) attention.current();
     }, [error]);
+    useEffect(() => {
+        if (!open && !work && !error && !finished) {
+            setPreset("7");
+            setCustomDays("14");
+            setReplacing(false);
+        }
+    }, [open, work, error, finished]);
 
     if (!record) return null;
 

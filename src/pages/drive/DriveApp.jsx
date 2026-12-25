@@ -279,6 +279,11 @@ export default function DriveApp({ mode, onToggleMode }) {
     const duplicateSchedule = useDuplicateSchedule();
     const [elsewhere, setElsewhere] = useState(null);
     const [oversize, setOversize] = useState(null);
+    const oversizePresent = useRef(false);
+    const cutBusy = useRef(false);
+    const reportCutBusy = useRef((busy) => {
+        cutBusy.current = busy;
+    }).current;
     // picked or dropped files still being read or checked (ScanDialog)
     const [scanning, setScanning] = useState(null);
     const [layout, setLayout] = useState(() =>
@@ -317,12 +322,13 @@ export default function DriveApp({ mode, onToggleMode }) {
         conflict ||
         duplicates ||
         elsewhere ||
-        oversize ||
         scanning ||
         duplicateScanOpen ||
         extracting ||
         navOpen
     );
+    const canInterruptRef = useRef(canInterrupt);
+    canInterruptRef.current = canInterrupt;
     function openTask(task, expand = true) {
         setTasks((current) =>
             current.some((item) => item.key === task.key)
@@ -577,7 +583,12 @@ export default function DriveApp({ mode, onToggleMode }) {
             const uploading = Store.getState().progress.activeProgress.some(
                 (p) => p.type === "UPLOADING" || p.type === "QUEUED",
             );
-            if (drive.getSnapshot().dirty || uploading || importsBusy()) {
+            if (
+                drive.getSnapshot().dirty ||
+                uploading ||
+                importsBusy() ||
+                cutBusy.current
+            ) {
                 event.preventDefault();
                 event.returnValue = "";
             }
@@ -802,7 +813,12 @@ export default function DriveApp({ mode, onToggleMode }) {
                     });
                 break;
             case "external":
-                if (single) setDialog({ type: "external", item: single });
+                if (single)
+                    openTask({
+                        key: `external:${single.id}`,
+                        type: "external",
+                        item: single,
+                    });
                 break;
             case "rename":
                 if (single) setDialog({ type: "rename", item: single });
@@ -1228,11 +1244,16 @@ export default function DriveApp({ mode, onToggleMode }) {
                     return choice;
                 },
                 // not waited for: the rest of the batch uploads meanwhile
-                onTooBig: (files, limit) =>
+                onTooBig: (files, limit) => {
                     setOversize((now) => ({
                         files: [...(now?.files ?? []), ...files],
                         limit,
-                    })),
+                    }));
+                    const expand =
+                        !oversizePresent.current || canInterruptRef.current;
+                    oversizePresent.current = true;
+                    openTask({ key: "oversize", type: "oversize" }, expand);
+                },
                 onElsewhere: async (found) => {
                     if (run.link) return run.link;
                     const link = await new Promise((resolve) =>
@@ -2871,17 +2892,42 @@ export default function DriveApp({ mode, onToggleMode }) {
                 }}
             />
 
-            <ExternalPlayerDialog
-                item={dialog?.type === "external" ? dialog.item : null}
-                onClose={() => setDialog(null)}
-            />
+            {tasks
+                .filter((task) => task.type === "external")
+                .map((task) => (
+                    <ExternalPlayerDialog
+                        key={task.key}
+                        item={task.item}
+                        open={expanded === task.key}
+                        onExpand={() => setExpanded(task.key)}
+                        onMinimize={minimizeTask}
+                        onClose={() => closeTask(task.key)}
+                        onAttention={() => {
+                            if (canInterrupt) setExpanded(task.key);
+                        }}
+                    />
+                ))}
 
-            <OversizeDialog
-                files={oversize?.files}
-                limit={oversize?.limit}
-                onSend={sendPieces}
-                onClose={() => setOversize(null)}
-            />
+            {oversize && tasks.some((task) => task.key === "oversize") && (
+                <OversizeDialog
+                    files={oversize.files}
+                    limit={oversize.limit}
+                    open={expanded === "oversize"}
+                    onExpand={() => setExpanded("oversize")}
+                    onMinimize={minimizeTask}
+                    onAttention={() => {
+                        if (canInterrupt) setExpanded("oversize");
+                    }}
+                    onBusy={reportCutBusy}
+                    canSend={() => !activeRun.current}
+                    onSend={sendPieces}
+                    onClose={() => {
+                        oversizePresent.current = false;
+                        setOversize(null);
+                        closeTask("oversize");
+                    }}
+                />
+            )}
 
             <UploadElsewhereDialog
                 found={elsewhere?.found}

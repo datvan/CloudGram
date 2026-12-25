@@ -17,12 +17,13 @@ export function MiniTaskStack() {
             id={containerId}
             sx={{
                 position: "fixed",
-                left: 16,
-                bottom: 88,
-                width: 320,
+                left: 0,
+                bottom: 72,
+                width: 352,
+                p: 2,
                 maxWidth: {
-                    xs: "calc(100vw - 104px)",
-                    sm: "calc(100vw - 32px)",
+                    xs: "calc(100vw - 72px)",
+                    sm: "100vw",
                 },
                 display: "flex",
                 flexDirection: "column-reverse",
@@ -50,7 +51,13 @@ export default function MiniTask({
                 elevation={8}
                 role="region"
                 aria-label={title}
-                sx={{ p: 2, flexShrink: 0, pointerEvents: "auto" }}
+                sx={{
+                    p: 2,
+                    flexShrink: 0,
+                    pointerEvents: "auto",
+                    border: 1,
+                    borderColor: "divider",
+                }}
             >
                 <Typography variant="subtitle2" noWrap>
                     {title}

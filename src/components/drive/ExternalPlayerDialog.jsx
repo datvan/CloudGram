@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import PropTypes from "prop-types";
 
 import {
@@ -12,6 +12,7 @@ import {
 } from "@mui/material";
 
 import { startRelay } from "../../services/externalPlayer";
+import MiniTask from "./MiniTask";
 
 /** A playlist file opens in whatever player the user has set for .m3u */
 function downloadPlaylist(name, url) {
@@ -30,12 +31,24 @@ function downloadPlaylist(name, url) {
  * short cache and gives an address; nothing is installed here. Closing the
  * dialog leaves the video playing; "Dừng" ends it and clears the cache.
  */
-export default function ExternalPlayerDialog({ item, onClose }) {
+export default function ExternalPlayerDialog({
+    item,
+    open,
+    onExpand,
+    onMinimize,
+    onClose,
+    onAttention,
+}) {
     // { url, stop } once ready
     const [session, setSession] = useState(null);
     const [error, setError] = useState("");
     const [copied, setCopied] = useState(false);
+    const [copyError, setCopyError] = useState("");
     const [status, setStatus] = useState(null);
+    const stopping = useRef(false);
+    const pending = useRef(null);
+    const attention = useRef(onAttention);
+    attention.current = onAttention;
 
     useEffect(() => {
         if (!item) return undefined;
@@ -43,9 +56,18 @@ export default function ExternalPlayerDialog({ item, onClose }) {
         setSession(null);
         setError("");
         setCopied(false);
-        startRelay(item).then(
-            (made) => live && setSession(made),
-            (err) => live && setError(err.message),
+        pending.current = startRelay(item);
+        pending.current.then(
+            (made) => {
+                if (!live && !stopping.current) made.stop();
+                else if (!stopping.current) setSession(made);
+            },
+            (err) => {
+                if (live && !stopping.current) {
+                    setError(err.message);
+                    attention.current();
+                }
+            },
         );
         return () => {
             live = false;
@@ -65,13 +87,24 @@ export default function ExternalPlayerDialog({ item, onClose }) {
             await navigator.clipboard.writeText(session.url);
             setCopied(true);
         } catch {
-            setError("Không sao chép được, hãy chọn địa chỉ và sao chép tay.");
+            setCopyError(
+                "Không sao chép được, hãy chọn địa chỉ và sao chép tay.",
+            );
         }
     };
     const stop = async () => {
-        await session.stop();
+        if (stopping.current) return;
+        stopping.current = true;
+        try {
+            const made = session ?? (await pending.current);
+            if (made) await made.stop();
+        } catch {
+            // Preparation failed before a session was created.
+        }
         onClose();
     };
+    const ended = Boolean(status?.stopped);
+    const busy = !error && !ended;
 
     const text = { variant: "body2", color: "text.secondary" };
     let body;
@@ -81,6 +114,7 @@ export default function ExternalPlayerDialog({ item, onClose }) {
                 {error}
             </Typography>
         );
+    else if (ended) body = <Typography {...text}>Đã dừng phát.</Typography>;
     else if (!session)
         body = <Typography {...text}>Đang chuẩn bị...</Typography>;
     else
@@ -110,6 +144,9 @@ export default function ExternalPlayerDialog({ item, onClose }) {
                 <Button size="small" onClick={copy}>
                     {copied ? "Đã sao chép" : "Sao chép địa chỉ"}
                 </Button>
+                {copyError && (
+                    <Typography color="error">{copyError}</Typography>
+                )}
                 {status && (
                     <Typography {...text}>
                         Đã gửi {status.sent} đoạn (2 MB), {status.alive} luồng
@@ -135,29 +172,67 @@ export default function ExternalPlayerDialog({ item, onClose }) {
         );
 
     return (
-        <Dialog open={Boolean(item)} onClose={onClose} maxWidth="xs" fullWidth>
-            <DialogTitle>Mở bằng trình phát ngoài</DialogTitle>
-            <DialogContent>
-                {item && (
-                    <Typography
-                        variant="body2"
-                        noWrap
-                        sx={{ mb: 1, fontWeight: 500 }}
-                    >
-                        {item.name}
-                    </Typography>
-                )}
-                {body}
-            </DialogContent>
-            <DialogActions>
-                {session && <Button onClick={stop}>Dừng</Button>}
-                <Button onClick={onClose}>Đóng</Button>
-            </DialogActions>
-        </Dialog>
+        <>
+            {!open && (
+                <MiniTask
+                    title="Trình phát ngoài"
+                    text={
+                        error ||
+                        (ended
+                            ? "Đã dừng phát."
+                            : `${item.name} ${
+                                  !session
+                                      ? "đang chuẩn bị…"
+                                      : status?.online === false
+                                      ? "mất kết nối Telegram"
+                                      : "đang phát"
+                              }`)
+                    }
+                    error={Boolean(error)}
+                    onExpand={onExpand}
+                >
+                    <Button onClick={busy ? stop : onClose}>
+                        {busy ? "Dừng" : "Đóng"}
+                    </Button>
+                </MiniTask>
+            )}
+            <Dialog
+                open={open}
+                onClose={busy ? onMinimize : onClose}
+                maxWidth="xs"
+                fullWidth
+            >
+                <DialogTitle>Mở bằng trình phát ngoài</DialogTitle>
+                <DialogContent>
+                    {item && (
+                        <Typography
+                            variant="body2"
+                            noWrap
+                            sx={{ mb: 1, fontWeight: 500 }}
+                        >
+                            {item.name}
+                        </Typography>
+                    )}
+                    {body}
+                </DialogContent>
+                <DialogActions>
+                    {busy && <Button onClick={stop}>Dừng</Button>}
+                    {busy ? (
+                        <Button onClick={onMinimize}>Thu nhỏ</Button>
+                    ) : (
+                        <Button onClick={onClose}>Đóng</Button>
+                    )}
+                </DialogActions>
+            </Dialog>
+        </>
     );
 }
 
 ExternalPlayerDialog.propTypes = {
     item: PropTypes.object,
+    open: PropTypes.bool,
+    onExpand: PropTypes.func.isRequired,
+    onMinimize: PropTypes.func.isRequired,
+    onAttention: PropTypes.func.isRequired,
     onClose: PropTypes.func.isRequired,
 };

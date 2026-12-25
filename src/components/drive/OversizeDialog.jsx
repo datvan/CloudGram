@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import PropTypes from "prop-types";
 
 import {
@@ -16,6 +16,7 @@ import { runCommand } from "../../services/archive/extractMessages";
 import { splitWithHelper } from "../../services/splitHelper";
 import { useHelperStatus } from "../../hooks/useHelperStatus";
 import HelperStatus from "./HelperStatus";
+import MiniTask from "./MiniTask";
 import { formatSize } from "../../utils/format";
 import {
     FREE_MAX,
@@ -41,7 +42,7 @@ const STAGE = {
  * Cuts one video with the local helper and queues the pieces. The helper is
  * looked for when this opens; every other state says what to do next.
  */
-function AutoCut({ item, limit, onSend }) {
+function AutoCut({ item, limit, canSend, onSend, onReport }) {
     const { state, details, refresh } = useHelperStatus({
         need: "video",
         enabled: true,
@@ -51,10 +52,25 @@ function AutoCut({ item, limit, onSend }) {
     const [sent, setSent] = useState(0);
     const [lost, setLost] = useState(false);
     const [probeDone, setProbeDone] = useState(false);
+    const wait = useRef({ live: true, timer: null, resolve: null });
+
+    useEffect(() => {
+        const current = wait.current;
+        current.live = true;
+        return () => {
+            current.live = false;
+            clearTimeout(current.timer);
+            current.resolve?.();
+        };
+    }, []);
 
     useEffect(() => {
         if (lost && probeDone && state === "ready") setLost(false);
     }, [state, lost, probeDone]);
+
+    useEffect(() => {
+        onReport(item, { busy, error, sent });
+    }, [item, busy, error, sent, onReport]);
 
     const cut = async () => {
         setError("");
@@ -70,9 +86,20 @@ function AutoCut({ item, limit, onSend }) {
                             : STAGE[stage],
                     ),
             );
-            if (onSend(item, files)) setSent(files.length);
-            else setError("Đang có lượt tải lên khác, đợi xong rồi bấm lại.");
+            while (wait.current.live) {
+                if (canSend() && onSend(item, files)) {
+                    setSent(files.length);
+                    break;
+                }
+                setBusy("Đã cắt xong, đang chờ lượt tải lên khác…");
+                await new Promise((resolve) => {
+                    wait.current.resolve = resolve;
+                    wait.current.timer = setTimeout(resolve, 1000);
+                });
+                wait.current.resolve = null;
+            }
         } catch (err) {
+            if (!wait.current.live) return;
             if (err instanceof TypeError) {
                 setProbeDone(false);
                 setLost(true);
@@ -83,7 +110,7 @@ function AutoCut({ item, limit, onSend }) {
             }
             setError(err.message);
         }
-        setBusy("");
+        if (wait.current.live) setBusy("");
     };
 
     const text = { variant: "body2", color: "text.secondary" };
@@ -152,7 +179,7 @@ function AutoCut({ item, limit, onSend }) {
     );
 }
 
-function Row({ item, limit, onSend }) {
+function Row({ item, limit, canSend, onSend, onReport }) {
     const video = isVideoName(item.name);
     // undefined while the length is being read, null when it cannot be
     const [duration, setDuration] = useState(video ? undefined : null);
@@ -205,7 +232,13 @@ function Row({ item, limit, onSend }) {
                 {item.name} ({formatSize(item.size)})
             </Typography>
             {video && LOCAL_HELPER && (
-                <AutoCut item={item} limit={limit} onSend={onSend} />
+                <AutoCut
+                    item={item}
+                    limit={limit}
+                    canSend={canSend}
+                    onSend={onSend}
+                    onReport={onReport}
+                />
             )}
             <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
                 {video && LOCAL_HELPER ? "Hoặc tự làm: " : ""}
@@ -257,46 +290,124 @@ function Row({ item, limit, onSend }) {
  * Files bigger than Telegram takes in one piece: they are not uploaded, and
  * this says how to cut them. See uploadEntries (driveActions.js).
  */
-export default function OversizeDialog({ files, limit, onClose, onSend }) {
+export default function OversizeDialog({
+    files,
+    limit,
+    open,
+    onExpand,
+    onMinimize,
+    onClose,
+    onAttention,
+    onBusy,
+    canSend,
+    onSend,
+}) {
     const list = files ?? [];
+    const [reports, setReports] = useState(new Map());
+    const sendRef = useRef(onSend);
+    sendRef.current = onSend;
+    const attentionRef = useRef(onAttention);
+    attentionRef.current = onAttention;
+    const report = useRef((item, state) => {
+        setReports((current) => {
+            const next = new Map(current);
+            next.set(item, state);
+            return next;
+        });
+    }).current;
+    const busyItems = [...reports].filter(([, state]) => state.busy);
+    const busy = busyItems.length > 0;
+    const failed = [...reports.values()].find((state) => state.error);
+    const done = [...reports.values()].reduce(
+        (sum, state) => sum + state.sent,
+        0,
+    );
+    const stage = busyItems[0]?.[1].busy;
+    const previousError = useRef("");
+    useEffect(() => {
+        onBusy(busy);
+    }, [busy, onBusy]);
+    useEffect(() => {
+        if (failed?.error && previousError.current !== failed.error)
+            attentionRef.current();
+        previousError.current = failed?.error ?? "";
+    }, [failed?.error]);
     return (
-        <Dialog
-            open={list.length > 0}
-            onClose={onClose}
-            maxWidth="sm"
-            fullWidth
-        >
-            <DialogTitle>
-                {list.length === 1
-                    ? "Tệp này quá lớn để tải lên Telegram"
-                    : `${list.length} tệp quá lớn để tải lên Telegram`}
-            </DialogTitle>
-            <DialogContent>
-                <Typography variant="body2" sx={{ mb: 2 }}>
-                    Giới hạn của tài khoản này là {formatSize(limit ?? 0)} mỗi
-                    tệp
-                    {limit === FREE_MAX ? " (chưa có Telegram Premium)" : ""}.
-                    Các tệp dưới đây chưa được tải lên; những tệp còn lại vẫn
-                    tải bình thường.
-                </Typography>
-                {list.slice(0, SHOWN).map((item, i) => (
-                    <Row
-                        key={`${i}:${item.name}`}
-                        item={item}
-                        limit={limit}
-                        onSend={onSend}
-                    />
-                ))}
-                {list.length > SHOWN && (
-                    <Typography variant="body2">
-                        và {list.length - SHOWN} tệp khác, làm tương tự.
+        <>
+            {!open && (
+                <MiniTask
+                    title={
+                        busyItems.length === 1
+                            ? `Cắt video “${busyItems[0][0].name}”`
+                            : busy
+                            ? `Cắt ${busyItems.length} video`
+                            : done
+                            ? list.length === 1
+                                ? `Cắt video “${list[0].name}”`
+                                : `Cắt ${list.length} video`
+                            : "Tệp quá lớn"
+                    }
+                    text={
+                        failed?.error ||
+                        stage ||
+                        (done
+                            ? `Đã cắt thành ${done} phần và đưa vào hàng chờ tải lên.`
+                            : `${list.length} tệp chưa tải lên được.`)
+                    }
+                    progress={busy ? null : undefined}
+                    error={Boolean(failed)}
+                    onExpand={onExpand}
+                >
+                    {!busy && <Button onClick={onClose}>Đóng</Button>}
+                </MiniTask>
+            )}
+            <Dialog
+                open={open}
+                keepMounted
+                onClose={busy ? onMinimize : onClose}
+                maxWidth="sm"
+                fullWidth
+            >
+                <DialogTitle>
+                    {list.length === 1
+                        ? "Tệp này quá lớn để tải lên Telegram"
+                        : `${list.length} tệp quá lớn để tải lên Telegram`}
+                </DialogTitle>
+                <DialogContent>
+                    <Typography variant="body2" sx={{ mb: 2 }}>
+                        Giới hạn của tài khoản này là {formatSize(limit ?? 0)}{" "}
+                        mỗi tệp
+                        {limit === FREE_MAX
+                            ? " (chưa có Telegram Premium)"
+                            : ""}
+                        . Các tệp dưới đây chưa được tải lên; những tệp còn lại
+                        vẫn tải bình thường.
                     </Typography>
-                )}
-            </DialogContent>
-            <DialogActions>
-                <Button onClick={onClose}>Đóng</Button>
-            </DialogActions>
-        </Dialog>
+                    {list.slice(0, SHOWN).map((item, i) => (
+                        <Row
+                            key={`${i}:${item.name}`}
+                            item={item}
+                            limit={limit}
+                            canSend={canSend}
+                            onSend={(...args) => sendRef.current(...args)}
+                            onReport={report}
+                        />
+                    ))}
+                    {list.length > SHOWN && (
+                        <Typography variant="body2">
+                            và {list.length - SHOWN} tệp khác, làm tương tự.
+                        </Typography>
+                    )}
+                </DialogContent>
+                <DialogActions>
+                    {busy ? (
+                        <Button onClick={onMinimize}>Thu nhỏ</Button>
+                    ) : (
+                        <Button onClick={onClose}>Đóng</Button>
+                    )}
+                </DialogActions>
+            </Dialog>
+        </>
     );
 }
 
@@ -308,13 +419,17 @@ Row.propTypes = {
         parts: PropTypes.number,
     }),
     limit: PropTypes.number,
+    canSend: PropTypes.func.isRequired,
     onSend: PropTypes.func,
+    onReport: PropTypes.func,
 };
 
 AutoCut.propTypes = {
     item: PropTypes.object,
     limit: PropTypes.number,
+    canSend: PropTypes.func.isRequired,
     onSend: PropTypes.func,
+    onReport: PropTypes.func,
 };
 
 OversizeDialog.propTypes = {
@@ -322,4 +437,10 @@ OversizeDialog.propTypes = {
     limit: PropTypes.number,
     onClose: PropTypes.func,
     onSend: PropTypes.func,
+    open: PropTypes.bool,
+    onExpand: PropTypes.func,
+    onMinimize: PropTypes.func,
+    onAttention: PropTypes.func,
+    onBusy: PropTypes.func,
+    canSend: PropTypes.func.isRequired,
 };

@@ -41,7 +41,7 @@ test("Telegram entries require admin", async () => {
         dialogs.indexOf("export function BackupDialog"),
         dialogs.indexOf("BackupDialog.propTypes"),
     );
-    assert.match(backup, /if \(!admin \|\| !open\) return/);
+    assert.match(backup, /if \(admin\) load\(\)/);
     assert.match(
         backup,
         /if \(!admin\) return null;[\s\S]*?restoreBackup[\s\S]*?importFromTelegram/,

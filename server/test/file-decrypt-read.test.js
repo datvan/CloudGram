@@ -270,7 +270,10 @@ test("share re-encrypts plaintext with share key", async () => {
         putShareChunk: async (_id, _index, bytes) => {
             uploaded = bytes;
         },
-        getRecord: () => ({}),
+        getRecord: () => ({ file_id: 1 }),
+        UPLOAD_OWNER: true,
+        uploadScope: () => ({}),
+        checkUploadScope: () => {},
         update() {},
         flush: async () => {},
     };
