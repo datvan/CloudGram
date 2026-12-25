@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import PropTypes from "prop-types";
 
 import {
@@ -26,6 +26,7 @@ import {
     clearFinished,
     isDropboxLink,
     startImport,
+    startUpdate,
     useImports,
 } from "../../services/dropboxImport";
 import { formatSize } from "../../utils/format";
@@ -53,6 +54,12 @@ function JobRow({ job }) {
         cancelled: "Đã dừng",
     }[job.status];
     const skipped = job.skipped.length;
+    const updating = job.mode === "update";
+    const planned = job.found > 0 || job.kept > 0 || job.changed?.length > 0;
+    const updateStatus =
+        job.status === "done" && job.found === 0
+            ? `Không có tệp mới · bỏ qua ${job.kept} tệp cũ`
+            : `${job.found} tệp mới · bỏ qua ${job.kept} tệp cũ`;
     return (
         <Box sx={{ py: 1 }}>
             <Stack direction="row" alignItems="center" spacing={1}>
@@ -86,10 +93,31 @@ function JobRow({ job }) {
                 color={job.status === "error" ? "error" : "text.secondary"}
                 component="div"
             >
-                {status}
+                {updating
+                    ? job.status === "error" || job.status === "cancelled"
+                        ? status
+                        : !planned && job.status !== "done"
+                        ? "Đang so sánh với Dropbox…"
+                        : `${updateStatus}${
+                              job.status === "working" ? ` · ${status}` : ""
+                          }`
+                    : status}
                 {job.files > 0 && ` · ${job.files} tệp đã vào hàng đợi tải lên`}
-                {skipped > 0 && ` · bỏ qua ${skipped} tệp`}
+                {!updating && skipped > 0 && ` · bỏ qua ${skipped} tệp`}
             </Typography>
+            {updating && job.changed?.length > 0 && (
+                <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    component="div"
+                    sx={{ wordBreak: "break-all" }}
+                >
+                    {job.changed.length} tệp đã thay đổi trên Dropbox, giữ bản
+                    cũ: {job.changed.slice(0, 5).join(", ")}
+                    {job.changed.length > 5 &&
+                        `, và ${job.changed.length - 5} tệp khác`}
+                </Typography>
+            )}
             {skipped > 0 && (
                 <Typography
                     variant="caption"
@@ -114,16 +142,26 @@ JobRow.propTypes = { job: PropTypes.object.isRequired };
  * Paste one or more Dropbox shared links (a file or a whole folder) and copy
  * them into the current folder, keeping Dropbox's folder structure.
  */
-export default function DropboxDialog({ open, targetName, target, onClose }) {
+export default function DropboxDialog({
+    open,
+    targetName,
+    target,
+    update,
+    onClose,
+}) {
     const jobs = useImports();
     const [links, setLinks] = useState([""]);
     const [compress, setCompress] = useState(loadCompress);
     const [touched, setTouched] = useState(false);
+    const [updateSubmitted, setUpdateSubmitted] = useState(false);
+    const submittedUpdate = useRef(null);
 
     useEffect(() => {
         if (open) {
             setLinks([""]);
             setTouched(false);
+            setUpdateSubmitted(false);
+            submittedUpdate.current = null;
             setCompress(loadCompress());
         }
     }, [open]);
@@ -131,6 +169,29 @@ export default function DropboxDialog({ open, targetName, target, onClose }) {
     const filled = links.map((l) => l.trim()).filter(Boolean);
     const invalid = links.map((l) => l.trim() !== "" && !isDropboxLink(l));
     const canStart = filled.length > 0 && !invalid.some(Boolean);
+    const folderLinkValid =
+        isDropboxLink(links[0]) &&
+        /^https:\/\/(www\.)?dropbox\.com\/(scl\/fo|sh)\//.test(links[0].trim());
+    let latestUpdate;
+    if (update) {
+        for (let i = jobs.length - 1; i >= 0; i--) {
+            if (jobs[i].mode === "update" && jobs[i].parentID === update.id) {
+                latestUpdate = jobs[i];
+                break;
+            }
+        }
+    }
+    const retryUpdate = latestUpdate?.status === "error";
+    const updateActive =
+        latestUpdate?.status === "waiting" ||
+        latestUpdate?.status === "working";
+    const askUpdateLink =
+        update &&
+        !updateActive &&
+        (retryUpdate || (update.needsLink && !updateSubmitted));
+    const storedLinkRetry =
+        retryUpdate && !update?.needsLink && !links[0].trim();
+    const validUpdateLink = folderLinkValid || storedLinkRetry;
 
     function setLink(index, value) {
         // several links pasted at once fill several boxes; a one-line input
@@ -146,13 +207,24 @@ export default function DropboxDialog({ open, targetName, target, onClose }) {
 
     function start() {
         setTouched(true);
-        if (!canStart) return;
+        if (update ? !askUpdateLink || !validUpdateLink : !canStart) return;
+        const submissionKey = update
+            ? `${update.id}:${latestUpdate?.id ?? ""}`
+            : null;
+        if (update && submittedUpdate.current === submissionKey) return;
+        if (update) submittedUpdate.current = submissionKey;
         try {
             localStorage.setItem(COMPRESS_KEY, compress ? "1" : "0");
         } catch {
             // private mode; the choice just is not remembered
         }
-        startImport(filled, target, { asMedia: compress });
+        if (update) {
+            if (storedLinkRetry) startUpdate(update.id);
+            else startUpdate(update.id, links[0].trim(), { asMedia: compress });
+            setUpdateSubmitted(true);
+        } else {
+            startImport(filled, target, { asMedia: compress });
+        }
         setLinks([""]);
         setTouched(false);
     }
@@ -163,101 +235,166 @@ export default function DropboxDialog({ open, targetName, target, onClose }) {
 
     return (
         <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
-            <DialogTitle>Nhập từ Dropbox</DialogTitle>
+            <DialogTitle>
+                {update
+                    ? `Cập nhật “${update.name}” từ Dropbox`
+                    : "Nhập từ Dropbox"}
+            </DialogTitle>
             <DialogContent>
-                <Typography
-                    variant="body2"
-                    color="text.secondary"
-                    sx={{ mb: 2 }}
-                >
-                    Dán link chia sẻ Dropbox của một tệp hoặc cả thư mục. Thư
-                    mục được tạo lại đúng cấu trúc trong {targetName}. Tệp đi
-                    thẳng từ Dropbox qua trình duyệt này lên Telegram, nên cần
-                    giữ tab mở đến khi xong.
-                </Typography>
-                <Stack spacing={1}>
-                    {links.map((link, index) => (
-                        <Stack
-                            key={index}
-                            direction="row"
-                            spacing={1}
-                            alignItems="flex-start"
-                        >
+                {update ? (
+                    askUpdateLink && (
+                        <>
+                            <Typography
+                                variant="body2"
+                                color="text.secondary"
+                                sx={{ mb: 2 }}
+                            >
+                                {retryUpdate
+                                    ? "Có thể thử lại, hoặc dán link Dropbox khác cho thư mục này."
+                                    : "Thư mục này chưa lưu link. Dán link Dropbox một lần, từ lần sau chỉ cần một click."}
+                            </Typography>
                             <TextField
                                 fullWidth
                                 size="small"
-                                autoFocus={index === links.length - 1}
+                                autoFocus
+                                label="Link thư mục Dropbox"
                                 placeholder="https://www.dropbox.com/scl/fo/…"
-                                value={link}
-                                onChange={(e) => setLink(index, e.target.value)}
-                                onPaste={(e) => {
-                                    const text =
-                                        e.clipboardData.getData("text");
-                                    if (!/\s/.test(text.trim())) return;
-                                    e.preventDefault();
-                                    setLink(index, link + text);
-                                }}
+                                value={links[0]}
+                                onChange={(e) => setLinks([e.target.value])}
                                 onKeyDown={(e) => {
-                                    if (e.key === "Enter") start();
+                                    if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        start();
+                                    }
                                 }}
-                                error={
-                                    invalid[index] &&
-                                    (touched || link.length > 20)
-                                }
+                                error={touched && !validUpdateLink}
                                 helperText={
-                                    invalid[index] &&
-                                    (touched || link.length > 20)
-                                        ? "Không phải link chia sẻ Dropbox."
+                                    touched && !validUpdateLink
+                                        ? "Hãy nhập link chia sẻ thư mục Dropbox."
                                         : undefined
                                 }
                             />
-                            <Tooltip title="Bỏ link này">
-                                <span>
-                                    <IconButton
-                                        onClick={() =>
-                                            setLinks((current) =>
-                                                current.length > 1
-                                                    ? current.filter(
-                                                          (_, i) => i !== index,
-                                                      )
-                                                    : [""],
-                                            )
+                            <FormControlLabel
+                                sx={{ display: "flex", mt: 1 }}
+                                control={
+                                    <Checkbox
+                                        checked={compress}
+                                        onChange={(e) =>
+                                            setCompress(e.target.checked)
                                         }
-                                        disabled={links.length === 1 && !link}
-                                    >
-                                        <CloseIcon fontSize="small" />
-                                    </IconButton>
-                                </span>
-                            </Tooltip>
+                                    />
+                                }
+                                label="Nén ảnh và video (gửi dạng media như Telegram)"
+                            />
+                        </>
+                    )
+                ) : (
+                    <>
+                        <Typography
+                            variant="body2"
+                            color="text.secondary"
+                            sx={{ mb: 2 }}
+                        >
+                            Dán link chia sẻ Dropbox của một tệp hoặc cả thư
+                            mục. Thư mục được tạo lại đúng cấu trúc trong{" "}
+                            {targetName}. Tệp đi thẳng từ Dropbox qua trình
+                            duyệt này lên Telegram, nên cần giữ tab mở đến khi
+                            xong.
+                        </Typography>
+                        <Stack spacing={1}>
+                            {links.map((link, index) => (
+                                <Stack
+                                    key={index}
+                                    direction="row"
+                                    spacing={1}
+                                    alignItems="flex-start"
+                                >
+                                    <TextField
+                                        fullWidth
+                                        size="small"
+                                        autoFocus={index === links.length - 1}
+                                        placeholder="https://www.dropbox.com/scl/fo/…"
+                                        value={link}
+                                        onChange={(e) =>
+                                            setLink(index, e.target.value)
+                                        }
+                                        onPaste={(e) => {
+                                            const text =
+                                                e.clipboardData.getData("text");
+                                            if (!/\s/.test(text.trim())) return;
+                                            e.preventDefault();
+                                            setLink(index, link + text);
+                                        }}
+                                        onKeyDown={(e) => {
+                                            if (e.key === "Enter") start();
+                                        }}
+                                        error={
+                                            invalid[index] &&
+                                            (touched || link.length > 20)
+                                        }
+                                        helperText={
+                                            invalid[index] &&
+                                            (touched || link.length > 20)
+                                                ? "Không phải link chia sẻ Dropbox."
+                                                : undefined
+                                        }
+                                    />
+                                    <Tooltip title="Bỏ link này">
+                                        <span>
+                                            <IconButton
+                                                onClick={() =>
+                                                    setLinks((current) =>
+                                                        current.length > 1
+                                                            ? current.filter(
+                                                                  (_, i) =>
+                                                                      i !==
+                                                                      index,
+                                                              )
+                                                            : [""],
+                                                    )
+                                                }
+                                                disabled={
+                                                    links.length === 1 && !link
+                                                }
+                                            >
+                                                <CloseIcon fontSize="small" />
+                                            </IconButton>
+                                        </span>
+                                    </Tooltip>
+                                </Stack>
+                            ))}
                         </Stack>
-                    ))}
-                </Stack>
-                <Button
-                    startIcon={<AddIcon />}
-                    onClick={() => setLinks((current) => [...current, ""])}
-                    sx={{ mt: 1 }}
-                >
-                    Thêm link
-                </Button>
-                <FormControlLabel
-                    sx={{ display: "flex", mt: 1 }}
-                    control={
-                        <Checkbox
-                            checked={compress}
-                            onChange={(e) => setCompress(e.target.checked)}
+                        <Button
+                            startIcon={<AddIcon />}
+                            onClick={() =>
+                                setLinks((current) => [...current, ""])
+                            }
+                            sx={{ mt: 1 }}
+                        >
+                            Thêm link
+                        </Button>
+                        <FormControlLabel
+                            sx={{ display: "flex", mt: 1 }}
+                            control={
+                                <Checkbox
+                                    checked={compress}
+                                    onChange={(e) =>
+                                        setCompress(e.target.checked)
+                                    }
+                                />
+                            }
+                            label="Nén ảnh và video (gửi dạng media như Telegram)"
                         />
-                    }
-                    label="Nén ảnh và video (gửi dạng media như Telegram)"
-                />
-                <Typography variant="caption" color="text.secondary">
-                    {compress
-                        ? "Ảnh dưới 10 MB và video MP4 được Telegram nén; tệp khác giữ nguyên."
-                        : "Mọi tệp giữ nguyên bản gốc từng byte."}{" "}
-                    Tệp đã có cùng tên và dung lượng trong thư mục sẽ được bỏ
-                    qua, nên chạy lại một link bị ngắt giữa chừng không tạo bản
-                    trùng.
-                </Typography>
-
+                        <Typography variant="caption" color="text.secondary">
+                            {compress
+                                ? "Ảnh dưới 10 MB và video MP4 được Telegram nén; tệp khác giữ nguyên."
+                                : "Mọi tệp giữ nguyên bản gốc từng byte."}{" "}
+                            Tệp đã có cùng tên và dung lượng trong thư mục sẽ
+                            được bỏ qua, nên chạy lại một link bị ngắt giữa
+                            chừng không tạo bản trùng.
+                        </Typography>
+                    </>
+                )}
                 {jobs.length > 0 && (
                     <Box sx={{ mt: 2 }}>
                         <Typography variant="subtitle2">Tiến trình</Typography>
@@ -280,13 +417,19 @@ export default function DropboxDialog({ open, targetName, target, onClose }) {
                     </Button>
                 )}
                 <Button onClick={onClose}>Đóng</Button>
-                <Button
-                    variant="contained"
-                    onClick={start}
-                    disabled={!filled.length}
-                >
-                    Bắt đầu
-                </Button>
+                {(!update || askUpdateLink) && (
+                    <Button
+                        variant="contained"
+                        onClick={start}
+                        disabled={
+                            update
+                                ? !filled.length && !storedLinkRetry
+                                : !filled.length
+                        }
+                    >
+                        {update ? "Cập nhật" : "Bắt đầu"}
+                    </Button>
+                )}
             </DialogActions>
         </Dialog>
     );
@@ -296,5 +439,10 @@ DropboxDialog.propTypes = {
     open: PropTypes.bool,
     target: PropTypes.string,
     targetName: PropTypes.string,
+    update: PropTypes.shape({
+        id: PropTypes.string.isRequired,
+        name: PropTypes.string.isRequired,
+        needsLink: PropTypes.bool.isRequired,
+    }),
     onClose: PropTypes.func,
 };
