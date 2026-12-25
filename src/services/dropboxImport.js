@@ -15,12 +15,12 @@ import { useSyncExternalStore } from "react";
 import { v4 as uuid4 } from "uuid";
 
 import { api, describeError } from "./api";
-import { createFolder, flush, getSnapshot } from "./drive";
+import { createFolder, flush, getSnapshot, mergeDropbox } from "./drive";
 import { dropEntry, entryOf, logEntry, uploadScope } from "./uploadLog";
 import { UPLOAD_OWNER } from "../config/security";
 import { onClientChange } from "./telegram";
 import { ZipError, ZipReader } from "./zipStream";
-import { findFolder } from "../utils/tree";
+import { findFolder, isHidden } from "../utils/tree";
 import { formatSize } from "../utils/format";
 import { uploadLimit } from "../utils/uploadLimit";
 import { enqueueUpload, isQueued } from "../utils/uploadQueue";
@@ -222,8 +222,21 @@ function folderMaker(rootId) {
         const cut = path.lastIndexOf("/");
         const parent = ensure(cut < 0 ? "" : path.slice(0, cut));
         const name = path.slice(cut + 1);
-        const existing = findFolder(getSnapshot().records, parent, name);
-        const id = existing ? existing.id : createFolder(name, parent).id;
+        const { records, byId } = getSnapshot();
+        const existing =
+            records.find(
+                (r) =>
+                    r.type === "folder" &&
+                    r.dropbox?.root === rootId &&
+                    r.dropbox.path?.normalize("NFC") ===
+                        path.normalize("NFC") &&
+                    !isHidden(byId, r),
+            ) ?? findFolder(records, parent, name);
+        const dropbox = { root: rootId, path };
+        if (existing) mergeDropbox(existing, dropbox);
+        const id = existing
+            ? existing.id
+            : createFolder(name, parent, { dropbox }).id;
         ids.set(path, id);
         return id;
     };
@@ -296,7 +309,7 @@ async function run(job) {
         total,
     });
 
-    const deliver = (parentID, fileName, bytes) => {
+    const deliver = (parentID, fileName, bytes, dropbox) => {
         const existing = sameFile(parentID, fileName, bytes.size);
         if (bytes.size > maxFile()) {
             job.skipped.push({
@@ -304,8 +317,10 @@ async function run(job) {
                 reason: `quá giới hạn ${formatSize(maxFile())} của Telegram`,
             });
         } else if (existing?.file_id != null) {
+            if (dropbox) mergeDropbox(existing, dropbox);
             job.skipped.push({ name: fileName, reason: "đã có" });
         } else if (existing && isQueued(existing.id)) {
+            if (dropbox) mergeDropbox(existing, dropbox);
             job.skipped.push({ name: fileName, reason: "đang tải lên" });
         } else {
             enqueueUpload({
@@ -314,6 +329,7 @@ async function run(job) {
                 name: fileName,
                 asMedia: job.asMedia,
                 recordId: existing?.id,
+                dropbox,
                 // the parts an earlier, closed tab already sent
                 // Dropbox may return different bytes under the same name and size.
                 // Reusing an encryption nonce for those bytes would expose them.
@@ -331,7 +347,13 @@ async function run(job) {
     let onBytes;
     let finish;
     if (isFolder) {
-        const ensure = folderMaker(folderMaker(job.parentID)(job.name));
+        const root = findFolder(getSnapshot().records, job.parentID, job.name);
+        const rootDropbox = { link: job.link, asMedia: Boolean(job.asMedia) };
+        if (root) mergeDropbox(root, rootDropbox);
+        const rootId = root
+            ? root.id
+            : createFolder(job.name, job.parentID, { dropbox: rootDropbox }).id;
+        const ensure = folderMaker(rootId);
         let current = null;
         const zip = new ZipReader({
             onEntry: ({ path, dir }) => {
@@ -345,13 +367,18 @@ async function run(job) {
                 current = {
                     parent: ensure(cut < 0 ? "" : clean.slice(0, cut)),
                     name: clean.slice(cut + 1),
+                    path: clean,
                     bytes: collector(),
                 };
             },
             onData: (bytes) => current?.bytes.add(bytes),
             onEntryEnd: () => {
                 if (current?.name)
-                    deliver(current.parent, current.name, current.bytes);
+                    deliver(current.parent, current.name, current.bytes, {
+                        root: rootId,
+                        path: current.path,
+                        size: current.bytes.size,
+                    });
                 current = null;
             },
         });

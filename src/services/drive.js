@@ -552,13 +552,14 @@ export function restoreRecords(list) {
     return count;
 }
 
-export function createFolder(name, parent, { id, createdAt } = {}) {
+export function createFolder(name, parent, { id, createdAt, dropbox } = {}) {
     const now = Date.now();
     const record = {
         id: id ?? uuid4(),
         type: "folder",
         name,
         parent: parent ?? null,
+        ...(dropbox !== undefined ? { dropbox } : {}),
         createdAt: createdAt ?? now,
         updatedAt: now,
     };
@@ -596,6 +597,7 @@ export function createFile({
     createdAt,
     sha256,
     hashedSize,
+    dropbox,
 }) {
     const now = Date.now();
     const record = {
@@ -605,6 +607,7 @@ export function createFile({
         parent: parent ?? null,
         size,
         mime,
+        ...(dropbox !== undefined ? { dropbox } : {}),
         ...hashMetadata({ sha256, hashedSize }),
         createdAt: createdAt ?? now,
         updatedAt: now,
@@ -682,6 +685,23 @@ export function update(
             })
             .catch(() => {});
     return records.get(id);
+}
+
+/** Merge source metadata without changing the record's modification time. */
+export function mergeDropbox(record, dropbox) {
+    if (
+        !record ||
+        !dropbox ||
+        !Object.keys(dropbox).some(
+            (key) => record.dropbox?.[key] !== dropbox[key],
+        )
+    )
+        return record;
+    return update(
+        record.id,
+        { dropbox: { ...record.dropbox, ...dropbox } },
+        { preserveModifiedAt: true },
+    );
 }
 
 export function rename(id, name) {

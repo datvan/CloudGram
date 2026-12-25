@@ -12,6 +12,7 @@ import {
     fileOps,
     flush,
     getRecord,
+    mergeDropbox,
     trash,
     update,
 } from "../services/drive";
@@ -223,8 +224,14 @@ function foldersAbove(record) {
     let folder = record.parent ? getRecord(record.parent) : undefined;
     while (folder && !seen.has(folder.id)) {
         seen.add(folder.id);
-        const { id, name, parent, createdAt } = folder;
-        chain.unshift({ id, name, parent: parent ?? null, createdAt });
+        const { id, name, parent, createdAt, dropbox } = folder;
+        chain.unshift({
+            id,
+            name,
+            parent: parent ?? null,
+            createdAt,
+            ...(dropbox !== undefined ? { dropbox } : {}),
+        });
         folder = folder.parent ? getRecord(folder.parent) : undefined;
     }
     return chain;
@@ -250,6 +257,7 @@ function enqueue(
         group,
         run,
         diagKind,
+        dropbox,
     },
     tracked,
 ) {
@@ -276,19 +284,20 @@ function enqueue(
     if (recordId && jobs.has(recordId)) {
         // only a job waiting for Retry takes new bytes; a live one is left be
         if (!failed.has(recordId)) {
-            const record = getRecord(recordId);
+            const record = mergeDropbox(getRecord(recordId), dropbox);
             report(Boolean(record), jobs.get(recordId)?.diagFile);
             return record;
         }
         failed.delete(recordId);
     }
     const record = recordId
-        ? getRecord(recordId)
+        ? mergeDropbox(getRecord(recordId), dropbox)
         : createFile({
               name: name ?? file.name,
               parent: parentID,
               size: file.size,
               mime: file.type || undefined,
+              dropbox,
           });
     if (!record) {
         report(false);
@@ -330,6 +339,9 @@ function enqueue(
             size: record.size,
             mime: record.mime,
             createdAt: record.createdAt,
+            ...(record.dropbox !== undefined
+                ? { dropbox: record.dropbox }
+                : {}),
         },
         // and the folders above it, which may not have reached it either
         folders: foldersAbove(record),

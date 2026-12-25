@@ -22,6 +22,7 @@ import {
     getRecord,
     getSnapshot,
     isSaved,
+    mergeDropbox,
     removeRecords,
     wasDeleted,
 } from "./drive";
@@ -127,12 +128,22 @@ export function handleRoots({ files }) {
  * with any folder above it that never got there either.
  */
 function ensureRecord({ id, entry }) {
-    if (getRecord(id)) return true;
-    if (!entry || wasDeleted(id)) return false;
+    const existing = getRecord(id);
+    if (!entry || wasDeleted(id)) return Boolean(existing);
+    if (existing) {
+        if (!existing.dropbox) mergeDropbox(existing, entry.record?.dropbox);
+        for (const folder of entry.folders ?? []) {
+            const record = getRecord(folder.id);
+            if (record && !record.dropbox) mergeDropbox(record, folder.dropbox);
+        }
+        return true;
+    }
     // root first, so each folder's parent is in place before it
     let parent = null;
     for (const folder of entry.folders ?? []) {
-        if (getRecord(folder.id)) {
+        const record = getRecord(folder.id);
+        if (record) {
+            if (!record.dropbox) mergeDropbox(record, folder.dropbox);
             parent = folder.id;
             continue;
         }
@@ -141,7 +152,7 @@ function ensureRecord({ id, entry }) {
         createFolder(folder.name, parent, folder);
         parent = folder.id;
     }
-    if (!entry.folders) parent = entry.record.parent;
+    if (!entry.folders) parent = entry.record?.parent;
     const { byId } = getSnapshot();
     // the folder it was going into is gone; land at the root, like restore()
     if (parent && (!getRecord(parent) || isHidden(byId, getRecord(parent))))
