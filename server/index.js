@@ -80,6 +80,8 @@ const tgx = new TelegramProxy({
 const api = new CloudGramApi({
     db,
     pepper: process.env.CLOUDGRAM_PEPPER,
+    dropboxKey: process.env.CLOUDGRAM_DROPBOX_KEY,
+    dropboxSecret: process.env.CLOUDGRAM_DROPBOX_SECRET,
     shareQuota: Number(process.env.CLOUDGRAM_SHARE_QUOTA_GB ?? 20) * 1024 ** 3,
     sharedTelegram,
     tgx,

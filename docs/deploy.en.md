@@ -167,6 +167,11 @@ which accepts `dropbox.com` links only), and the browser downloads the ZIP
 straight from Dropbox and sends each file to Telegram. Dropbox will not zip a
 folder over 20 GB or 10,000 files; split such a folder into smaller links.
 
+Set `CLOUDGRAM_DROPBOX_KEY` and `CLOUDGRAM_DROPBOX_SECRET` in
+`/etc/cloudgram-api.env` to the Dropbox app key and secret, then restart the API
+to enable shared-folder listing and per-file resolution. Keep the secret private.
+Without either value, ordinary shared-link resolution still works.
+
 **One machine uses Telegram at a time.** If two browsers use the same Telegram
 session, Telegram kills it (`AUTH_KEY_DUPLICATED`), so the service hands out a
 "lease" to one browser at a time. Opening the app on a second machine asks
