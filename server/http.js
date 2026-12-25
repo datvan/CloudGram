@@ -49,6 +49,7 @@ const ROUTES = {
     "POST /api/lease/release": "release",
     "POST /api/shares": "shares.create",
     "POST /api/dropbox/resolve": "dropbox.resolve",
+    "POST /api/dropbox/list": "dropbox.list",
     "PUT /api/ingest/key": "ingest.putKey",
     "GET /api/ingest/key": "ingest.getKey",
     "POST /api/ingest/tokens": "ingest.createToken",

@@ -118,6 +118,10 @@ export const api = {
     listShares: () => request("GET", "/shares"),
     publicShare: (id) => request("GET", `/s/${encodeURIComponent(id)}`),
     resolveDropbox: (url) => request("POST", "/dropbox/resolve", { url }),
+    listDropbox: (url, signal) =>
+        request("POST", "/dropbox/list", { url }, signal),
+    resolveDropboxFile: (url, path, signal) =>
+        request("POST", "/dropbox/resolve", { url, path }, signal),
     createPlay: (body) => request("POST", "/play", body),
     // the server answers within 20 s; a poll that hangs longer is cut, not waited on
     playNext: async (id, direct) =>
@@ -231,6 +235,11 @@ const MESSAGES = {
     too_many_shares: "Đã có quá nhiều link chia sẻ.",
     bad_size: "Tệp quá lớn để chia sẻ (tối đa 2 GB).",
     disk_full: "Máy chủ đã gần đầy ổ đĩa.",
+    dropbox_off:
+        "Máy chủ chưa cài khoá Dropbox nên chưa cập nhật được thư mục.",
+    dropbox_too_big: "Thư mục Dropbox quá lớn để so sánh (trên 10.000 tệp).",
+    dropbox_misconfigured: "Khoá Dropbox trên máy chủ không hợp lệ.",
+    dropbox_bad_path: "Dropbox không đọc được đường dẫn của tệp này.",
     dropbox_bad_link: "Đây không phải link chia sẻ Dropbox.",
     dropbox_not_found: "Link Dropbox không tồn tại hoặc đã bị xoá.",
     dropbox_unavailable:

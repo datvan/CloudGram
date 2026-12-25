@@ -171,6 +171,11 @@ nhận link `dropbox.com`), còn trình duyệt tự tải ZIP thẳng từ Drop
 từng tệp lên Telegram. Dropbox không cho tải một thư mục trên 20 GB hoặc hơn
 10.000 tệp thành một ZIP; thư mục như vậy phải chia thành nhiều link nhỏ.
 
+Đặt `CLOUDGRAM_DROPBOX_KEY` và `CLOUDGRAM_DROPBOX_SECRET` trong
+`/etc/cloudgram-api.env` bằng key và secret của ứng dụng Dropbox, rồi restart API
+để bật liệt kê thư mục chia sẻ và phân giải từng tệp. Giữ kín secret; thiếu một
+trong hai biến thì phân giải link chia sẻ thông thường vẫn hoạt động.
+
 **Một máy dùng Telegram tại một thời điểm.** Hai trình duyệt cùng dùng một phiên
 Telegram thì Telegram huỷ phiên (`AUTH_KEY_DUPLICATED`), nên dịch vụ cấp "lượt"
 cho từng trình duyệt. Mở ở máy thứ hai thì app hỏi có chuyển sang máy này không;

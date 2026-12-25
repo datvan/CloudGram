@@ -139,7 +139,7 @@ import {
     unlinkTelegram,
 } from "../../services/account";
 import { describeError } from "../../services/api";
-import { importsBusy } from "../../services/dropboxImport";
+import { importsBusy, startUpdate } from "../../services/dropboxImport";
 import { startIngestWatcher } from "../../services/ingestInbox";
 import {
     countForever,
@@ -675,6 +675,25 @@ export default function DriveApp({ mode, onToggleMode }) {
             case "download":
                 downloadMany(targets);
                 break;
+            case "dropboxUpdate": {
+                if (!single) break;
+                const root = byId.get(single.dropbox?.root);
+                const target = single.dropbox?.link
+                    ? single
+                    : root?.type === "folder" &&
+                      !root.deleted &&
+                      !isHidden(byId, root) &&
+                      root.dropbox?.link
+                    ? root
+                    : single;
+                const needsLink = !target.dropbox?.link;
+                if (!needsLink) startUpdate(target.id);
+                setDialog({
+                    type: "dropbox",
+                    update: { id: target.id, name: target.name, needsLink },
+                });
+                break;
+            }
             case "extract":
                 if (single && isArchiveFile(single)) setExtracting(single);
                 break;
@@ -2662,6 +2681,7 @@ export default function DriveApp({ mode, onToggleMode }) {
                 open={dialog?.type === "dropbox"}
                 target={dialog?.target ?? null}
                 targetName={dialog?.targetName}
+                update={dialog?.update}
                 onClose={() => setDialog(null)}
             />
             <UploadModeDialog

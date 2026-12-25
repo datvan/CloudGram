@@ -26,6 +26,7 @@ import FolderOpenOutlinedIcon from "@mui/icons-material/FolderOpenOutlined";
 import LinkIcon from "@mui/icons-material/Link";
 import LaunchIcon from "@mui/icons-material/Launch";
 import FolderZipOutlinedIcon from "@mui/icons-material/FolderZipOutlined";
+import SyncIcon from "@mui/icons-material/Sync";
 
 import { EXTERNAL_PLAYER, FILE_ENCRYPTION } from "../../config/features";
 import { isEncrypted } from "../../services/fileCrypto";
@@ -128,6 +129,14 @@ export default function ItemMenu({
                               label="Mở"
                               hint="Enter"
                               onClick={act("open")}
+                          />
+                      ),
+                      single?.type === "folder" && !single.trashedAt && (
+                          <Item
+                              key="dropboxUpdate"
+                              icon={icon(SyncIcon)}
+                              label="Cập nhật từ Dropbox"
+                              onClick={act("dropboxUpdate")}
                           />
                       ),
                       single?.type === "file" && (

@@ -22,10 +22,11 @@ import {
     getRecord,
     getSnapshot,
     isSaved,
+    mergeDropbox,
     removeRecords,
     wasDeleted,
 } from "./drive";
-import { startImport } from "./dropboxImport";
+import { startImport, startUpdate } from "./dropboxImport";
 import {
     TAB,
     claim,
@@ -127,12 +128,22 @@ export function handleRoots({ files }) {
  * with any folder above it that never got there either.
  */
 function ensureRecord({ id, entry }) {
-    if (getRecord(id)) return true;
-    if (!entry || wasDeleted(id)) return false;
+    const existing = getRecord(id);
+    if (!entry || wasDeleted(id)) return Boolean(existing);
+    if (existing) {
+        if (!existing.dropbox) mergeDropbox(existing, entry.record?.dropbox);
+        for (const folder of entry.folders ?? []) {
+            const record = getRecord(folder.id);
+            if (record && !record.dropbox) mergeDropbox(record, folder.dropbox);
+        }
+        return true;
+    }
     // root first, so each folder's parent is in place before it
     let parent = null;
     for (const folder of entry.folders ?? []) {
-        if (getRecord(folder.id)) {
+        const record = getRecord(folder.id);
+        if (record) {
+            if (!record.dropbox) mergeDropbox(record, folder.dropbox);
             parent = folder.id;
             continue;
         }
@@ -141,7 +152,7 @@ function ensureRecord({ id, entry }) {
         createFolder(folder.name, parent, folder);
         parent = folder.id;
     }
-    if (!entry.folders) parent = entry.record.parent;
+    if (!entry.folders) parent = entry.record?.parent;
     const { byId } = getSnapshot();
     // the folder it was going into is gone; land at the root, like restore()
     if (parent && (!getRecord(parent) || isHidden(byId, getRecord(parent))))
@@ -436,7 +447,10 @@ export async function resume(found, granted, onProgress) {
     };
     const links = new Map();
     for (const entry of mine.imports) {
-        links.set(`${entry.parentID}\n${entry.link}`, entry);
+        links.set(
+            `${entry.parentID}\n${entry.link}\n${Boolean(entry.update)}`,
+            entry,
+        );
         dropEntry(entry.id);
     }
 
@@ -516,11 +530,15 @@ export async function resume(found, granted, onProgress) {
         const dropbox = entry?.source?.dropbox;
         if (dropbox) {
             const parent = entry.source.parent ?? null;
-            links.set(`${parent}\n${dropbox}`, {
-                link: dropbox,
-                parentID: parent,
-                asMedia: entry.asMedia,
-            });
+            links.set(
+                `${parent}\n${dropbox}\n${Boolean(entry.source.update)}`,
+                {
+                    link: dropbox,
+                    parentID: parent,
+                    asMedia: entry.asMedia,
+                    update: entry.source.update,
+                },
+            );
             done += 1;
             continue;
         }
@@ -578,8 +596,9 @@ export async function resume(found, granted, onProgress) {
     if (!current()) return result;
     tell(true);
 
-    for (const { link, parentID, asMedia } of links.values()) {
-        startImport([link], parentID, { asMedia });
+    for (const { link, parentID, asMedia, update } of links.values()) {
+        if (update) startUpdate(parentID, link, { asMedia });
+        else startImport([link], parentID, { asMedia });
         result.links += 1;
     }
     return result;

@@ -197,6 +197,8 @@ export class CloudGramApi {
         now = () => Date.now(),
         shareQuota = 20 * 1024 * 1024 * 1024,
         dropboxFetch = globalThis.fetch,
+        dropboxKey,
+        dropboxSecret,
         credentialGuard = true,
         shareQuotaGuard = true,
         play = {},
@@ -247,6 +249,8 @@ export class CloudGramApi {
         this.dropbox = new Dropbox({
             now,
             fetch: dropboxFetch,
+            key: dropboxKey,
+            secret: dropboxSecret,
             authenticate: (req, res) => this.authenticate(req, res),
         });
         this.ingest = new Ingest({
