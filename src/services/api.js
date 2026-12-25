@@ -237,7 +237,7 @@ const MESSAGES = {
     disk_full: "Máy chủ đã gần đầy ổ đĩa.",
     dropbox_off:
         "Máy chủ chưa cài khoá Dropbox nên chưa cập nhật được thư mục.",
-    dropbox_too_big: "Thư mục Dropbox quá lớn để so sánh (trên 5.000 tệp).",
+    dropbox_too_big: "Thư mục Dropbox quá lớn để so sánh (trên 10.000 tệp).",
     dropbox_misconfigured: "Khoá Dropbox trên máy chủ không hợp lệ.",
     dropbox_bad_path: "Dropbox không đọc được đường dẫn của tệp này.",
     dropbox_bad_link: "Đây không phải link chia sẻ Dropbox.",

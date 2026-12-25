@@ -163,7 +163,7 @@ test("lists nested folders and paginated files sequentially", async () => {
 test("listing caps files, depth, calls and elapsed time", async () => {
     const many = apiDropbox(async () =>
         json({
-            entries: Array.from({ length: 5001 }, (_, i) => ({
+            entries: Array.from({ length: 10001 }, (_, i) => ({
                 ".tag": "file",
                 name: String(i),
                 size: 1,
@@ -172,6 +172,17 @@ test("listing caps files, depth, calls and elapsed time", async () => {
         }),
     );
     await assert.rejects(list(many), { code: "dropbox_too_big" });
+    const atLimit = apiDropbox(async () =>
+        json({
+            entries: Array.from({ length: 10000 }, (_, i) => ({
+                ".tag": "file",
+                name: String(i),
+                size: 1,
+            })),
+            has_more: false,
+        }),
+    );
+    assert.equal((await list(atLimit)).files.length, 10000);
     const deep = apiDropbox(async () =>
         json({ entries: [{ ".tag": "folder", name: "x" }], has_more: false }),
     );

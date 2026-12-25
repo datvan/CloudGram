@@ -157,16 +157,14 @@ async function setup(listed, initial = []) {
 
 test("updates fetch only new files and subsequent updates fetch none", async () => {
     const files = ["a", "b", "c", "d", "e"].map((path) => ({ path, size: 2 }));
-    const old = files
-        .slice(0, 3)
-        .map(({ path, size }) => ({
-            id: path,
-            type: "file",
-            name: path,
-            parent: "root",
-            size,
-            file_id: 1,
-        }));
+    const old = files.slice(0, 3).map(({ path, size }) => ({
+        id: path,
+        type: "file",
+        name: path,
+        parent: "root",
+        size,
+        file_id: 1,
+    }));
     const h = await setup(files, old);
     let job = h.startUpdate("root");
     await h.done(job);
@@ -200,6 +198,72 @@ test("wrong link leaves metadata untouched", async () => {
     assert.equal(job.status, "error");
     assert.equal(h.root.dropbox.link, "link");
     assert.equal(h.uploads.length, 0);
+});
+
+test("a weak different-size match refuses a wrong link without storing anything", async () => {
+    const old = ["a", "b", "c"].map((name) => ({
+        id: name,
+        type: "file",
+        name,
+        parent: "root",
+        file_id: 1,
+        size: 1,
+    }));
+    const h = await setup([{ path: "a", size: 2 }], old);
+    const before = JSON.stringify(h.records);
+    const job = h.startUpdate("root", "different");
+    await h.done(job);
+    assert.equal(job.status, "error");
+    assert.equal(
+        job.error,
+        "Link này không khớp với thư mục. Kiểm tra lại link.",
+    );
+    assert.equal(JSON.stringify(h.records), before);
+    assert.equal(h.uploads.length, 0);
+});
+
+test("a different link with matching paths and different sizes is accepted", async () => {
+    const old = ["a", "b", "c"].map((name) => ({
+        id: name,
+        type: "file",
+        name,
+        parent: "root",
+        file_id: 1,
+        size: 1,
+    }));
+    const h = await setup(
+        old.map(({ name }) => ({ path: name, size: 2 })),
+        old,
+    );
+    const job = h.startUpdate("root", "different");
+    await h.done(job);
+    assert.equal(job.status, "done");
+    assert.equal(h.root.dropbox.link, "different");
+    assert.equal(job.changed.length, 3);
+    assert.equal(h.uploads.length, 0);
+});
+
+test("a file appearing during download is not enqueued again", async () => {
+    const h = await setup([{ path: "sub/new", size: 2 }]);
+    h.globals.fetch = async () => {
+        h.records.push(
+            { id: "sub", type: "folder", name: "sub", parent: "root" },
+            {
+                id: "existing",
+                type: "file",
+                name: "new",
+                parent: "sub",
+                size: 2,
+                file_id: 1,
+            },
+        );
+        return new Response(new Uint8Array(2));
+    };
+    const job = h.startUpdate("root");
+    await h.done(job);
+    assert.equal(job.status, "done");
+    assert.equal(h.uploads.length, 0);
+    assert.equal(job.skipped[0].reason, "đã có");
 });
 
 test("short body is retried and skipped", async () => {

@@ -464,7 +464,7 @@ async function runUpdate(job) {
         total: plan.fresh.reduce((sum, file) => sum + file.size, 0),
     });
     if (root.dropbox?.link !== job.link) {
-        const hasFiles = state.records.some((record) => {
+        const liveFiles = state.records.filter((record) => {
             if (
                 record.type !== "file" ||
                 record.deleted ||
@@ -480,15 +480,18 @@ async function runUpdate(job) {
             }
             return false;
         });
+        const unfinished = plan.fresh.filter((file) => file.recordId);
+        const equalSize = unfinished.some(
+            (file) => state.byId.get(file.recordId)?.size === file.size,
+        );
         if (
-            hasFiles &&
-            plan.kept +
-                plan.changed.length +
-                plan.fresh.filter((file) => file.recordId).length ===
-                0
+            liveFiles.length &&
+            !plan.kept &&
+            !equalSize &&
+            (plan.changed.length + unfinished.length) * 2 < liveFiles.length
         )
             throw new Error(
-                "Không tệp nào trong link khớp với thư mục này. Kiểm tra lại link.",
+                "Link này không khớp với thư mục. Kiểm tra lại link.",
             );
     }
     current();
@@ -587,17 +590,27 @@ async function runUpdate(job) {
         }
         current();
         liveRoot();
+        const snapshot = getSnapshot();
+        const [fresh] = planDropboxUpdate(snapshot.records, job.parentID, [
+            file,
+        ]).fresh;
+        if (!fresh) {
+            job.skipped.push({ name, reason: "đã có" });
+            continue;
+        }
+        if (fresh.recordId && isQueued(fresh.recordId)) {
+            job.skipped.push({ name, reason: "đang tải lên" });
+            continue;
+        }
         const cut = file.path.lastIndexOf("/");
         const parent = ensure(cut < 0 ? "" : file.path.slice(0, cut));
-        current();
-        liveRoot();
         enqueue(
             job,
             parent,
             name,
             bytes,
             { root: job.parentID, path: file.path, size: file.size },
-            file.recordId ? getSnapshot().byId.get(file.recordId) : undefined,
+            fresh.recordId ? snapshot.byId.get(fresh.recordId) : undefined,
         );
         publish();
     }
