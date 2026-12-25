@@ -52,7 +52,8 @@ export default function MiniTask({
                 role="region"
                 aria-label={title}
                 sx={{
-                    p: 2,
+                    px: 1.5,
+                    py: 1,
                     flexShrink: 0,
                     pointerEvents: "auto",
                     border: 1,
@@ -86,7 +87,13 @@ export default function MiniTask({
                 <Stack
                     direction="row"
                     spacing={1}
-                    sx={{ mt: 1.5, "& .MuiButton-root": { minHeight: 44 } }}
+                    sx={{
+                        mt: 0.5,
+                        "& .MuiButton-root": {
+                            whiteSpace: "nowrap",
+                            px: 0.75,
+                        },
+                    }}
                 >
                     <Button size="small" variant="outlined" onClick={onExpand}>
                         Mở rộng

@@ -90,7 +90,10 @@ export async function createShare(record, days, onProgress = () => {}) {
             () => true,
             () => false,
         );
-        if (previous && saved) await removeOnServer(previous.id);
+        if (previous && saved) {
+            checkUploadScope(scope);
+            await removeOnServer(previous.id);
+        }
         return share;
     } catch (error) {
         if (!UPLOAD_OWNER || (scope && scope === uploadScope()))

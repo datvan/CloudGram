@@ -276,10 +276,11 @@ export default function DriveApp({ mode, onToggleMode }) {
     const [duplicates, setDuplicates] = useState(null);
     const [extracting, setExtracting] = useState(null);
     const [duplicateScanOpen, setDuplicateScanOpen] = useState(false);
+    const [extractMinimized, setExtractMinimized] = useState(false);
+    const [scanMinimized, setScanMinimized] = useState(false);
     const duplicateSchedule = useDuplicateSchedule();
     const [elsewhere, setElsewhere] = useState(null);
     const [oversize, setOversize] = useState(null);
-    const oversizePresent = useRef(false);
     const cutBusy = useRef(false);
     const reportCutBusy = useRef((busy) => {
         cutBusy.current = busy;
@@ -310,7 +311,7 @@ export default function DriveApp({ mode, onToggleMode }) {
     const [tasks, setTasks] = useState([]);
     const dropboxOpened = useRef(0);
     const dropboxTask = tasks.find((task) => task.key === "dropbox");
-    const canInterrupt = !(
+    const canInterruptWithoutScan = !(
         dialog ||
         expanded ||
         preview ||
@@ -322,17 +323,23 @@ export default function DriveApp({ mode, onToggleMode }) {
         conflict ||
         duplicates ||
         elsewhere ||
-        scanning ||
-        duplicateScanOpen ||
-        extracting ||
+        (duplicateScanOpen && !scanMinimized) ||
+        (extracting && !extractMinimized) ||
         navOpen
     );
+    const canInterrupt = canInterruptWithoutScan && !scanning;
     const canInterruptRef = useRef(canInterrupt);
     canInterruptRef.current = canInterrupt;
+    const canInterruptWithoutScanRef = useRef(canInterruptWithoutScan);
+    canInterruptWithoutScanRef.current = canInterruptWithoutScan;
     function openTask(task, expand = true) {
         setTasks((current) =>
             current.some((item) => item.key === task.key)
-                ? current
+                ? task.type === "dropbox"
+                    ? current.map((item) =>
+                          item.key === task.key ? task : item,
+                      )
+                    : current
                 : [...current, task],
         );
         if (expand) setExpanded(task.key);
@@ -1249,9 +1256,7 @@ export default function DriveApp({ mode, onToggleMode }) {
                         files: [...(now?.files ?? []), ...files],
                         limit,
                     }));
-                    const expand =
-                        !oversizePresent.current || canInterruptRef.current;
-                    oversizePresent.current = true;
+                    const expand = canInterruptWithoutScanRef.current;
                     openTask({ key: "oversize", type: "oversize" }, expand);
                 },
                 onElsewhere: async (found) => {
@@ -1639,7 +1644,15 @@ export default function DriveApp({ mode, onToggleMode }) {
 
     useEffect(() => {
         const onKey = (event) => {
-            if (dialog || expanded || preview || menu) return;
+            if (
+                dialog ||
+                expanded ||
+                preview ||
+                menu ||
+                (extracting && !extractMinimized) ||
+                (duplicateScanOpen && !scanMinimized)
+            )
+                return;
             const tag = event.target.tagName;
             if (tag === "INPUT" || tag === "TEXTAREA") return;
             if (
@@ -1782,6 +1795,7 @@ export default function DriveApp({ mode, onToggleMode }) {
             onImportDropbox={openDropbox}
             onFindDuplicates={() => {
                 setNavOpen(false);
+                setScanMinimized(false);
                 setDuplicateScanOpen(true);
             }}
             onNavigate={() => setNavOpen(false)}
@@ -2828,7 +2842,15 @@ export default function DriveApp({ mode, onToggleMode }) {
             {extracting && (
                 <ExtractDialog
                     item={extracting}
-                    onClose={() => setExtracting(null)}
+                    minimized={extractMinimized}
+                    onMinimizedChange={setExtractMinimized}
+                    onAttention={() => {
+                        if (canInterruptRef.current) setExtractMinimized(false);
+                    }}
+                    onClose={() => {
+                        setExtracting(null);
+                        setExtractMinimized(false);
+                    }}
                     onDone={(name) =>
                         setNotice({
                             kind: "extractDone",
@@ -2840,6 +2862,8 @@ export default function DriveApp({ mode, onToggleMode }) {
             )}
             {duplicateScanOpen && (
                 <DuplicateScanDialog
+                    minimized={scanMinimized}
+                    onMinimizedChange={setScanMinimized}
                     username={accountName()}
                     onTrashDuplicates={(ids, text) => {
                         drive.trash(ids);
@@ -2860,9 +2884,13 @@ export default function DriveApp({ mode, onToggleMode }) {
                     scheduleControls={duplicateSchedule}
                     folderId={folderId}
                     folderName={currentFolder?.name ?? "Drive của tôi"}
-                    onClose={() => setDuplicateScanOpen(false)}
+                    onClose={() => {
+                        setDuplicateScanOpen(false);
+                        setScanMinimized(false);
+                    }}
                     onOpen={(record) => {
                         setDuplicateScanOpen(false);
+                        setScanMinimized(false);
                         const path = record.parent
                             ? `/folder/${record.parent}`
                             : "/";
@@ -2922,7 +2950,6 @@ export default function DriveApp({ mode, onToggleMode }) {
                     canSend={() => !activeRun.current}
                     onSend={sendPieces}
                     onClose={() => {
-                        oversizePresent.current = false;
                         setOversize(null);
                         closeTask("oversize");
                     }}

@@ -56,11 +56,15 @@ export default function ExternalPlayerDialog({
         setSession(null);
         setError("");
         setCopied(false);
-        pending.current = startRelay(item);
-        pending.current.then(
+        const entry =
+            pending.current?.item === item
+                ? pending.current
+                : { item, promise: startRelay(item), users: 0 };
+        pending.current = entry;
+        entry.users += 1;
+        entry.promise.then(
             (made) => {
-                if (!live && !stopping.current) made.stop();
-                else if (!stopping.current) setSession(made);
+                if (live && !stopping.current) setSession(made);
             },
             (err) => {
                 if (live && !stopping.current) {
@@ -71,6 +75,15 @@ export default function ExternalPlayerDialog({
         );
         return () => {
             live = false;
+            entry.users -= 1;
+            queueMicrotask(() => {
+                if (!entry.users && !stopping.current) {
+                    entry.promise.then(
+                        (made) => made.stop(),
+                        () => {},
+                    );
+                }
+            });
         };
     }, [item]);
 
@@ -96,7 +109,7 @@ export default function ExternalPlayerDialog({
         if (stopping.current) return;
         stopping.current = true;
         try {
-            const made = session ?? (await pending.current);
+            const made = session ?? (await pending.current?.promise);
             if (made) await made.stop();
         } catch {
             // Preparation failed before a session was created.
@@ -191,7 +204,7 @@ export default function ExternalPlayerDialog({
                     error={Boolean(error)}
                     onExpand={onExpand}
                 >
-                    <Button onClick={busy ? stop : onClose}>
+                    <Button size="small" onClick={busy ? stop : onClose}>
                         {busy ? "Dừng" : "Đóng"}
                     </Button>
                 </MiniTask>

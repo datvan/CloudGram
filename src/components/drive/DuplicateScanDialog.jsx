@@ -50,6 +50,8 @@ export default function DuplicateScanDialog({
     onTrashDuplicates,
     onClose,
     onOpen,
+    minimized,
+    onMinimizedChange,
     run = runManualScan,
 }) {
     useDrive();
@@ -62,7 +64,6 @@ export default function DuplicateScanDialog({
     const activeRun = useRef(null);
     const [scope, setScope] = useState("folder");
     const [recursive, setRecursive] = useState(false);
-    const [minimized, setMinimized] = useState(false);
     const [auto, setAuto] = useState(() =>
         readDeletePref(username, "duplicate-auto", false),
     );
@@ -262,7 +263,7 @@ export default function DuplicateScanDialog({
                             : null
                         : undefined
                 }
-                onExpand={() => setMinimized(false)}
+                onExpand={() => onMinimizedChange(false)}
             >
                 {running && (
                     <Button
@@ -280,7 +281,12 @@ export default function DuplicateScanDialog({
         );
     }
     return (
-        <Dialog open onClose={close} fullWidth maxWidth="sm">
+        <Dialog
+            open
+            onClose={running ? () => onMinimizedChange(true) : close}
+            fullWidth
+            maxWidth="sm"
+        >
             <DialogTitle>Tìm file trùng trong thư viện</DialogTitle>
             <DialogContent>
                 <Stack spacing={2}>
@@ -503,7 +509,10 @@ export default function DuplicateScanDialog({
                             Dọn file trùng
                         </Button>
                     )}
-                <Button variant="outlined" onClick={() => setMinimized(true)}>
+                <Button
+                    variant="outlined"
+                    onClick={() => onMinimizedChange(true)}
+                >
                     Thu nhỏ
                 </Button>
                 {running ? (
@@ -599,5 +608,7 @@ DuplicateScanDialog.propTypes = {
     folderName: PropTypes.string,
     onClose: PropTypes.func.isRequired,
     onOpen: PropTypes.func.isRequired,
+    minimized: PropTypes.bool,
+    onMinimizedChange: PropTypes.func.isRequired,
     run: PropTypes.func,
 };

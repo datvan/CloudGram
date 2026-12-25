@@ -80,14 +80,6 @@ export default function ShareDialog({
     useEffect(() => {
         if (error) attention.current();
     }, [error]);
-    useEffect(() => {
-        if (!open && !work && !error && !finished) {
-            setPreset("7");
-            setCustomDays("14");
-            setReplacing(false);
-        }
-    }, [open, work, error, finished]);
-
     if (!record) return null;
 
     const days =
@@ -163,9 +155,15 @@ export default function ShareDialog({
                     onExpand={onExpand}
                 >
                     {!busy && share && !error && (
-                        <Button onClick={copy}>Sao chép link</Button>
+                        <Button size="small" onClick={copy}>
+                            Sao chép link
+                        </Button>
                     )}
-                    {!busy && <Button onClick={onClose}>Đóng</Button>}
+                    {!busy && (
+                        <Button size="small" onClick={onClose}>
+                            Đóng
+                        </Button>
+                    )}
                 </MiniTask>
             )}
             <Dialog
