@@ -434,7 +434,10 @@ export default function DropboxDialog({
                                                 setLink(index, link + text);
                                             }}
                                             onKeyDown={(e) => {
-                                                if (e.key === "Enter") start();
+                                                if (e.key === "Enter") {
+                                                    e.preventDefault();
+                                                    start();
+                                                }
                                             }}
                                             error={
                                                 invalid[index] &&

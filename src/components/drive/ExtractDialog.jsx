@@ -478,7 +478,7 @@ export default function ExtractDialog({
                     progress={running ? fraction : undefined}
                     onExpand={() => onMinimizedChange(false)}
                 >
-                    {running && (
+                    {running ? (
                         <Button
                             size="small"
                             color="error"
@@ -487,6 +487,10 @@ export default function ExtractDialog({
                             onClick={close}
                         >
                             Dừng
+                        </Button>
+                    ) : (
+                        <Button size="small" onClick={close}>
+                            Đóng
                         </Button>
                     )}
                 </MiniTask>

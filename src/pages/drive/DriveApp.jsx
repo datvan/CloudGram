@@ -352,6 +352,9 @@ export default function DriveApp({ mode, onToggleMode }) {
         setExpanded((current) => (current === key ? null : current));
     }
     function showDropboxJob(job) {
+        const folder = job?.parentID ? byId.get(job.parentID) : null;
+        const targetFolder =
+            folder?.type === "folder" && !isHidden(byId, folder) ? folder : null;
         openTask({
             key: "dropbox",
             type: "dropbox",
@@ -359,8 +362,12 @@ export default function DriveApp({ mode, onToggleMode }) {
                 job?.mode === "update"
                     ? { id: job.parentID, name: job.name, needsLink: false }
                     : undefined,
-            target: dropboxTask?.target ?? null,
-            targetName: dropboxTask?.targetName ?? "Drive của tôi",
+            target: job ? targetFolder?.id ?? null : dropboxTask?.target ?? null,
+            targetName: job
+                ? targetFolder
+                    ? `“${targetFolder.name}”`
+                    : "Drive của tôi"
+                : dropboxTask?.targetName ?? "Drive của tôi",
         });
     }
     const [migrationResume, setMigrationResume] = useState(false);
