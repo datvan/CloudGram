@@ -809,7 +809,7 @@ export default function DriveApp({ mode, onToggleMode }) {
                     )
                     .map((item) => item.id);
                 if (FILE_ENCRYPTION && legacyIds.length)
-                    setDialog({ type: "reencrypt", ids: legacyIds });
+                    enqueueReencrypt(legacyIds);
                 break;
             }
             case "thumbnail":
@@ -2593,17 +2593,6 @@ export default function DriveApp({ mode, onToggleMode }) {
                 onClose={() => setDialog(null)}
                 onConfirm={() => {
                     enqueueRepair(dialog.ids);
-                    setDialog(null);
-                }}
-            />
-            <ConfirmDialog
-                open={dialog?.type === "reencrypt"}
-                title="Mã hoá lại"
-                body="Tải file gốc về, mã hoá và tải lại lên. Bản gốc chưa mã hoá sẽ bị xoá sau khi bản mới được lưu."
-                confirmLabel="Mã hoá lại"
-                onClose={() => setDialog(null)}
-                onConfirm={() => {
-                    enqueueReencrypt(dialog.ids);
                     setDialog(null);
                 }}
             />
