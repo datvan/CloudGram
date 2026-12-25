@@ -301,6 +301,54 @@ export default function DriveApp({ mode, onToggleMode }) {
     const [details, setDetails] = useState(false);
     const [preview, setPreview] = useState(null);
     const [dialog, setDialog] = useState(null);
+    const [expanded, setExpanded] = useState(null);
+    const [tasks, setTasks] = useState([]);
+    const dropboxOpened = useRef(0);
+    const dropboxTask = tasks.find((task) => task.key === "dropbox");
+    const canInterrupt = !(
+        dialog ||
+        expanded ||
+        preview ||
+        menu ||
+        newMenu ||
+        sortMenu ||
+        filterMenu ||
+        labelPicker ||
+        conflict ||
+        duplicates ||
+        elsewhere ||
+        oversize ||
+        scanning ||
+        duplicateScanOpen ||
+        extracting ||
+        navOpen
+    );
+    function openTask(task, expand = true) {
+        setTasks((current) => [
+            ...current.filter((item) => item.key !== task.key),
+            task,
+        ]);
+        if (expand) setExpanded(task.key);
+    }
+    function minimizeTask() {
+        setExpanded(null);
+    }
+    function closeTask(key) {
+        setTasks((current) => current.filter((task) => task.key !== key));
+        setExpanded((current) => (current === key ? null : current));
+    }
+    function showDropboxJob(job) {
+        openTask({
+            key: "dropbox",
+            type: "dropbox",
+            update:
+                job?.mode === "update"
+                    ? { id: job.parentID, name: job.name, needsLink: false }
+                    : undefined,
+            target: dropboxTask?.target ?? null,
+            targetName: dropboxTask?.targetName ?? "Drive của tôi",
+        });
+    }
     const [migrationResume, setMigrationResume] = useState(false);
     const [migrationScan, setMigrationScan] = useState(0);
     useEffect(() => {
@@ -688,18 +736,26 @@ export default function DriveApp({ mode, onToggleMode }) {
                     ? root
                     : single;
                 const needsLink = !target.dropbox?.link;
-                if (!needsLink) startUpdate(target.id);
-                setDialog({
-                    type: "dropbox",
-                    update: { id: target.id, name: target.name, needsLink },
-                });
+                if (!needsLink) {
+                    startUpdate(target.id);
+                    minimizeTask();
+                }
+                dropboxOpened.current += 1;
+                openTask(
+                    {
+                        key: "dropbox",
+                        type: "dropbox",
+                        update: { id: target.id, name: target.name, needsLink },
+                    },
+                    needsLink,
+                );
                 break;
             }
             case "extract":
                 if (single && isArchiveFile(single)) {
                     if (extracting && extracting.id !== single.id)
                         setNotice({
-                            kind: "extractBusy",
+                            kind: "dialogNotice",
                             severity: "info",
                             text: "Đang giải nén tệp khác. Đợi xong hoặc dừng tệp đó trước.",
                         });
@@ -1556,7 +1612,7 @@ export default function DriveApp({ mode, onToggleMode }) {
 
     useEffect(() => {
         const onKey = (event) => {
-            if (dialog || preview || menu) return;
+            if (dialog || expanded || preview || menu) return;
             const tag = event.target.tagName;
             if (tag === "INPUT" || tag === "TEXTAREA") return;
             if (
@@ -1678,14 +1734,17 @@ export default function DriveApp({ mode, onToggleMode }) {
                       ? byId.get(item.parent)?.name ?? "—"
                       : "Drive của tôi";
 
-    const openDropbox = () =>
-        setDialog({
+    const openDropbox = () => {
+        dropboxOpened.current += 1;
+        openTask({
+            key: "dropbox",
             type: "dropbox",
             target: uploadTarget,
             targetName: currentFolder
                 ? `“${currentFolder.name}”`
                 : "Drive của tôi",
         });
+    };
 
     const sidebar = (
         <Sidebar
@@ -2688,11 +2747,17 @@ export default function DriveApp({ mode, onToggleMode }) {
                 }
             />
             <DropboxDialog
-                open={dialog?.type === "dropbox"}
-                target={dialog?.target ?? null}
-                targetName={dialog?.targetName}
-                update={dialog?.update}
-                onClose={() => setDialog(null)}
+                open={expanded === "dropbox"}
+                target={dropboxTask?.target ?? null}
+                targetName={dropboxTask?.targetName}
+                update={dropboxTask?.update}
+                opened={dropboxOpened.current}
+                onMinimize={minimizeTask}
+                onClose={() => closeTask("dropbox")}
+                onExpand={showDropboxJob}
+                onAttention={(job) => {
+                    if (canInterrupt) showDropboxJob(job);
+                }}
             />
             <UploadModeDialog
                 open={dialog?.type === "uploadMode"}
