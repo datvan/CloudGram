@@ -57,6 +57,7 @@ const ROUTES = {
     "GET /api/ingest/tokens": "ingest.listTokens",
     "GET /api/ingest/pubkey": "ingest.pubkey",
     "POST /api/ingest/uploads": "ingest.startUpload",
+    "POST /api/ingest/shares": "ingest.createShare",
     "GET /api/ingest/pending": "ingest.listPending",
     "POST /api/play": "play.create",
     "GET /api/shares": "shares.list",
@@ -503,6 +504,14 @@ export function createApiServer(
                 }
             }
 
+            const rawCountry = String(req.headers["cf-ipcountry"] ?? "")
+                .trim()
+                .toUpperCase();
+            const country =
+                rawCountry === "T1" ||
+                (/^[A-Z]{2}$/.test(rawCountry) && rawCountry !== "XX")
+                    ? rawCountry
+                    : "";
             request = {
                 headers: req.headers,
                 cookies: parseCookies(req.headers.cookie),
@@ -513,6 +522,7 @@ export function createApiServer(
                         req.socket.remoteAddress ??
                         "unknown",
                 ),
+                country,
                 params: found.params,
                 directUpload: found.directUpload,
                 directRead: found.directRead,

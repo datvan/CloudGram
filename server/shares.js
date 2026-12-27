@@ -42,7 +42,10 @@ export const SHARE_LIMITS = {
 
 const idRe = /^[A-Za-z0-9_-]{22}$/;
 const b64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const MAX_ACCESS_ENTRIES = 50;
 const chunkSizeOf = (share) => share.chunkSize ?? LEGACY_SHARE_CHUNK;
+const isSliceMode = (mode) =>
+    mode === "forward" || mode === "ingest" || mode === "proxy";
 
 /** What a GET handler returns to stream a file instead of JSON. */
 export class FileReply {
@@ -142,6 +145,78 @@ export class Shares {
             bytes: share.bytes,
             size: share.size ?? share.bytes,
             complete: share.complete,
+            views: share.views ?? 0,
+            lastViewedAt: share.lastViewedAt ?? null,
+            access: Array.isArray(share.access) ? share.access : [],
+        };
+    }
+
+    /**
+     * Create a permanent (or timed) slice-streamed share directly for a file
+     * uploaded through the authenticated ingest API. Uses 0 VPS disk bytes and
+     * keeps the underlying Drive message intact when the share is revoked.
+     */
+    async createForIngest({
+        user,
+        messageId,
+        bytes,
+        encryptedSize,
+        days = null,
+        meta,
+    }) {
+        if (!this.tgx || !this.owners)
+            throw new HttpError(400, "proxy_unavailable");
+        if (
+            days !== null &&
+            (!Number.isInteger(days) || days < 1 || days > SHARE_LIMITS.maxDays)
+        ) {
+            throw new HttpError(400, "bad_expiry");
+        }
+        if (
+            typeof meta?.iv !== "string" ||
+            typeof meta?.ct !== "string" ||
+            !b64.test(meta.iv) ||
+            !b64.test(meta.ct) ||
+            meta.ct.length > 32768
+        ) {
+            throw new HttpError(400, "bad_meta");
+        }
+        if (!Number.isSafeInteger(messageId) || messageId <= 0)
+            throw new HttpError(400, "bad_sources");
+        if (!this.owners.owns(user.id, messageId))
+            throw new HttpError(404, "not_found");
+
+        const mine = Object.values(this.#all).filter(
+            (s) => s.owner === user.username,
+        );
+        if (mine.length >= SHARE_LIMITS.sharesPerUser)
+            throw new HttpError(409, "too_many_shares");
+
+        const id = randomBytes(16).toString("base64url");
+        const createdAt = this.now();
+        const expiresAt = days === null ? null : createdAt + days * DAY;
+        this.#all[id] = {
+            owner: user.username,
+            ownerId: user.id,
+            mode: "ingest",
+            createdAt,
+            expiresAt,
+            bytes: 0,
+            size: bytes,
+            sources: [{ id: messageId, size: encryptedSize }],
+            meta: { iv: meta.iv, ct: meta.ct },
+            complete: true,
+            views: 0,
+            lastViewedAt: null,
+            access: [],
+        };
+        await this.db.save();
+        return {
+            id,
+            mode: "ingest",
+            complete: true,
+            createdAt,
+            expiresAt,
         };
     }
 
@@ -415,8 +490,7 @@ export class Shares {
     async complete(req, res) {
         const { user } = await this.authenticate(req, res);
         const share = this.#own(user, req.params.id);
-        if (share.mode === "forward" || share.mode === "proxy")
-            return this.#view(req.params.id, share);
+        if (isSliceMode(share.mode)) return this.#view(req.params.id, share);
         for (let i = 0; i < share.chunks; i += 1) {
             if (!(await this.db.chunkSize(req.params.id, i)))
                 throw new HttpError(409, "chunk_missing", { index: i });
@@ -445,10 +519,39 @@ export class Shares {
 
     // ----- public side ------------------------------------------------------
 
-    publicMeta(req) {
+    #recordView(share, req) {
+        const now = this.now();
+        const ip = String(req.ip || "unknown").slice(0, 64);
+        const country = String(req.country || "").slice(0, 4);
+        share.views = (share.views ?? 0) + 1;
+        share.lastViewedAt = now;
+        if (!Array.isArray(share.access)) share.access = [];
+        const existingIndex = share.access.findIndex((item) => item.ip === ip);
+        if (existingIndex >= 0) {
+            const entry = share.access.splice(existingIndex, 1)[0];
+            entry.views = (entry.views ?? 0) + 1;
+            entry.lastAt = now;
+            if (country) entry.country = country;
+            share.access.unshift(entry);
+        } else {
+            share.access.unshift({
+                ip,
+                country,
+                views: 1,
+                firstAt: now,
+                lastAt: now,
+            });
+            if (share.access.length > MAX_ACCESS_ENTRIES)
+                share.access.length = MAX_ACCESS_ENTRIES;
+        }
+    }
+
+    async publicMeta(req) {
         this.metaByIp.take(req.ip, this.now());
         const share = this.#live(req.params.id);
-        if (share.mode === "forward" || share.mode === "proxy") {
+        this.#recordView(share, req);
+        await this.db.save();
+        if (isSliceMode(share.mode)) {
             return {
                 mode: share.mode,
                 meta: share.meta,
@@ -470,7 +573,7 @@ export class Shares {
     async publicChunk(req) {
         this.chunkByIp.take(req.ip, this.now());
         const share = this.#live(req.params.id);
-        if (share.mode === "forward" || share.mode === "proxy")
+        if (isSliceMode(share.mode))
             throw new HttpError(404, "share_not_found");
         const index = Number(req.params.index);
         if (!Number.isInteger(index) || index < 0 || index >= share.chunks)
@@ -483,7 +586,7 @@ export class Shares {
     async publicSlice(req) {
         this.chunkByIp.take(req.ip, this.now());
         const share = this.#live(req.params.id);
-        if ((share.mode !== "forward" && share.mode !== "proxy") || !this.tgx)
+        if (!isSliceMode(share.mode) || !this.tgx)
             throw new HttpError(404, "share_not_found");
         const sliceIndex = Number(req.params.slice);
         if (
@@ -543,7 +646,7 @@ export class Shares {
             }
             return;
         }
-        if (share?.mode !== "proxy") await this.db.deleteShare(id);
+        if (!isSliceMode(share?.mode)) await this.db.deleteShare(id);
     }
 
     async dropOwner(username) {

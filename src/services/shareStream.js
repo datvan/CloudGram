@@ -160,7 +160,7 @@ export function createShareReader({
     const type = streamMime(meta);
     const cache = lruCache(CACHE_LIMIT);
 
-    if (mode === "forward" || mode === "proxy") {
+    if (mode === "forward" || mode === "ingest" || mode === "proxy") {
         const slices = buildProxySlices(info, meta);
         const importedKeys = new Map();
 

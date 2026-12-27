@@ -60,6 +60,11 @@ async function unseal(item, privateKey) {
         .replace(/\p{Cc}/gu, "")
         .replace(/[\\/]/g, "_")
         .trim();
+    const shareSecret =
+        typeof meta.shareSecret === "string" &&
+        /^[A-Za-z0-9_-]{32,64}$/.test(meta.shareSecret)
+            ? meta.shareSecret
+            : null;
     return {
         name: clean.length && clean.length <= 255 ? clean : "video",
         mime:
@@ -67,6 +72,7 @@ async function unseal(item, privateKey) {
                 ? meta.mime
                 : "application/octet-stream",
         enc: { v: 1, key: data.key, nonce: data.nonce, chunk, size: item.size },
+        shareSecret,
     };
 }
 
@@ -103,7 +109,10 @@ async function runImport(
                 result.acked++;
                 continue;
             }
-            const { name, mime, enc } = await unseal(item, privateKey);
+            const { name, mime, enc, shareSecret } = await unseal(
+                item,
+                privateKey,
+            );
             folder ??=
                 tree
                     .getSnapshot()
@@ -122,10 +131,21 @@ async function runImport(
                 mime,
                 createdAt: item.createdAt ?? now(),
             });
+            const share =
+                typeof item.shareId === "string" && item.shareId && shareSecret
+                    ? {
+                          id: item.shareId,
+                          secret: shareSecret,
+                          mode: "ingest",
+                          createdAt: item.createdAt ?? now(),
+                          expiresAt: null,
+                      }
+                    : undefined;
             tree.update(file.id, {
                 file_id: item.messageId,
                 sentAs: "file",
                 enc,
+                ...(share ? { share } : {}),
             });
             await tree.flush();
             result.imported++;

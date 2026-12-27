@@ -207,6 +207,7 @@ export class CloudGramApi {
         tgxDirect = false,
         tgxDirectRead = false,
         owners = tgx?.owners,
+        siteOrigin = null,
         admins = (process.env.CLOUDGRAM_ADMINS ?? "").split(","),
     }) {
         if (!pepper || pepper.length < 32)
@@ -259,6 +260,8 @@ export class CloudGramApi {
             db,
             now,
             tgx,
+            shares: this.shares,
+            siteOrigin,
             authenticate: (req, res) => this.authenticate(req, res),
         });
     }

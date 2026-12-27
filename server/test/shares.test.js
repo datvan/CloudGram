@@ -628,6 +628,28 @@ test("forward shares claim tagged encrypted copies with zero disk quota, stream 
         const blob = await reader.download();
         assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), fullPlain);
 
+        // Public meta records view count, IP, and CF-IPCountry (slice reads do not inflate views)
+        await fetch(`${pBase}/api/s/${shareId}`, {
+            headers: { "CF-Connecting-IP": "1.2.3.4", "CF-IPCountry": "VN" },
+        });
+        await fetch(`${pBase}/api/s/${shareId}`, {
+            headers: { "CF-Connecting-IP": "5.6.7.8", "CF-IPCountry": "us" },
+        });
+        await fetch(`${pBase}/api/s/${shareId}`, {
+            headers: { "CF-Connecting-IP": "1.2.3.4", "CF-IPCountry": "VN" },
+        });
+        const listed = await pCall("GET", "/api/shares");
+        assert.equal(listed.status, 200);
+        const item = listed.body.shares.find((s) => s.id === shareId);
+        // 1 initial fetch above + 3 fetches with CF headers = 4 total views
+        assert.equal(item.views, 4);
+        assert.equal(item.access[0].ip, "1.2.3.4");
+        assert.equal(item.access[0].country, "VN");
+        assert.equal(item.access[0].views, 2);
+        assert.equal(item.access[1].ip, "5.6.7.8");
+        assert.equal(item.access[1].country, "US");
+        assert.equal(item.access[1].views, 1);
+
         // Revoking a forward share deletes the forwarded copies from Telegram
         assert.equal(
             (await pCall("DELETE", `/api/shares/${shareId}`, {})).status,
@@ -639,6 +661,190 @@ test("forward shares claim tagged encrypted copies with zero disk quota, stream 
                 .status,
             404,
         );
+    } finally {
+        pServer.close();
+        await rm(pDir, { recursive: true, force: true });
+    }
+});
+
+test("POST /api/ingest/shares creates a permanent share without deleting original file on revoke", async () => {
+    const pDir = await mkdtemp(join(tmpdir(), "cg-ingest-shares-"));
+    const pDb = await new Db(pDir).open();
+    const owners = await new Owners(pDir).open();
+    const stored = new Map();
+    const deletedIds = [];
+    const tgx = new TelegramProxy({
+        owners,
+        telegram: {
+            getMe: async () => ({ id: 555001, username: "cloudgram_relay" }),
+            savePart: async () => true,
+            send: async () => {
+                throw new Error("unused");
+            },
+            getMessages: async (ids) =>
+                ids.map((id) =>
+                    stored.has(id)
+                        ? {
+                              id,
+                              document: {
+                                  id,
+                                  accessHash: 0,
+                                  fileReference: Buffer.alloc(0),
+                                  size: stored.get(id).length,
+                                  mimeType: "video/mp4",
+                                  attributes: [],
+                              },
+                          }
+                        : null,
+                ),
+            getFile: async (doc, offset, limit) =>
+                stored.get(doc.id).subarray(offset, offset + limit),
+            deleteMessages: async (ids) => {
+                deletedIds.push(...ids);
+            },
+        },
+    });
+    const pApi = new CloudGramApi({
+        db: pDb,
+        pepper: "y".repeat(40),
+        siteOrigin: ORIGIN,
+        tgx,
+        owners,
+    });
+    const pServer = createApiServer(pApi, {
+        origin: ORIGIN,
+        secureCookies: false,
+        log: { error() {} },
+    });
+    await new Promise((resolve) => pServer.listen(0, "127.0.0.1", resolve));
+    const pBase = `http://127.0.0.1:${pServer.address().port}`;
+    let pCookie = "";
+    const pCall = async (method, path, body, extraHeaders = {}) => {
+        const res = await fetch(pBase + path, {
+            method,
+            headers: {
+                ...(body ? { "Content-Type": "application/json" } : {}),
+                ...(pCookie ? { Cookie: pCookie } : {}),
+                Origin: ORIGIN,
+                ...extraHeaders,
+            },
+            body: body ? JSON.stringify(body) : undefined,
+        });
+        const set = res.headers.getSetCookie();
+        if (set.length) pCookie = set[0].split(";")[0];
+        return { status: res.status, body: await res.json() };
+    };
+
+    try {
+        const setupTok = await pApi.issueSetup("alice");
+        const kdf = { ...vault.newKdf(), iterations: 600_000 };
+        const { loginKey, kek } = await vault.deriveKeys("long password!", kdf);
+        const { wrappedDek } = await vault.createDek(kek);
+        await pCall("POST", "/api/auth/setup", {
+            token: setupTok,
+            kdf,
+            loginKey,
+            wrappedDek,
+            remember: true,
+        });
+        const alice = pDb.data.users.alice;
+        const { createHash, randomBytes } = await import("node:crypto");
+        const secretPart = randomBytes(32).toString("base64url");
+        const tokenId = "aabbccddeeff";
+        const bearer = `cgi_${tokenId}_${secretPart}`;
+        alice.ingest = {
+            publicKey: "k",
+            keyId: "kid",
+            privateBlob: { v: 1, iv: "a", ct: "b" },
+            createdAt: Date.now(),
+            tokens: [
+                {
+                    id: tokenId,
+                    label: "gateway",
+                    hash: createHash("sha256").update(secretPart).digest("hex"),
+                    createdAt: Date.now(),
+                    lastUsedAt: null,
+                },
+            ],
+            pending: [{ id: "pend1", messageId: 707 }],
+        };
+        await pDb.save();
+
+        const plain = new Uint8Array(4096).map((_, i) => (i * 19) % 251);
+        const enc = { ...fc.newFileKey(), size: plain.length };
+        const fKey = await fc.importFileKey(enc);
+        const cipher = Buffer.from(
+            await fc.encryptChunk(fKey, enc, 0, plain, true),
+        );
+        stored.set(707, cipher);
+        await owners.add(alice.id, 707);
+
+        const { key, secret } = await sc.newShareKey();
+        const meta = await sc.encryptMeta(key, {
+            name: "translated.mp4",
+            mime: "video/mp4",
+            size: plain.length,
+            parts: [{ size: plain.length, cipherSize: cipher.length, enc }],
+        });
+
+        const res = await fetch(`${pBase}/api/ingest/shares`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${bearer}`,
+            },
+            body: JSON.stringify({
+                pendingId: "pend1",
+                messageId: 707,
+                bytes: plain.length,
+                encryptedSize: cipher.length,
+                days: null,
+                meta,
+            }),
+        });
+        const created = await res.json();
+        assert.equal(res.status, 200);
+        assert.equal(created.origin, ORIGIN);
+        assert.equal(created.expiresAt, null);
+        assert.equal(alice.ingest.pending[0].shareId, created.id);
+
+        // Public reader decodes & downloads the permanent ingest share
+        const info = await (
+            await fetch(`${pBase}/api/s/${created.id}`, {
+                headers: {
+                    "CF-Connecting-IP": "9.9.9.9",
+                    "CF-IPCountry": "SG",
+                },
+            })
+        ).json();
+        assert.equal(info.mode, "ingest");
+        assert.equal(info.expiresAt, null);
+        const reader = createShareReader({
+            id: created.id,
+            info,
+            key: await sc.importShareKey(secret),
+            meta: await sc.decryptMeta(
+                await sc.importShareKey(secret),
+                info.meta,
+            ),
+            fetchSlice: async (sid, slice, offset, limit) =>
+                new Uint8Array(
+                    await (
+                        await fetch(
+                            `${pBase}/api/s/${sid}/slice/${slice}?offset=${offset}&limit=${limit}`,
+                        )
+                    ).arrayBuffer(),
+                ),
+        });
+        const blob = await reader.download();
+        assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), plain);
+
+        // Revoking an ingest share removes the share link but NEVER deletes the Drive file message
+        assert.equal(
+            (await pCall("DELETE", `/api/shares/${created.id}`, {})).status,
+            200,
+        );
+        assert.deepEqual(deletedIds, []);
     } finally {
         pServer.close();
         await rm(pDir, { recursive: true, force: true });

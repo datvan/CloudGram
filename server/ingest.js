@@ -89,11 +89,20 @@ export async function authenticateIngestToken(db, request, now = Date.now) {
 }
 
 export class Ingest {
-    constructor({ db, authenticate, now, tgx }) {
+    constructor({
+        db,
+        authenticate,
+        now,
+        tgx,
+        shares = null,
+        siteOrigin = null,
+    }) {
         this.db = db;
         this.authenticate = authenticate;
         this.now = now;
         this.tgx = tgx;
+        this.shares = shares;
+        this.siteOrigin = siteOrigin;
         this.uploads = new Map();
         this.starts = new Map();
     }
@@ -273,6 +282,50 @@ export class Ingest {
             upload.finishing = null;
             throw error;
         }
+    }
+
+    async createShare(req) {
+        const { user } = await this.token(req);
+        if (!this.shares) throw new HttpError(400, "proxy_unavailable");
+        const { pendingId, messageId, bytes, encryptedSize, meta } = req.body;
+        const days = req.body.days === undefined ? null : req.body.days;
+        const size = Number(bytes);
+        const encSize = Number(encryptedSize);
+        const msgId = Number(messageId);
+        if (
+            !Number.isSafeInteger(size) ||
+            size < 1 ||
+            !Number.isSafeInteger(encSize) ||
+            encSize !== size + Math.max(1, Math.ceil(size / 524288)) * 16
+        ) {
+            throw new HttpError(400, "ingest_bad_size");
+        }
+        if (encSize > (await this.maxEncryptedBytes()))
+            throw new HttpError(413, "file_too_large");
+
+        const created = await this.shares.createForIngest({
+            user,
+            messageId: msgId,
+            bytes: size,
+            encryptedSize: encSize,
+            days,
+            meta,
+        });
+        if (typeof pendingId === "string" && pendingId) {
+            const pending = user.ingest?.pending?.find(
+                (item) => item.id === pendingId && item.messageId === msgId,
+            );
+            if (pending) {
+                pending.shareId = created.id;
+                await this.db.save();
+            }
+        }
+        return {
+            id: created.id,
+            origin: this.siteOrigin,
+            createdAt: created.createdAt,
+            expiresAt: created.expiresAt,
+        };
     }
 
     async cancelUpload(req, res) {
