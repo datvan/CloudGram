@@ -2,14 +2,20 @@
  * Share links, owner side (the server half is server/shares.js).
  *
  * Two modes:
- *   - "proxy" (shared Telegram accounts): zero-copy, instant link. Only the
- *     owner's Telegram message pointers are registered on the server; file
- *     name, MIME, size and per-file encryption keys stay sealed inside `meta`
- *     under the random key in the link's #fragment.
- *   - "copy" (private Telegram accounts or fallback): streams plaintext from
- *     Telegram directly into 2 MiB encrypted chunks and uploads them to the
- *     VPS (via VITE_PLAY_DIRECT_URL when configured, bypassing Cloudflare).
+ *   - "forward" (private Telegram accounts, encrypted files only): performs an
+ *     internal server-side Telegram copy (`messages.SendMedia` with
+ *     `InputMediaDocument`) to the VPS relay account — 0 bytes uploaded from
+ *     the browser, 0 bytes on VPS disk, ~1–2 s for any size. Per-file keys stay
+ *     sealed inside `meta` under the random key in `#fragment`. Deleting the
+ *     original Drive file does not break the link; revoking/expiring deletes
+ *     the forwarded copy.
+ *   - "copy" (unencrypted files or fallback when relay is unreachable): streams
+ *     plaintext from Telegram into 2 MiB encrypted chunks and uploads them to
+ *     the VPS (via VITE_PLAY_DIRECT_URL when configured, bypassing Cloudflare).
  */
+import bigInt from "big-integer";
+import { Api } from "telegram";
+
 import { api, ApiError, putShareChunk } from "./api";
 import { getClient } from "./telegram";
 import { flush, getRecord, update } from "./drive";
@@ -30,14 +36,37 @@ export const shareLink = (share) =>
 export const isExpired = (share) =>
     Boolean(share?.expiresAt && share.expiresAt <= Date.now());
 
-/** True when the active session uses the VPS shared-Telegram proxy. */
-export const isProxyShareAvailable = () => {
-    try {
-        return Boolean(getClient()?.proxyUpload);
-    } catch {
-        return false;
+function randomMtprotoId() {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    bytes[0] &= 0x7f; // non-negative signed 64-bit int
+    let hex = "";
+    for (const b of bytes) hex += b.toString(16).padStart(2, "0");
+    return bigInt(hex, 16);
+}
+
+function extractSentMessageId(result) {
+    if (Number.isSafeInteger(result?.id) && result.id > 0) return result.id;
+    for (const u of result?.updates ?? []) {
+        if (
+            u?.className === "UpdateMessageID" &&
+            Number.isSafeInteger(u.id) &&
+            u.id > 0
+        ) {
+            return u.id;
+        }
     }
-};
+    for (const u of result?.updates ?? []) {
+        if (
+            u?.className === "UpdateNewMessage" &&
+            Number.isSafeInteger(u.message?.id) &&
+            u.message.id > 0
+        ) {
+            return u.message.id;
+        }
+    }
+    return null;
+}
 
 async function inspectSources(client, record) {
     const ids =
@@ -57,6 +86,7 @@ async function inspectSources(client, record) {
         return {
             id: ids[i],
             file,
+            doc: messages[i]?.media?.document ?? null,
             enc,
             plainSize,
             cipherSize: file.size,
@@ -69,6 +99,122 @@ async function inspectSources(client, record) {
             ? files[0].mimeType
             : "application/octet-stream");
     return { slices, totalPlain, mime };
+}
+
+/**
+ * Forward encrypted slices internally inside Telegram to the VPS relay
+ * account (0 MB browser upload, 0 MB VPS disk). Returns the created share view
+ * on success, or null if forwarding is unavailable so the caller falls back to
+ * copy mode.
+ */
+async function tryForwardShare({
+    client,
+    slices,
+    totalPlain,
+    mime,
+    name,
+    days,
+    key,
+    scope,
+    onProgress,
+}) {
+    if (client?.proxyUpload || !client?.invoke || !client?.getMe) return null;
+    // Never forward unencrypted plaintext files to the shared relay account.
+    if (!slices.every((s) => Boolean(s.enc) && Boolean(s.doc))) return null;
+
+    let init;
+    try {
+        init = await api.initShareForward();
+    } catch {
+        return null;
+    }
+    checkUploadScope(scope);
+
+    const me = await client.getMe().catch(() => null);
+    const sameAccount =
+        Boolean(me?.id) && String(me.id) === String(init.target?.id ?? "");
+    let peer = null;
+    if (sameAccount) {
+        peer = "me";
+    } else if (init.target?.username && client.getInputEntity) {
+        try {
+            peer = await client.getInputEntity(init.target.username);
+        } catch {
+            peer = null;
+        }
+    }
+    if (!peer) return null;
+
+    onProgress("forward", 0);
+    const hintIds = [];
+    const dmCopies = [];
+    try {
+        for (let i = 0; i < slices.length; i += 1) {
+            checkUploadScope(scope);
+            const doc = slices[i].doc;
+            const sent = await client.invoke(
+                new Api.messages.SendMedia({
+                    peer,
+                    media: new Api.InputMediaDocument({
+                        id: new Api.InputDocument({
+                            id: doc.id,
+                            accessHash: doc.accessHash,
+                            fileReference: doc.fileReference,
+                        }),
+                    }),
+                    message: `cg-share:${init.token}:${i}`,
+                    randomId: randomMtprotoId(),
+                }),
+            );
+            const sentId = extractSentMessageId(sent);
+            if (sentId) {
+                if (sameAccount) hintIds.push(sentId);
+                else dmCopies.push(sentId);
+            }
+            onProgress("forward", (i + 1) / (slices.length + 1));
+        }
+    } catch {
+        return null;
+    }
+    if (dmCopies.length && client.deleteMessages) {
+        await client
+            .deleteMessages(peer, dmCopies, { revoke: false })
+            .catch(() => {});
+    }
+
+    const forwardMeta = await encryptMeta(key, {
+        name,
+        mime,
+        size: totalPlain,
+        parts: slices.map((s) => ({
+            size: s.plainSize,
+            cipherSize: s.cipherSize,
+            enc: s.enc,
+        })),
+    });
+    checkUploadScope(scope);
+    try {
+        return await api.createShare({
+            mode: "forward",
+            token: init.token,
+            bytes: totalPlain,
+            days,
+            meta: forwardMeta,
+            expectedSizes: slices.map((s) => s.cipherSize),
+            ...(hintIds.length ? { hintIds } : {}),
+        });
+    } catch (error) {
+        // If claiming failed (e.g. relay couldn't see the message), clean up
+        // same-account tagged copies and fall back to copy mode.
+        if (sameAccount && hintIds.length && client.deleteMessages) {
+            await client
+                .deleteMessages("me", hintIds, { revoke: true })
+                .catch(() => {});
+        }
+        if (error?.code === "too_many_shares" || error?.code === "bad_size")
+            throw error;
+        return null;
+    }
 }
 
 async function persistShare(recordId, fileId, scope, share) {
@@ -174,68 +320,45 @@ function createChunkPipe({ totalSize, chunkSize, chunks, upload, onUploaded }) {
 
 /**
  * Make a public link for a file. `days` is null for a link that lasts until
- * it is removed. `onProgress(stage, fraction)` reports "proxy" (instant
- * zero-copy) or "upload" (pipelined download + encrypt + upload, 0..1).
+ * it is removed. `onProgress(stage, fraction)` reports "forward" (instant
+ * server-side Telegram copy) or "upload" (pipelined download + encrypt +
+ * upload, 0..1).
  */
 export async function createShare(record, days, onProgress = () => {}) {
     const scope = uploadScope();
     const fileId = record.file_id;
     checkUploadScope(scope);
     const client = getClient();
-    const useProxy =
-        Boolean(client?.proxyUpload) &&
-        Number.isSafeInteger(fileId) &&
-        fileId > 0;
-    onProgress(useProxy ? "proxy" : "download", 0);
+    onProgress("download", 0);
 
     const { slices, totalPlain, mime } = await inspectSources(client, record);
     checkUploadScope(scope);
     const { key, secret } = await newShareKey();
 
-    if (useProxy) {
-        const proxyMeta = await encryptMeta(key, {
-            name: record.name,
-            mime,
-            size: totalPlain,
-            parts: slices.map((s) => ({
-                size: s.plainSize,
-                cipherSize: s.cipherSize,
-                ...(s.enc ? { enc: s.enc } : {}),
-            })),
-        });
-        checkUploadScope(scope);
-        let view = null;
+    const forwarded = await tryForwardShare({
+        client,
+        slices,
+        totalPlain,
+        mime,
+        name: record.name,
+        days,
+        key,
+        scope,
+        onProgress,
+    });
+    if (forwarded) {
         try {
-            view = await api.createShare({
-                mode: "proxy",
-                bytes: totalPlain,
-                days,
-                meta: proxyMeta,
-                sources: slices.map((s) => ({ id: s.id, size: s.cipherSize })),
+            return await persistShare(record.id, fileId, scope, {
+                id: forwarded.id,
+                secret,
+                mode: "forward",
+                createdAt: forwarded.createdAt,
+                expiresAt: forwarded.expiresAt,
             });
         } catch (error) {
-            if (
-                !(
-                    error instanceof ApiError &&
-                    error.code === "proxy_unavailable"
-                )
-            )
-                throw error;
-        }
-        if (view) {
-            try {
-                return await persistShare(record.id, fileId, scope, {
-                    id: view.id,
-                    secret,
-                    mode: "proxy",
-                    createdAt: view.createdAt,
-                    expiresAt: view.expiresAt,
-                });
-            } catch (error) {
-                if (!UPLOAD_OWNER || (scope && scope === uploadScope()))
-                    await removeOnServer(view.id);
-                throw error;
-            }
+            if (!UPLOAD_OWNER || (scope && scope === uploadScope()))
+                await removeOnServer(forwarded.id);
+            throw error;
         }
     }
 

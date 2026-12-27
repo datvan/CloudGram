@@ -310,7 +310,7 @@ test("stream joins split records using each part's own key", async () => {
     assert.deepEqual(seen, ["first", "second"]);
 });
 
-test("share re-encrypts plaintext with share key in copy mode and skips bytes in proxy mode", async () => {
+test("share forwards encrypted files without uploading bytes and falls back to copy for plaintext", async () => {
     const source = await readFile(
         new URL("../../src/services/shares.js", import.meta.url),
         "utf8",
@@ -319,25 +319,49 @@ test("share re-encrypts plaintext with share key in copy mode and skips bytes in
     const plain = Uint8Array.of(9, 8, 7);
     const enc = { ...cryptoFile.newFileKey(), size: plain.length };
     const cipherLen = cryptoFile.encryptedSize(plain.length);
-    let uploaded;
-    let usedDirect;
     const body = source
         .replace(/^import [\s\S]*?;\r?\n/gm, "")
         .replace(/\bexport /g, "");
+    const fakeApi = {
+        InputDocument: class InputDocument {
+            constructor(args) {
+                Object.assign(this, args);
+            }
+        },
+        InputMediaDocument: class InputMediaDocument {
+            constructor(args) {
+                Object.assign(this, args);
+            }
+        },
+        messages: {
+            SendMedia: class SendMedia {
+                constructor(args) {
+                    Object.assign(this, args);
+                }
+            },
+        },
+    };
+    const fakeBigInt = (hex) => hex;
 
-    // Copy mode (private client): streams decrypted bytes into share chunks with direct key
-    const copyCreate = vm.runInNewContext(`${body}\ncreateShare`, {
+    // 1. Encrypted file on private client -> internal Telegram forward (0 bytes downloaded/uploaded)
+    let sentMedia;
+    let forwardPayload;
+    const forwardCreate = vm.runInNewContext(`${body}\ncreateShare`, {
         ...shareCrypto,
         encryptedSize: cryptoFile.encryptedSize,
+        Api: fakeApi,
+        bigInt: fakeBigInt,
+        crypto,
         Blob,
         Uint8Array,
         Map,
         Set,
         Math,
         Number,
+        String,
+        Boolean,
         Promise,
         Error,
-        ApiError: class ApiError extends Error {},
         PLAY_DIRECT: "https://up.test:8444",
         UPLOAD_OWNER: true,
         uploadScope: () => ({}),
@@ -345,21 +369,132 @@ test("share re-encrypts plaintext with share key in copy mode and skips bytes in
         messagesOf: (r) => [r.file_id],
         locate: (m) => m.file,
         getClient: () => ({
+            getMe: async () => ({ id: 9001 }),
+            getInputEntity: async (u) => ({ peer: u }),
             getMessages: async () => [
                 {
                     id: 1,
-                    media: { file: { size: cipherLen, mimeType: "video/mp4" } },
+                    media: {
+                        file: { size: cipherLen, mimeType: "video/mp4" },
+                        document: {
+                            id: 42,
+                            accessHash: 7,
+                            fileReference: new Uint8Array(1),
+                        },
+                    },
+                },
+            ],
+            invoke: async (req) => {
+                sentMedia = req;
+                return { id: 888 };
+            },
+            deleteMessages: async () => {},
+        }),
+        downloadEncrypted: async () => {
+            throw new Error("forward share must not download bytes");
+        },
+        downloadParts: async () => {
+            throw new Error("forward share must not download bytes");
+        },
+        api: {
+            initShareForward: async () => ({
+                token: "tok123",
+                target: { id: "555001", username: "cloudgram_relay" },
+            }),
+            createShare: async (payload) => {
+                forwardPayload = payload;
+                return {
+                    id: "fshare",
+                    mode: "forward",
+                    complete: true,
+                    createdAt: 1,
+                    expiresAt: null,
+                };
+            },
+            completeShare: async () => {
+                throw new Error("forward share completes immediately");
+            },
+        },
+        putShareChunk: async () => {
+            throw new Error("forward share must not upload chunks");
+        },
+        getRecord: () => ({ file_id: 1 }),
+        update() {},
+        flush: async () => {},
+    });
+    const fShare = await forwardCreate(
+        { id: "record", file_id: 1, name: "clip.mp4", enc },
+        7,
+    );
+    assert.equal(fShare.mode, "forward");
+    assert.equal(sentMedia.message, "cg-share:tok123:0");
+    assert.equal(forwardPayload.mode, "forward");
+    assert.equal(forwardPayload.token, "tok123");
+    assert.deepEqual(structuredClone(forwardPayload.expectedSizes), [
+        cipherLen,
+    ]);
+    const fKey = await shareCrypto.importShareKey(fShare.secret);
+    const decoded = await shareCrypto.decryptMeta(fKey, forwardPayload.meta);
+    assert.equal(decoded.name, "clip.mp4");
+    assert.deepEqual(decoded.parts[0].enc, enc);
+
+    // 2. Unencrypted file -> NEVER calls initShareForward; uses copy mode with direct upload key
+    let uploaded;
+    let usedDirect;
+    let initCalled = false;
+    const copyCreate = vm.runInNewContext(`${body}\ncreateShare`, {
+        ...shareCrypto,
+        encryptedSize: cryptoFile.encryptedSize,
+        Api: fakeApi,
+        bigInt: fakeBigInt,
+        crypto,
+        Blob,
+        Uint8Array,
+        Map,
+        Set,
+        Math,
+        Number,
+        String,
+        Boolean,
+        Promise,
+        Error,
+        PLAY_DIRECT: "https://up.test:8444",
+        UPLOAD_OWNER: true,
+        uploadScope: () => ({}),
+        checkUploadScope: () => {},
+        messagesOf: (r) => [r.file_id],
+        locate: (m) => m.file,
+        getClient: () => ({
+            getMe: async () => ({ id: 9001 }),
+            invoke: async () => {
+                throw new Error("must not forward plaintext");
+            },
+            getMessages: async () => [
+                {
+                    id: 1,
+                    media: {
+                        file: { size: plain.length, mimeType: "video/mp4" },
+                        document: {
+                            id: 42,
+                            accessHash: 7,
+                            fileReference: new Uint8Array(1),
+                        },
+                    },
                 },
             ],
         }),
-        downloadEncrypted: async (_c, _f, _e, { write, onProgress }) => {
+        downloadEncrypted: async () => {
+            throw new Error("unexpected encrypted download");
+        },
+        downloadParts: async (_c, _f, { write, onProgress }) => {
             await write(plain, 0);
             onProgress?.(plain.length);
         },
-        downloadParts: async () => {
-            throw new Error("unexpected plain download");
-        },
         api: {
+            initShareForward: async () => {
+                initCalled = true;
+                throw new Error("must not init forward for plaintext");
+            },
             createShare: async () => ({
                 id: "share",
                 mode: "copy",
@@ -378,83 +513,13 @@ test("share re-encrypts plaintext with share key in copy mode and skips bytes in
         flush: async () => {},
     });
     const share = await copyCreate(
-        { id: "record", file_id: 1, name: "file.mp4", enc },
+        { id: "record", file_id: 1, name: "plain.mp4" },
         null,
     );
+    assert.equal(initCalled, false);
     assert.equal(share.mode, "copy");
     assert.equal(usedDirect.url, "https://up.test:8444");
     assert.equal(usedDirect.key, "ukey");
     const key = await shareCrypto.importShareKey(share.secret);
     assert.deepEqual(await shareCrypto.decryptChunk(key, 0, uploaded), plain);
-
-    // Proxy mode (shared Telegram client): zero-copy, never downloads or uploads bytes
-    let proxyPayload;
-    const proxyCreate = vm.runInNewContext(`${body}\ncreateShare`, {
-        ...shareCrypto,
-        encryptedSize: cryptoFile.encryptedSize,
-        Blob,
-        Uint8Array,
-        Map,
-        Set,
-        Math,
-        Number,
-        Promise,
-        Error,
-        ApiError: class ApiError extends Error {},
-        PLAY_DIRECT: "",
-        UPLOAD_OWNER: true,
-        uploadScope: () => ({}),
-        checkUploadScope: () => {},
-        messagesOf: (r) => [r.file_id],
-        locate: (m) => m.file,
-        getClient: () => ({
-            proxyUpload: () => {},
-            getMessages: async () => [
-                {
-                    id: 1,
-                    media: { file: { size: cipherLen, mimeType: "video/mp4" } },
-                },
-            ],
-        }),
-        downloadEncrypted: async () => {
-            throw new Error("proxy share must not download bytes");
-        },
-        downloadParts: async () => {
-            throw new Error("proxy share must not download bytes");
-        },
-        api: {
-            createShare: async (payload) => {
-                proxyPayload = payload;
-                return {
-                    id: "pshare",
-                    mode: "proxy",
-                    complete: true,
-                    createdAt: 1,
-                    expiresAt: null,
-                };
-            },
-            completeShare: async () => {
-                throw new Error("proxy share completes immediately");
-            },
-        },
-        putShareChunk: async () => {
-            throw new Error("proxy share must not upload chunks");
-        },
-        getRecord: () => ({ file_id: 1 }),
-        update() {},
-        flush: async () => {},
-    });
-    const pShare = await proxyCreate(
-        { id: "record", file_id: 1, name: "clip.mp4", enc },
-        7,
-    );
-    assert.equal(pShare.mode, "proxy");
-    assert.equal(proxyPayload.mode, "proxy");
-    assert.deepEqual(structuredClone(proxyPayload.sources), [
-        { id: 1, size: cipherLen },
-    ]);
-    const pKey = await shareCrypto.importShareKey(pShare.secret);
-    const decoded = await shareCrypto.decryptMeta(pKey, proxyPayload.meta);
-    assert.equal(decoded.name, "clip.mp4");
-    assert.deepEqual(decoded.parts[0].enc, enc);
 });

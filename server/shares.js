@@ -99,6 +99,7 @@ export class Shares {
         this.tgx = tgx;
         this.owners = owners;
         this.uploadKeys = new Map();
+        this.forwardTokens = new Map();
         this.metaByIp = new Window(300, 15 * 60 * 1000);
         this.chunkByIp = new Window(6000, 15 * 60 * 1000);
     }
@@ -173,18 +174,47 @@ export class Shares {
         for (const [id, entry] of this.uploadKeys) {
             if (entry.owner === username) this.uploadKeys.delete(id);
         }
+        for (const [token, entry] of this.forwardTokens) {
+            if (entry.owner === username) this.forwardTokens.delete(token);
+        }
     }
 
     // ----- owner side -------------------------------------------------------
 
     /**
-     * Reserve a copy share before its chunks arrive, or create an instant
-     * zero-copy proxy share backed by the owner's shared-Telegram messages.
+     * Issue a short-lived one-time token and return the VPS shared Telegram
+     * identity so a private-Telegram browser can do an internal server-side
+     * copy of an encrypted file without uploading bytes to the VPS.
+     */
+    async forwardInit(req, res) {
+        const { user } = await this.authenticate(req, res);
+        if (!this.tgx || !this.owners)
+            throw new HttpError(400, "proxy_unavailable");
+        let target;
+        try {
+            target = await this.tgx.getRelayTarget();
+        } catch (error) {
+            if (error instanceof HttpError && error.status === 503)
+                throw new HttpError(400, "proxy_unavailable");
+            throw error;
+        }
+        const token = randomBytes(16).toString("base64url");
+        this.forwardTokens.set(token, {
+            owner: user.username,
+            ownerId: user.id,
+            expiresAt: this.now() + 2 * 60 * 1000,
+        });
+        return { token, target };
+    }
+
+    /**
+     * Reserve a copy share before its chunks arrive, or claim an internally
+     * forwarded encrypted copy on the VPS's shared Telegram account.
      */
     async create(req, res) {
         const { user } = await this.authenticate(req, res);
         const mode = req.body.mode ?? "copy";
-        if (mode !== "copy" && mode !== "proxy")
+        if (mode !== "copy" && mode !== "forward")
             throw new HttpError(400, "bad_mode");
         const bytes = Number(req.body.bytes);
         if (
@@ -214,35 +244,45 @@ export class Shares {
             throw new HttpError(400, "bad_meta");
         }
 
-        if (mode === "proxy") {
+        if (mode === "forward") {
             if (!this.tgx || !this.owners)
                 throw new HttpError(400, "proxy_unavailable");
-            const rawSources = req.body.sources;
+            const token = req.body.token;
+            const grant =
+                typeof token === "string"
+                    ? this.forwardTokens.get(token)
+                    : null;
             if (
-                !Array.isArray(rawSources) ||
-                rawSources.length < 1 ||
-                rawSources.length > SHARE_LIMITS.maxSources
+                !grant ||
+                grant.owner !== user.username ||
+                grant.expiresAt <= this.now()
+            ) {
+                if (typeof token === "string") this.forwardTokens.delete(token);
+                throw new HttpError(400, "bad_token");
+            }
+            this.forwardTokens.delete(token);
+
+            const rawSizes = req.body.expectedSizes;
+            if (
+                !Array.isArray(rawSizes) ||
+                rawSizes.length < 1 ||
+                rawSizes.length > SHARE_LIMITS.maxSources
             ) {
                 throw new HttpError(400, "bad_sources");
             }
-            const sources = [];
+            const expectedSizes = [];
             let storedBytes = 0;
-            for (const item of rawSources) {
-                const msgId = Number(item?.id);
-                const size = Number(item?.size);
+            for (const item of rawSizes) {
+                const size = Number(item);
                 if (
-                    !Number.isSafeInteger(msgId) ||
-                    msgId <= 0 ||
                     !Number.isSafeInteger(size) ||
-                    size < 0 ||
+                    size < 16 ||
                     size > SHARE_LIMITS.maxSourceBytes
                 ) {
                     throw new HttpError(400, "bad_sources");
                 }
-                if (!this.owners.owns(user.id, msgId))
-                    throw new HttpError(404, "not_found");
                 storedBytes += size;
-                sources.push({ id: msgId, size });
+                expectedSizes.push(size);
             }
             // Account for per-512 KiB GCM tag overhead on encrypted files.
             const maxStored =
@@ -255,11 +295,34 @@ export class Shares {
                 });
             }
 
+            const mineBefore = Object.values(this.#all).filter(
+                (s) => s.owner === user.username,
+            );
+            if (mineBefore.length >= SHARE_LIMITS.sharesPerUser)
+                throw new HttpError(409, "too_many_shares");
+
+            const hintIds = Array.isArray(req.body.hintIds)
+                ? req.body.hintIds.map(Number)
+                : [];
+            const sources = await this.tgx.claimForwarded(
+                user.id,
+                token,
+                expectedSizes,
+                hintIds,
+            );
+
             const mine = Object.values(this.#all).filter(
                 (s) => s.owner === user.username,
             );
-            if (mine.length >= SHARE_LIMITS.sharesPerUser)
+            if (mine.length >= SHARE_LIMITS.sharesPerUser) {
+                await this.tgx
+                    .deleteMessages(
+                        user.id,
+                        sources.map((s) => s.id),
+                    )
+                    .catch(() => {});
                 throw new HttpError(409, "too_many_shares");
+            }
 
             const id = randomBytes(16).toString("base64url");
             const createdAt = this.now();
@@ -267,7 +330,7 @@ export class Shares {
             this.#all[id] = {
                 owner: user.username,
                 ownerId: user.id,
-                mode: "proxy",
+                mode: "forward",
                 createdAt,
                 expiresAt,
                 bytes: 0,
@@ -279,7 +342,7 @@ export class Shares {
             await this.db.save();
             return {
                 id,
-                mode: "proxy",
+                mode: "forward",
                 complete: true,
                 createdAt,
                 expiresAt,
@@ -352,7 +415,8 @@ export class Shares {
     async complete(req, res) {
         const { user } = await this.authenticate(req, res);
         const share = this.#own(user, req.params.id);
-        if (share.mode === "proxy") return this.#view(req.params.id, share);
+        if (share.mode === "forward" || share.mode === "proxy")
+            return this.#view(req.params.id, share);
         for (let i = 0; i < share.chunks; i += 1) {
             if (!(await this.db.chunkSize(req.params.id, i)))
                 throw new HttpError(409, "chunk_missing", { index: i });
@@ -384,9 +448,9 @@ export class Shares {
     publicMeta(req) {
         this.metaByIp.take(req.ip, this.now());
         const share = this.#live(req.params.id);
-        if (share.mode === "proxy") {
+        if (share.mode === "forward" || share.mode === "proxy") {
             return {
-                mode: "proxy",
+                mode: share.mode,
                 meta: share.meta,
                 sources: share.sources.map((s) => ({ size: s.size })),
                 createdAt: share.createdAt,
@@ -406,7 +470,8 @@ export class Shares {
     async publicChunk(req) {
         this.chunkByIp.take(req.ip, this.now());
         const share = this.#live(req.params.id);
-        if (share.mode === "proxy") throw new HttpError(404, "share_not_found");
+        if (share.mode === "forward" || share.mode === "proxy")
+            throw new HttpError(404, "share_not_found");
         const index = Number(req.params.index);
         if (!Number.isInteger(index) || index < 0 || index >= share.chunks)
             throw new HttpError(404, "share_not_found");
@@ -418,7 +483,7 @@ export class Shares {
     async publicSlice(req) {
         this.chunkByIp.take(req.ip, this.now());
         const share = this.#live(req.params.id);
-        if (share.mode !== "proxy" || !this.tgx)
+        if ((share.mode !== "forward" && share.mode !== "proxy") || !this.tgx)
             throw new HttpError(404, "share_not_found");
         const sliceIndex = Number(req.params.slice);
         if (
@@ -467,6 +532,17 @@ export class Shares {
         this.uploadKeys.delete(id);
         delete this.#all[id];
         await this.db.save();
+        if (share?.mode === "forward") {
+            if (this.tgx && share.ownerId && share.sources?.length) {
+                await this.tgx
+                    .deleteMessages(
+                        share.ownerId,
+                        share.sources.map((s) => s.id),
+                    )
+                    .catch(() => {});
+            }
+            return;
+        }
         if (share?.mode !== "proxy") await this.db.deleteShare(id);
     }
 
@@ -480,6 +556,9 @@ export class Shares {
         const now = this.now();
         this.metaByIp.sweep(now);
         this.chunkByIp.sweep(now);
+        for (const [token, grant] of this.forwardTokens) {
+            if (grant.expiresAt <= now) this.forwardTokens.delete(token);
+        }
         for (const [id, share] of Object.entries(this.#all)) {
             const expired = share.expiresAt && share.expiresAt <= now;
             const abandoned =

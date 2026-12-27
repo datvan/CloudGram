@@ -47,6 +47,7 @@ const ROUTES = {
     "POST /api/vault/thumbs/delete": "deleteThumbs",
     "POST /api/lease": "lease",
     "POST /api/lease/release": "release",
+    "POST /api/shares/forward/init": "shares.forwardInit",
     "POST /api/shares": "shares.create",
     "POST /api/dropbox/resolve": "dropbox.resolve",
     "POST /api/dropbox/list": "dropbox.list",

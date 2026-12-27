@@ -118,6 +118,7 @@ export const api = {
             AbortSignal.timeout(6_000),
         ),
     release: (browserId) => request("POST", "/lease/release", { browserId }),
+    initShareForward: () => request("POST", "/shares/forward/init", {}),
     createShare: (body) => request("POST", "/shares", body),
     completeShare: (id) => request("POST", `/shares/${id}/complete`),
     deleteShare: (id) => request("DELETE", `/shares/${id}`),

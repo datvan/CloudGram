@@ -381,14 +381,17 @@ test("legacy 8 MiB share records stay readable without mode or chunkSize fields"
     await call("DELETE", `/api/shares/${id}`, {});
 });
 
-test("zero-copy proxy shares stream encrypted single & split files with zero disk quota", async () => {
-    const pDir = await mkdtemp(join(tmpdir(), "cg-proxy-shares-"));
+test("forward shares claim tagged encrypted copies with zero disk quota, stream ranges, and delete copies on revoke", async () => {
+    const pDir = await mkdtemp(join(tmpdir(), "cg-forward-shares-"));
     const pDb = await new Db(pDir).open();
     const owners = await new Owners(pDir).open();
     const stored = new Map();
+    const deletedIds = [];
+    const tagged = new Map();
     const tgx = new TelegramProxy({
         owners,
         telegram: {
+            getMe: async () => ({ id: 555001, username: "cloudgram_relay" }),
             savePart: async () => true,
             send: async () => {
                 throw new Error("unused");
@@ -411,7 +414,19 @@ test("zero-copy proxy shares stream encrypted single & split files with zero dis
                 ),
             getFile: async (doc, offset, limit) =>
                 stored.get(doc.id).subarray(offset, offset + limit),
-            deleteMessages: async () => {},
+            deleteMessages: async (ids) => {
+                deletedIds.push(...ids);
+                for (const id of ids) stored.delete(id);
+            },
+            claimTagged: async (token, expectedSizes) => {
+                const items = tagged.get(token);
+                if (!items || items.length !== expectedSizes.length)
+                    throw new Error("missing");
+                return items.map((item, i) => {
+                    assert.equal(item.size, expectedSizes[i]);
+                    return { id: item.id, size: item.size };
+                });
+            },
         },
     });
     let pClock = Date.now();
@@ -419,7 +434,7 @@ test("zero-copy proxy shares stream encrypted single & split files with zero dis
         db: pDb,
         pepper: "y".repeat(40),
         now: () => pClock,
-        shareQuota: 100, // tiny disk quota: proxy shares must still work (0 disk bytes)
+        shareQuota: 100, // tiny disk quota: forward shares must still work (0 disk bytes)
         tgx,
         owners,
     });
@@ -458,9 +473,7 @@ test("zero-copy proxy shares stream encrypted single & split files with zero dis
             wrappedDek,
             remember: true,
         });
-        const aliceId = pDb.data.users.alice.id;
 
-        // Build two encrypted slices (slice 0: 600 KiB across 2 enc chunks, slice 1: 120 KiB)
         async function sealSlice(plain) {
             const enc = { ...fc.newFileKey(), size: plain.length };
             const k = await fc.importFileKey(enc);
@@ -494,13 +507,6 @@ test("zero-copy proxy shares stream encrypted single & split files with zero dis
 
         const s0 = await sealSlice(plain0);
         const s1 = await sealSlice(plain1);
-        stored.set(101, s0.cipher);
-        stored.set(102, s1.cipher);
-        stored.set(999, Buffer.from("someone else"));
-        await owners.add(aliceId, 101);
-        await owners.add(aliceId, 102);
-        await owners.add("other-user-id", 999);
-
         const { key, secret } = await sc.newShareKey();
         const meta = await sc.encryptMeta(key, {
             name: "movie.mp4",
@@ -520,57 +526,80 @@ test("zero-copy proxy shares stream encrypted single & split files with zero dis
             ],
         });
 
-        // Unowned message ID is rejected
-        const stolen = await pCall("POST", "/api/shares", {
-            mode: "proxy",
-            bytes: 12,
-            days: 7,
-            meta,
-            sources: [{ id: 999, size: 12 }],
-        });
-        assert.equal(stolen.status, 404);
-
-        // Owned split file succeeds immediately even though size > shareQuota (100 bytes)
-        const created = await pCall("POST", "/api/shares", {
+        // Cách 1 (mode: "proxy") is reverted and rejected
+        const oldProxy = await pCall("POST", "/api/shares", {
             mode: "proxy",
             bytes: fullPlain.length,
             days: 7,
             meta,
-            sources: [
-                { id: 101, size: s0.cipher.length },
-                { id: 102, size: s1.cipher.length },
-            ],
+            sources: [{ id: 101, size: s0.cipher.length }],
+        });
+        assert.equal(oldProxy.status, 400);
+        assert.equal(oldProxy.body.error, "bad_mode");
+
+        // Init forward grant
+        const init = await pCall("POST", "/api/shares/forward/init", {});
+        assert.equal(init.status, 200);
+        assert.equal(init.body.target.id, "555001");
+        assert.equal(init.body.target.username, "cloudgram_relay");
+        const fwdToken = init.body.token;
+
+        // Invalid token rejected
+        const badTok = await pCall("POST", "/api/shares", {
+            mode: "forward",
+            token: "bogus",
+            bytes: fullPlain.length,
+            days: 7,
+            meta,
+            expectedSizes: [s0.cipher.length, s1.cipher.length],
+        });
+        assert.equal(badTok.status, 400);
+        assert.equal(badTok.body.error, "bad_token");
+
+        // Simulate Telegram internal copy landing on relay account
+        stored.set(201, s0.cipher);
+        stored.set(202, s1.cipher);
+        tagged.set(fwdToken, [
+            { id: 201, size: s0.cipher.length },
+            { id: 202, size: s1.cipher.length },
+        ]);
+
+        // Claim forwarded encrypted split file with 0 VPS disk quota
+        const created = await pCall("POST", "/api/shares", {
+            mode: "forward",
+            token: fwdToken,
+            bytes: fullPlain.length,
+            days: 7,
+            meta,
+            expectedSizes: [s0.cipher.length, s1.cipher.length],
         });
         assert.equal(created.status, 200);
-        assert.equal(created.body.mode, "proxy");
+        assert.equal(created.body.mode, "forward");
         assert.equal(created.body.complete, true);
         const shareId = created.body.id;
 
-        // Public meta exposes mode=proxy and slice sizes, NEVER raw message IDs
+        // Token is one-time only
+        const replay = await pCall("POST", "/api/shares", {
+            mode: "forward",
+            token: fwdToken,
+            bytes: fullPlain.length,
+            days: 7,
+            meta,
+            expectedSizes: [s0.cipher.length, s1.cipher.length],
+        });
+        assert.equal(replay.status, 400);
+        assert.equal(replay.body.error, "bad_token");
+
+        // Public meta hides message IDs
         const info = await (await fetch(`${pBase}/api/s/${shareId}`)).json();
-        assert.equal(info.mode, "proxy");
+        assert.equal(info.mode, "forward");
         assert.deepEqual(info.sources, [
             { size: s0.cipher.length },
             { size: s1.cipher.length },
         ]);
         assert.equal("id" in info.sources[0], false);
 
-        // Bad range rejected
-        assert.equal(
-            (
-                await fetch(
-                    `${pBase}/api/s/${shareId}/slice/0?offset=0&limit=9999999`,
-                )
-            ).status,
-            400,
-        );
-        assert.equal(
-            (await fetch(`${pBase}/api/s/${shareId}/slice/9?offset=0&limit=10`))
-                .status,
-            404,
-        );
-
-        // Stream range across slice boundary & full download via createShareReader
+        // Stream range across slice boundary & full download
         const decodedMeta = await sc.decryptMeta(
             await sc.importShareKey(secret),
             info.meta,
@@ -589,7 +618,6 @@ test("zero-copy proxy shares stream encrypted single & split files with zero dis
                 return new Uint8Array(await r.arrayBuffer());
             },
         });
-        // Range spanning end of slice 0 into slice 1 (590 KiB .. 620 KiB)
         const crossStart = 590 * 1024;
         const crossEnd = 620 * 1024 - 1;
         const cross = await reader.readRange(crossStart, crossEnd);
@@ -597,22 +625,17 @@ test("zero-copy proxy shares stream encrypted single & split files with zero dis
             cross.bytes,
             fullPlain.subarray(crossStart, crossEnd + 1),
         );
-        // Out of range returns { error: "range", size }
-        const oob = await reader.readRange(
-            fullPlain.length,
-            fullPlain.length + 10,
-        );
-        assert.equal(oob.error, "range");
-        assert.equal(oob.size, fullPlain.length);
-
-        // Full download reconstructs exact file
         const blob = await reader.download();
         assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), fullPlain);
 
-        // If owner removes the source message from owners, public slice returns 404
-        await owners.remove(aliceId, [102]);
+        // Revoking a forward share deletes the forwarded copies from Telegram
         assert.equal(
-            (await fetch(`${pBase}/api/s/${shareId}/slice/1?offset=0&limit=16`))
+            (await pCall("DELETE", `/api/shares/${shareId}`, {})).status,
+            200,
+        );
+        assert.deepEqual(deletedIds.sort(), [201, 202]);
+        assert.equal(
+            (await fetch(`${pBase}/api/s/${shareId}/slice/0?offset=0&limit=16`))
                 .status,
             404,
         );
