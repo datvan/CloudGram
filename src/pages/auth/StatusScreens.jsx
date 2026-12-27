@@ -81,11 +81,55 @@ function describeAgent(agent) {
 export function LeaseScreen() {
     const { lease, notice } = useSelector((state) => state.auth);
     const [asked, setAsked] = useState(false);
-    const waiting = lease?.status === "waiting" || asked;
+    const [reconnecting, setReconnecting] = useState(false);
+    const disconnected = lease?.status === "disconnected";
+    const waiting = !disconnected && (lease?.status === "waiting" || asked);
 
     function takeOver() {
         setAsked(true);
         acquireLease(true);
+    }
+
+    async function reconnectNow() {
+        setReconnecting(true);
+        try {
+            await acquireLease(false);
+        } finally {
+            setReconnecting(false);
+        }
+    }
+
+    if (disconnected) {
+        return (
+            <AuthShell
+                title="Mất kết nối tới CloudGram"
+                subtitle={notice ?? "Mất kết nối tới máy chủ CloudGram."}
+            >
+                <Stack spacing={2}>
+                    <Alert
+                        severity="info"
+                        icon={<CircularProgress size={18} />}
+                    >
+                        Đang tự động kết nối lại khi có mạng…
+                    </Alert>
+                    <Typography variant="body2" color="text.secondary">
+                        CloudGram tạm ngắt phiên Telegram để tránh xung đột phiên
+                        khi mất kết nối. Không có thiết bị nào khác đang chiếm
+                        tài khoản của bạn.
+                    </Typography>
+                    <Stack direction="row" justifyContent="space-between">
+                        <Button onClick={logout}>Đăng xuất</Button>
+                        <Button
+                            variant="contained"
+                            onClick={reconnectNow}
+                            disabled={reconnecting}
+                        >
+                            Thử kết nối lại
+                        </Button>
+                    </Stack>
+                </Stack>
+            </AuthShell>
+        );
     }
 
     return (
@@ -117,7 +161,7 @@ export function LeaseScreen() {
                         severity="info"
                         icon={<CircularProgress size={18} />}
                     >
-                        Đang chờ thiết bị kia ngắt kết nối (tối đa khoảng 30
+                        Đang chờ thiết bị kia ngắt kết nối (tối đa khoảng 45
                         giây)…
                     </Alert>
                 )}
