@@ -12,25 +12,34 @@ import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
 
 import AuthShell from "../auth/AuthShell";
 import { FileIcon } from "../../components/drive/FileIcon";
-import { api, describeError, getShareChunk } from "../../services/api";
+import { STREAM_GUARD } from "../../config/security";
 import {
-    decryptChunk,
-    decryptMeta,
-    importShareKey,
-} from "../../services/shareCrypto";
+    api,
+    describeError,
+    getShareChunk,
+    getShareSlice,
+} from "../../services/api";
+import { decryptMeta, importShareKey } from "../../services/shareCrypto";
+import {
+    createShareReader,
+    shareMediaKind,
+    shareStreamUrl,
+    startShareStreaming,
+} from "../../services/shareStream";
 import { saveBlob } from "../../utils/downloadFile";
 import { formatDateTime, formatSize } from "../../utils/format";
-
-const PARALLEL = 4;
 
 /**
  * The page behind a share link: no account, no Telegram. The key comes from
  * the #fragment, which the browser never sends anywhere, so the file is
- * decrypted here.
+ * decrypted here — streamed chunk-by-chunk for video/audio preview, or
+ * assembled on demand for download.
  */
 export default function SharePage() {
     const [state, setState] = useState({ phase: "loading" });
     const [progress, setProgress] = useState(null);
+    const [streamState, setStreamState] = useState("idle"); // idle | starting | ready | unavailable
+    const [mediaError, setMediaError] = useState(false);
 
     useEffect(() => {
         const id = window.location.pathname.split("/")[2];
@@ -55,42 +64,56 @@ export default function SharePage() {
                         "Link không đúng hoặc đã bị cắt mất một phần.",
                     );
                 }
-                setState({ phase: "ready", id, key, info, meta });
+                const reader = createShareReader({
+                    id,
+                    info,
+                    key,
+                    meta,
+                    fetchChunk: getShareChunk,
+                    fetchSlice: getShareSlice,
+                });
+                const kind = shareMediaKind(meta);
+                setState({ phase: "ready", id, info, meta, reader, kind });
             } catch (e) {
                 setState({ phase: "error", text: describeError(e) });
             }
         })();
     }, []);
 
+    useEffect(() => {
+        if (state.phase !== "ready") return undefined;
+        if (state.kind !== "video" && state.kind !== "audio") return undefined;
+        if (!state.meta.size) return undefined;
+        let cancelled = false;
+        setStreamState("starting");
+        setMediaError(false);
+        const handle = startShareStreaming(
+            state.reader,
+            state.id,
+            STREAM_GUARD,
+        );
+        handle.ready.then((ok) => {
+            if (!cancelled) setStreamState(ok ? "ready" : "unavailable");
+        });
+        return () => {
+            cancelled = true;
+            handle.stop();
+        };
+    }, [state.phase, state.id, state.kind, state.meta, state.reader]);
+
     async function download() {
-        const { id, key, info, meta } = state;
-        const parts = new Array(info.chunks);
-        let next = 0;
-        let done = 0;
+        const { meta, reader } = state;
         setProgress(0);
+        setState((prev) => ({ ...prev, downloadError: null }));
         try {
-            const worker = async () => {
-                while (next < info.chunks) {
-                    const index = next++;
-                    const sealed = await getShareChunk(id, index);
-                    parts[index] = await decryptChunk(key, index, sealed);
-                    done += 1;
-                    setProgress(done / info.chunks);
-                }
-            };
-            await Promise.all(
-                Array.from({ length: Math.min(PARALLEL, info.chunks) }, worker),
+            const blob = await reader.download((fraction) =>
+                setProgress(fraction),
             );
-            const blob = new Blob(parts, {
-                type: meta.mime || "application/octet-stream",
-            });
-            if (blob.size !== meta.size)
-                throw new Error("Tệp tải về không đủ dung lượng.");
             saveBlob(blob, meta.name);
             setProgress(null);
         } catch (e) {
             setProgress(null);
-            setState({ ...state, downloadError: describeError(e) });
+            setState((prev) => ({ ...prev, downloadError: describeError(e) }));
         }
     }
 
@@ -109,10 +132,15 @@ export default function SharePage() {
         );
     }
 
-    const { meta, info } = state;
+    const { id, meta, info, kind } = state;
+    const isMedia = (kind === "video" || kind === "audio") && meta.size > 0;
+    const mediaSrc = isMedia ? shareStreamUrl(id, meta.name) : null;
     const record = { type: "file", name: meta.name, mime: meta.mime };
     return (
-        <AuthShell title="Tệp được chia sẻ với bạn">
+        <AuthShell
+            title="Tệp được chia sẻ với bạn"
+            maxWidth={kind === "video" ? 760 : 448}
+        >
             <Stack spacing={2}>
                 <Stack direction="row" spacing={2} alignItems="center">
                     <FileIcon record={record} size={40} />
@@ -125,6 +153,58 @@ export default function SharePage() {
                         </Typography>
                     </Box>
                 </Stack>
+                {isMedia && streamState === "starting" && (
+                    <Box>
+                        <Typography
+                            variant="body2"
+                            color="text.secondary"
+                            sx={{ mb: 0.5 }}
+                        >
+                            Đang chuẩn bị trình phát xem nhanh…
+                        </Typography>
+                        <LinearProgress />
+                    </Box>
+                )}
+                {isMedia && streamState === "ready" && !mediaError && (
+                    <Box
+                        sx={{
+                            borderRadius: 2,
+                            overflow: "hidden",
+                            bgcolor: kind === "video" ? "#000" : "action.hover",
+                            p: kind === "audio" ? 1.5 : 0,
+                        }}
+                    >
+                        {kind === "video" ? (
+                            <video
+                                controls
+                                playsInline
+                                preload="metadata"
+                                src={mediaSrc}
+                                onError={() => setMediaError(true)}
+                                style={{
+                                    display: "block",
+                                    width: "100%",
+                                    maxHeight: "65vh",
+                                }}
+                            />
+                        ) : (
+                            <audio
+                                controls
+                                preload="metadata"
+                                src={mediaSrc}
+                                onError={() => setMediaError(true)}
+                                style={{ display: "block", width: "100%" }}
+                            />
+                        )}
+                    </Box>
+                )}
+                {isMedia && (mediaError || streamState === "unavailable") && (
+                    <Alert severity="info">
+                        {mediaError
+                            ? "Trình duyệt không phát trực tiếp được định dạng này — hãy bấm Tải xuống để xem."
+                            : "Trình duyệt không bật chế độ xem nhanh (cần Service Worker) — hãy bấm Tải xuống để xem."}
+                    </Alert>
+                )}
                 <Typography variant="body2" color="text.secondary">
                     {info.expiresAt
                         ? `Link hết hạn lúc ${formatDateTime(info.expiresAt)}.`

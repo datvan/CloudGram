@@ -47,6 +47,7 @@ const ROUTES = {
     "POST /api/vault/thumbs/delete": "deleteThumbs",
     "POST /api/lease": "lease",
     "POST /api/lease/release": "release",
+    "POST /api/shares/forward/init": "shares.forwardInit",
     "POST /api/shares": "shares.create",
     "POST /api/dropbox/resolve": "dropbox.resolve",
     "POST /api/dropbox/list": "dropbox.list",
@@ -56,6 +57,7 @@ const ROUTES = {
     "GET /api/ingest/tokens": "ingest.listTokens",
     "GET /api/ingest/pubkey": "ingest.pubkey",
     "POST /api/ingest/uploads": "ingest.startUpload",
+    "POST /api/ingest/shares": "ingest.createShare",
     "GET /api/ingest/pending": "ingest.listPending",
     "POST /api/play": "play.create",
     "GET /api/shares": "shares.list",
@@ -217,6 +219,12 @@ const PATTERNS = [
         re: /^\/api\/s\/([^/]+)\/(\d+)$/,
         keys: ["id", "index"],
         handler: "shares.publicChunk",
+    },
+    {
+        method: "GET",
+        re: /^\/api\/s\/([^/]+)\/slice\/(\d+)$/,
+        keys: ["id", "slice"],
+        handler: "shares.publicSlice",
     },
 ];
 
@@ -496,6 +504,14 @@ export function createApiServer(
                 }
             }
 
+            const rawCountry = String(req.headers["cf-ipcountry"] ?? "")
+                .trim()
+                .toUpperCase();
+            const country =
+                rawCountry === "T1" ||
+                (/^[A-Z]{2}$/.test(rawCountry) && rawCountry !== "XX")
+                    ? rawCountry
+                    : "";
             request = {
                 headers: req.headers,
                 cookies: parseCookies(req.headers.cookie),
@@ -506,6 +522,7 @@ export function createApiServer(
                         req.socket.remoteAddress ??
                         "unknown",
                 ),
+                country,
                 params: found.params,
                 directUpload: found.directUpload,
                 directRead: found.directRead,

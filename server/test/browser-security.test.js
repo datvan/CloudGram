@@ -920,12 +920,16 @@ for (const enabled of [true, false]) {
             },
             [],
         );
-        async function request(destination, clientId = "tab") {
+        async function request(
+            destination,
+            clientId = "tab",
+            url = "https://cg.test/stream/1/x.html",
+        ) {
             let response;
             listeners.fetch({
                 clientId,
                 request: {
-                    url: "https://cg.test/stream/1/x.html",
+                    url,
                     method: "GET",
                     destination,
                     headers: new Headers(),
@@ -954,6 +958,24 @@ for (const enabled of [true, false]) {
         assert.equal(video.headers.get("Content-Type"), "video/mp4");
         assert.equal(video.headers.get("Content-Range"), "bytes 0-0/1");
         assert.equal((await request("video", "")).status, enabled ? 403 : 206);
+
+        // Public share preview stream obeys the exact same STREAM_GUARD policy
+        const shareUrl = "https://cg.test/share-stream/share123/video.mp4";
+        assert.equal(
+            (await request("document", "tab", shareUrl)).status,
+            enabled ? 403 : 206,
+        );
+        const shareVideo = await request("video", "tab", shareUrl);
+        assert.equal(shareVideo.status, 206);
+        assert.equal(shareVideo.headers.get("Content-Type"), "video/mp4");
+        assert.equal(
+            shareVideo.headers.get("X-Content-Type-Options"),
+            enabled ? "nosniff" : null,
+        );
+        assert.equal(
+            (await request("video", "", shareUrl)).status,
+            enabled ? 403 : 206,
+        );
     });
 
     for (const changed of [true, false]) {

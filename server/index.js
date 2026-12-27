@@ -55,18 +55,23 @@ async function telegramClient() {
     return connecting;
 }
 const telegram = Object.fromEntries(
-    ["invoke", "getMessages", "sendFile", "deleteMessages", "getMe"].map(
-        (method) => [
-            method,
-            async (...args) => {
-                const current = generation;
-                const connected = await telegramClient();
-                if (current !== generation)
-                    throw new HttpError(503, "telegram_busy");
-                return connected[method](...args);
-            },
-        ],
-    ),
+    [
+        "invoke",
+        "getMessages",
+        "sendFile",
+        "deleteMessages",
+        "getMe",
+        "getDialogs",
+    ].map((method) => [
+        method,
+        async (...args) => {
+            const current = generation;
+            const connected = await telegramClient();
+            if (current !== generation)
+                throw new HttpError(503, "telegram_busy");
+            return connected[method](...args);
+        },
+    ]),
 );
 const tgx = new TelegramProxy({
     owners,
@@ -80,6 +85,7 @@ const tgx = new TelegramProxy({
 const api = new CloudGramApi({
     db,
     pepper: process.env.CLOUDGRAM_PEPPER,
+    siteOrigin: origin,
     dropboxKey: process.env.CLOUDGRAM_DROPBOX_KEY,
     dropboxSecret: process.env.CLOUDGRAM_DROPBOX_SECRET,
     shareQuota: Number(process.env.CLOUDGRAM_SHARE_QUOTA_GB ?? 20) * 1024 ** 3,

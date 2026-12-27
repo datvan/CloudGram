@@ -34,6 +34,7 @@ import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import BackupOutlinedIcon from "@mui/icons-material/BackupOutlined";
 import FileCopyOutlinedIcon from "@mui/icons-material/FileCopyOutlined";
+import LinkOutlinedIcon from "@mui/icons-material/LinkOutlined";
 
 import LabelsDialog from "./LabelsDialog";
 import { describeError } from "../../services/api";
@@ -52,6 +53,7 @@ const NAV = [
     { to: "/starred", label: "Có gắn dấu sao", icon: StarBorderIcon },
     // not a page of its own: opens the list of labels
     { to: "/label", label: "Nhãn", icon: LabelOutlinedIcon, labels: true },
+    { to: "/shares", label: "Link chia sẻ", icon: LinkOutlinedIcon },
     { to: "/trash", label: "Thùng rác", icon: DeleteOutlineIcon },
 ];
 

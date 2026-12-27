@@ -118,6 +118,7 @@ export const api = {
             AbortSignal.timeout(6_000),
         ),
     release: (browserId) => request("POST", "/lease/release", { browserId }),
+    initShareForward: () => request("POST", "/shares/forward/init", {}),
     createShare: (body) => request("POST", "/shares", body),
     completeShare: (id) => request("POST", `/shares/${id}/complete`),
     deleteShare: (id) => request("DELETE", `/shares/${id}`),
@@ -191,15 +192,38 @@ export async function putPlayChunk(id, index, bytes, direct) {
     );
 }
 
-export async function putShareChunk(id, index, bytes) {
+export async function putShareChunk(id, index, bytes, direct) {
+    const path = `/api/shares/${encodeURIComponent(id)}/chunks/${index}`;
+    const init = {
+        method: "PUT",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: bytes,
+    };
     let res;
     try {
-        res = await fetch(`/api/shares/${id}/chunks/${index}`, {
-            method: "PUT",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/octet-stream" },
-            body: bytes,
-        });
+        if (direct?.url && direct?.key) {
+            try {
+                res = await fetch(`${direct.url}${path}`, {
+                    ...init,
+                    credentials: "omit",
+                    headers: { ...init.headers, "X-Share-Key": direct.key },
+                });
+                if (res.status === 404 || res.status === 405) {
+                    direct.failed?.();
+                    res = null;
+                }
+            } catch (error) {
+                if (
+                    error.name === "TimeoutError" ||
+                    error.name === "AbortError"
+                )
+                    throw error;
+                direct.failed?.();
+            }
+        }
+        if (!res) {
+            res = await fetch(path, { ...init, credentials: "same-origin" });
+        }
     } catch {
         throw new ApiError(0, "offline");
     }
@@ -215,6 +239,29 @@ export async function getShareChunk(id, index) {
     }
     if (!res.ok) return parse(res);
     return new Uint8Array(await res.arrayBuffer());
+}
+
+export async function getShareSlice(id, slice, offset, limit) {
+    const path = `/api/s/${encodeURIComponent(
+        id,
+    )}/slice/${slice}?offset=${offset}&limit=${limit}`;
+    for (let attempt = 0; ; attempt += 1) {
+        let res;
+        try {
+            res = await fetch(path);
+        } catch {
+            throw new ApiError(0, "offline");
+        }
+        if (res.ok) return new Uint8Array(await res.arrayBuffer());
+        if (res.status === 429 && attempt < 3) {
+            const retryAfter = Number(res.headers?.get("Retry-After")) || 1;
+            await new Promise((resolve) =>
+                setTimeout(resolve, Math.min(retryAfter, 5) * 1000),
+            );
+            continue;
+        }
+        return parse(res);
+    }
 }
 
 /** Fire-and-forget release while the page unloads, when fetch may be cut off. */

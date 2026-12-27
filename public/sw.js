@@ -12,6 +12,7 @@
  * Nothing else goes through here: every other request is left to the network.
  */
 const PREFIX = "/stream/";
+const SHARE_PREFIX = "/share-stream/";
 const STREAM_GUARD =
     new URL(self.location.href).searchParams.get("streamGuard") !== "0";
 // a range the page has not answered by then is reported as failed, so the
@@ -32,7 +33,11 @@ self.addEventListener("message", (event) => {
 self.addEventListener("fetch", (event) => {
     const url = new URL(event.request.url);
     if (url.origin !== self.location.origin) return;
-    if (!url.pathname.startsWith(PREFIX)) return;
+    if (
+        !url.pathname.startsWith(PREFIX) &&
+        !url.pathname.startsWith(SHARE_PREFIX)
+    )
+        return;
     if (
         STREAM_GUARD &&
         (event.request.method !== "GET" ||
@@ -54,7 +59,7 @@ function parseRange(header) {
     };
 }
 
-function ask(client, message) {
+function ask(client, message, type = "cloudgram-stream") {
     return new Promise((resolve) => {
         const channel = new MessageChannel();
         const timer = setTimeout(
@@ -65,14 +70,12 @@ function ask(client, message) {
             clearTimeout(timer);
             resolve(event.data);
         };
-        client.postMessage({ type: "cloudgram-stream", ...message }, [
-            channel.port2,
-        ]);
+        client.postMessage({ type, ...message }, [channel.port2]);
     });
 }
 
 async function serve(event, url) {
-    const fileId = Number(url.pathname.slice(PREFIX.length).split("/")[0]);
+    const isShare = url.pathname.startsWith(SHARE_PREFIX);
     const { start, end } = parseRange(event.request.headers.get("range"));
     const own = event.clientId && (await self.clients.get(event.clientId));
     const clients = own
@@ -81,16 +84,31 @@ async function serve(event, url) {
         ? []
         : await self.clients.matchAll({ type: "window" });
     let reply = { error: "no page" };
-    // without the asking tab (rare), any tab that holds Telegram may answer
-    for (const client of clients) {
-        reply = await ask(client, {
-            fileId,
-            start,
-            end,
-            // frames drawn for a storyboard: no fetching ahead
-            quiet: url.searchParams.has("quiet"),
-        });
-        if (!reply.error) break;
+    if (isShare) {
+        const shareId = decodeURIComponent(
+            url.pathname.slice(SHARE_PREFIX.length).split("/")[0] ?? "",
+        );
+        for (const client of clients) {
+            reply = await ask(
+                client,
+                { shareId, start, end },
+                "cloudgram-share-stream",
+            );
+            if (!reply.error) break;
+        }
+    } else {
+        const fileId = Number(url.pathname.slice(PREFIX.length).split("/")[0]);
+        // without the asking tab (rare), any tab that holds Telegram may answer
+        for (const client of clients) {
+            reply = await ask(client, {
+                fileId,
+                start,
+                end,
+                // frames drawn for a storyboard: no fetching ahead
+                quiet: url.searchParams.has("quiet"),
+            });
+            if (!reply.error) break;
+        }
     }
     if (reply.error === "range") {
         return new Response(null, {

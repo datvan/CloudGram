@@ -8,6 +8,30 @@ const WINDOW = 1048576;
 const ALIGN = 4096;
 const validId = (id) => Number.isSafeInteger(id) && id > 0;
 const documentOf = (message) => message?.document ?? message?.media?.document;
+const randomId64 = () => bigInt(randomBytes(8).readBigInt64BE().toString());
+
+function extractSentMessageId(result) {
+    if (Number.isSafeInteger(result?.id) && result.id > 0) return result.id;
+    for (const u of result?.updates ?? []) {
+        if (
+            u?.className === "UpdateMessageID" &&
+            Number.isSafeInteger(u.id) &&
+            u.id > 0
+        ) {
+            return u.id;
+        }
+    }
+    for (const u of result?.updates ?? []) {
+        if (
+            u?.className === "UpdateNewMessage" &&
+            Number.isSafeInteger(u.message?.id) &&
+            u.message.id > 0
+        ) {
+            return u.message.id;
+        }
+    }
+    return null;
+}
 
 function view(message) {
     if (!message || !documentOf(message)) return null;
@@ -94,6 +118,117 @@ export function gramTelegram(client) {
             );
             return result.bytes;
         },
+        async claimTagged(token, expectedSizes, hintIds = []) {
+            const prefix = `cg-share:${token}:`;
+            const found = new Map();
+            const collect = (messages, inSaved) => {
+                for (const m of messages ?? []) {
+                    if (
+                        typeof m?.message !== "string" ||
+                        !m.message.startsWith(prefix)
+                    )
+                        continue;
+                    const suffix = m.message.slice(prefix.length);
+                    if (!/^\d+$/.test(suffix)) continue;
+                    const idx = Number(suffix);
+                    if (
+                        idx < 0 ||
+                        idx >= expectedSizes.length ||
+                        found.has(idx)
+                    )
+                        continue;
+                    const doc = documentOf(m);
+                    if (!doc || Number(doc.size) !== expectedSizes[idx])
+                        continue;
+                    found.set(idx, { msg: m, doc, inSaved });
+                }
+            };
+
+            const validHints = (hintIds ?? []).filter(validId);
+            for (let attempt = 0; attempt < 4; attempt += 1) {
+                if (attempt === 0 && validHints.length) {
+                    collect(
+                        await client.getMessages("me", { ids: validHints }),
+                        true,
+                    );
+                }
+                if (found.size < expectedSizes.length) {
+                    collect(
+                        await client.getMessages("me", { limit: 25 }),
+                        true,
+                    );
+                }
+                if (
+                    found.size < expectedSizes.length &&
+                    typeof client.getDialogs === "function"
+                ) {
+                    const dialogs = await client.getDialogs({ limit: 12 });
+                    for (const dialog of dialogs ?? []) {
+                        if (!dialog?.isUser || dialog.entity?.self) continue;
+                        collect(
+                            await client.getMessages(dialog.inputEntity, {
+                                limit: 20,
+                            }),
+                            false,
+                        );
+                        if (found.size === expectedSizes.length) break;
+                    }
+                }
+                if (found.size === expectedSizes.length) break;
+                if (attempt < 3)
+                    await new Promise((resolve) => setTimeout(resolve, 450));
+            }
+            if (found.size < expectedSizes.length)
+                throw new HttpError(404, "forward_not_found");
+
+            const sources = [];
+            const copiedToSaved = [];
+            try {
+                for (let i = 0; i < expectedSizes.length; i += 1) {
+                    const { msg, doc, inSaved } = found.get(i);
+                    const size = Number(doc.size);
+                    if (inSaved) {
+                        sources.push({ id: msg.id, size });
+                        continue;
+                    }
+                    const sent = await client.invoke(
+                        new Api.messages.SendMedia({
+                            peer: new Api.InputPeerSelf(),
+                            media: new Api.InputMediaDocument({
+                                id: new Api.InputDocument({
+                                    id: doc.id,
+                                    accessHash: doc.accessHash,
+                                    fileReference: doc.fileReference,
+                                }),
+                            }),
+                            message: "",
+                            randomId: randomId64(),
+                        }),
+                    );
+                    const savedId = extractSentMessageId(sent);
+                    if (!validId(savedId))
+                        throw new HttpError(502, "forward_copy_failed");
+                    copiedToSaved.push(savedId);
+                    sources.push({ id: savedId, size });
+                    // Remove the DM copy on the relay account's inbox; keep Saved copy
+                    if (msg.peerId) {
+                        await client
+                            .deleteMessages(msg.peerId, [msg.id], {
+                                revoke: false,
+                            })
+                            .catch(() => {});
+                    }
+                }
+                return sources;
+            } catch (error) {
+                if (copiedToSaved.length) {
+                    await client
+                        .deleteMessages("me", copiedToSaved, { revoke: true })
+                        .catch(() => {});
+                }
+                throw error;
+            }
+        },
     };
 }
 
@@ -115,6 +250,7 @@ export class TelegramProxy {
                 "getFile",
                 "deleteMessages",
                 "getMe",
+                "claimTagged",
             ].map((name) => [
                 name,
                 (...args) =>
@@ -141,6 +277,36 @@ export class TelegramProxy {
         this.rates = new Map();
         this.telegramActive = 0;
         this.telegramQueue = [];
+        this.relayTargetCache = { value: null, at: 0 };
+    }
+
+    async getRelayTarget() {
+        const fresh = this.now() - this.relayTargetCache.at < 300_000;
+        if (this.relayTargetCache.value && fresh)
+            return this.relayTargetCache.value;
+        const me = await this.telegram.getMe();
+        if (!me?.id) throw new HttpError(503, "telegram_not_linked");
+        const value = {
+            id: String(me.id),
+            username:
+                typeof me.username === "string" && me.username
+                    ? me.username
+                    : null,
+        };
+        this.relayTargetCache = { value, at: this.now() };
+        return value;
+    }
+
+    async claimForwarded(user, token, expectedSizes, hintIds = []) {
+        if (typeof this.telegram.claimTagged !== "function")
+            throw new HttpError(400, "proxy_unavailable");
+        const sources = await this.#run(
+            user,
+            () => this.telegram.claimTagged(token, expectedSizes, hintIds),
+            false,
+        );
+        for (const source of sources) await this.owners.add(user, source.id);
+        return sources;
     }
 
     async isPremium() {

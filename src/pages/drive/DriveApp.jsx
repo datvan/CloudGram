@@ -82,6 +82,7 @@ import LabelPicker from "../../components/drive/LabelPicker";
 import DetailsPanel from "../../components/drive/DetailsPanel";
 import PreviewDialog from "../../components/drive/PreviewDialog";
 import ShareDialog from "../../components/drive/ShareDialog";
+import SharedLinksView from "../../components/drive/SharedLinksView";
 import DropboxDialog from "../../components/drive/DropboxDialog";
 import ResumeBanner from "../../components/drive/ResumeBanner";
 import TransferPanel from "../../components/drive/TransferPanel";
@@ -190,6 +191,7 @@ const VIEWS = {
         title: "Nhãn",
         empty: "Chưa có thư mục hay tệp nào mang nhãn này.",
     },
+    shares: { title: "Link chia sẻ", empty: "Chưa có link chia sẻ nào." },
     trash: { title: "Thùng rác", empty: "Thùng rác trống." },
     search: { title: "Kết quả tìm kiếm", empty: "Không có kết quả phù hợp." },
 };
@@ -241,6 +243,7 @@ function useView() {
             labelKey: label.params.id,
             labelIds: label.params.id.split(",").filter(Boolean),
         };
+    if (pathname === "/shares") return { kind: "shares" };
     if (pathname === "/trash") return { kind: "trash" };
     if (pathname === "/search")
         return {
@@ -354,7 +357,9 @@ export default function DriveApp({ mode, onToggleMode }) {
     function showDropboxJob(job) {
         const folder = job?.parentID ? byId.get(job.parentID) : null;
         const targetFolder =
-            folder?.type === "folder" && !isHidden(byId, folder) ? folder : null;
+            folder?.type === "folder" && !isHidden(byId, folder)
+                ? folder
+                : null;
         openTask({
             key: "dropbox",
             type: "dropbox",
@@ -362,7 +367,9 @@ export default function DriveApp({ mode, onToggleMode }) {
                 job?.mode === "update"
                     ? { id: job.parentID, name: job.name, needsLink: false }
                     : undefined,
-            target: job ? targetFolder?.id ?? null : dropboxTask?.target ?? null,
+            target: job
+                ? targetFolder?.id ?? null
+                : dropboxTask?.target ?? null,
             targetName: job
                 ? targetFolder
                     ? `“${targetFolder.name}”`
@@ -1886,582 +1893,683 @@ export default function DriveApp({ mode, onToggleMode }) {
                         overflow: "hidden",
                     }}
                 >
-                    {/* header: title or breadcrumbs, view switches */}
-                    <Stack
-                        direction="row"
-                        alignItems="center"
-                        spacing={1}
-                        sx={{
-                            px: { xs: 2, md: 3 },
-                            pt: 2,
-                            pb: 1,
-                            minHeight: 64,
-                        }}
-                    >
-                        <Box sx={{ flex: 1, minWidth: 0 }}>
-                            {view.kind === "folder" ? (
-                                <Breadcrumbs
-                                    separator={<ChevronRightIcon />}
-                                    maxItems={4}
-                                    itemsAfterCollapse={2}
-                                >
-                                    <FolderCrumb
-                                        label="Drive của tôi"
-                                        current={!folderId}
-                                        onClick={() => navigate("/")}
-                                        onDrop={(e) => onDropOnFolder("/", e)}
-                                        onMenu={(e) =>
-                                            setNewMenu({
-                                                top: e.currentTarget.getBoundingClientRect()
-                                                    .bottom,
-                                                left: e.currentTarget.getBoundingClientRect()
-                                                    .left,
-                                            })
-                                        }
-                                    />
-                                    {crumbs.map((folder, index) => (
-                                        <FolderCrumb
-                                            key={folder.id}
-                                            label={folder.name}
-                                            current={
-                                                index === crumbs.length - 1
-                                            }
-                                            onClick={() =>
-                                                navigate(`/folder/${folder.id}`)
-                                            }
-                                            onDrop={(e) =>
-                                                onDropOnFolder(folder.id, e)
-                                            }
-                                            onMenu={(e) =>
-                                                setNewMenu({
-                                                    top: e.currentTarget.getBoundingClientRect()
-                                                        .bottom,
-                                                    left: e.currentTarget.getBoundingClientRect()
-                                                        .left,
-                                                })
-                                            }
-                                        />
-                                    ))}
-                                </Breadcrumbs>
-                            ) : (
-                                <Typography
-                                    variant="h5"
-                                    component="h1"
-                                    noWrap
-                                    sx={{ fontWeight: 400 }}
-                                >
-                                    {view.kind === "search"
-                                        ? `Kết quả cho “${view.query}”`
-                                        : viewTitle}
-                                </Typography>
-                            )}
-                        </Box>
-                        {layout === "grid" && view.kind !== "recent" && (
-                            <Box sx={{ display: "flex", alignItems: "center" }}>
-                                <Button
-                                    size="small"
-                                    aria-haspopup="menu"
-                                    aria-expanded={Boolean(sortMenu)}
-                                    onClick={(e) =>
-                                        setSortMenu(e.currentTarget)
-                                    }
-                                >
-                                    {sort.key === "name"
-                                        ? "Tên"
-                                        : sort.key === "updatedAt"
-                                        ? inTrash
-                                            ? "Ngày xoá"
-                                            : "Ngày sửa đổi"
-                                        : "Kích thước"}
-                                </Button>
-                                <IconButton
-                                    size="small"
-                                    aria-label={
-                                        sort.dir === "asc"
-                                            ? "Đổi sang giảm dần"
-                                            : "Đổi sang tăng dần"
-                                    }
-                                    onClick={() =>
-                                        setSort((s) =>
-                                            nextSort(
-                                                s,
-                                                "dir",
-                                                s.dir === "asc"
-                                                    ? "desc"
-                                                    : "asc",
-                                            ),
-                                        )
-                                    }
-                                >
-                                    {sort.dir === "asc" ? (
-                                        <ArrowUpwardIcon fontSize="small" />
-                                    ) : (
-                                        <ArrowDownwardIcon fontSize="small" />
-                                    )}
-                                </IconButton>
-                                <Menu
-                                    anchorEl={sortMenu}
-                                    open={Boolean(sortMenu)}
-                                    onClose={() => setSortMenu(null)}
-                                >
-                                    {[
-                                        ["name", "Tên"],
-                                        [
-                                            "updatedAt",
-                                            inTrash
-                                                ? "Ngày xoá"
-                                                : "Ngày sửa đổi",
-                                        ],
-                                        ["size", "Kích thước"],
-                                    ].map(([value, label]) => (
-                                        <MenuItem
-                                            key={value}
-                                            onClick={() => {
-                                                setSort((s) =>
-                                                    nextSort(s, "key", value),
-                                                );
-                                                setSortMenu(null);
-                                            }}
-                                        >
-                                            <CheckIcon
-                                                fontSize="small"
-                                                sx={{
-                                                    mr: 1,
-                                                    visibility:
-                                                        sort.key === value
-                                                            ? "visible"
-                                                            : "hidden",
-                                                }}
-                                            />
-                                            {label}
-                                        </MenuItem>
-                                    ))}
-                                    <Divider />
-                                    {[
-                                        ["asc", "Tăng dần"],
-                                        ["desc", "Giảm dần"],
-                                    ].map(([value, label]) => (
-                                        <MenuItem
-                                            key={value}
-                                            onClick={() => {
-                                                setSort((s) =>
-                                                    nextSort(s, "dir", value),
-                                                );
-                                                setSortMenu(null);
-                                            }}
-                                        >
-                                            <CheckIcon
-                                                fontSize="small"
-                                                sx={{
-                                                    mr: 1,
-                                                    visibility:
-                                                        sort.dir === value
-                                                            ? "visible"
-                                                            : "hidden",
-                                                }}
-                                            />
-                                            {label}
-                                        </MenuItem>
-                                    ))}
-                                </Menu>
-                            </Box>
-                        )}
-                        <ToggleButtonGroup
-                            size="small"
-                            exclusive
-                            value={layout}
-                            onChange={(_, value) => {
-                                if (!value) return;
-                                setLayout(value);
-                                writePref("cloudgram.layout", value);
-                            }}
-                            sx={{
-                                "& .MuiToggleButton-root": {
-                                    px: 1.5,
-                                    borderRadius: 999,
-                                },
-                                "& .Mui-selected": {
-                                    bgcolor: "action.selected !important",
-                                },
-                            }}
-                        >
-                            <ToggleButton
-                                value="list"
-                                aria-label="Bố cục danh sách"
-                            >
-                                <ViewListIcon fontSize="small" />
-                            </ToggleButton>
-                            <ToggleButton value="grid" aria-label="Bố cục lưới">
-                                <GridViewIcon fontSize="small" />
-                            </ToggleButton>
-                        </ToggleButtonGroup>
-                        <Tooltip title="Xem thông tin chi tiết">
-                            <IconButton
-                                onClick={(e) => {
-                                    e.stopPropagation();
-                                    setDetails(!details);
-                                }}
-                            >
-                                <InfoOutlinedIcon
-                                    color={details ? "primary" : "inherit"}
-                                />
-                            </IconButton>
-                        </Tooltip>
-                    </Stack>
-
-                    {/* filter chips, or the selection toolbar while something is selected */}
-                    <Box
-                        sx={{ px: { xs: 2, md: 3 }, pb: 1.5, minHeight: 48 }}
-                        onClick={(e) => e.stopPropagation()}
-                    >
-                        {selectedItems.length ? (
+                    {view.kind === "shares" ? (
+                        <SharedLinksView
+                            records={records}
+                            onNotice={(text) => setNotice({ text })}
+                        />
+                    ) : (
+                        <>
+                            {/* header: title or breadcrumbs, view switches */}
                             <Stack
                                 direction="row"
                                 alignItems="center"
-                                spacing={0.5}
-                                sx={{
-                                    bgcolor: (t) =>
-                                        t.palette.mode === "light"
-                                            ? "#e9eef6"
-                                            : "#282a2c",
-                                    borderRadius: 999,
-                                    px: 1,
-                                    height: 40,
-                                }}
-                            >
-                                <IconButton
-                                    size="small"
-                                    onClick={() => setSelected(new Set())}
-                                    aria-label="Bỏ chọn"
-                                >
-                                    <CloseIcon fontSize="small" />
-                                </IconButton>
-                                <Typography variant="body2" sx={{ pr: 1 }}>
-                                    Đã chọn {selectedItems.length}
-                                </Typography>
-                                {inTrash ? (
-                                    <>
-                                        {selectedItems.length === 1 &&
-                                            selectedItems[0].trashedAt &&
-                                            canPreviewTrashed(
-                                                selectedItems[0],
-                                                previewKind,
-                                            ) && (
-                                                <ToolbarButton
-                                                    title="Xem trước"
-                                                    icon={
-                                                        <VisibilityOutlinedIcon fontSize="small" />
-                                                    }
-                                                    onClick={() => act("open")}
-                                                />
-                                            )}
-                                        <ToolbarButton
-                                            title="Khôi phục"
-                                            icon={
-                                                <RestoreFromTrashOutlinedIcon fontSize="small" />
-                                            }
-                                            onClick={() => act("restore")}
-                                        />
-                                        <ToolbarButton
-                                            title="Xoá vĩnh viễn"
-                                            icon={
-                                                <DeleteForeverOutlinedIcon fontSize="small" />
-                                            }
-                                            onClick={() => act("deleteForever")}
-                                        />
-                                    </>
-                                ) : (
-                                    <>
-                                        <ToolbarButton
-                                            title="Tải xuống"
-                                            icon={
-                                                <FileDownloadOutlinedIcon fontSize="small" />
-                                            }
-                                            disabled={
-                                                !selectedItems.some(
-                                                    (i) =>
-                                                        i.type === "file" &&
-                                                        i.file_id != null,
-                                                )
-                                            }
-                                            onClick={() => act("download")}
-                                        />
-                                        {selectedItems.length === 1 &&
-                                            isArchiveFile(selectedItems[0]) && (
-                                                <ToolbarButton
-                                                    title="Giải nén"
-                                                    icon={
-                                                        <FolderZipOutlinedIcon fontSize="small" />
-                                                    }
-                                                    onClick={() =>
-                                                        act("extract")
-                                                    }
-                                                />
-                                            )}
-                                        {FILE_ENCRYPTION &&
-                                            selectedItems.some(
-                                                (item) =>
-                                                    item.type === "file" &&
-                                                    !isEncrypted(item),
-                                            ) && (
-                                                <ToolbarButton
-                                                    title="Mã hoá lại"
-                                                    icon={
-                                                        <ReplayIcon fontSize="small" />
-                                                    }
-                                                    onClick={() =>
-                                                        act("reencrypt")
-                                                    }
-                                                />
-                                            )}
-                                        <ToolbarButton
-                                            title="Sửa video"
-                                            icon={
-                                                <BuildIcon fontSize="small" />
-                                            }
-                                            disabled={
-                                                !selectedItems.some(canRepair)
-                                            }
-                                            onClick={() => act("repair")}
-                                        />
-                                        <ToolbarButton
-                                            title="Di chuyển"
-                                            icon={
-                                                <DriveFileMoveOutlinedIcon fontSize="small" />
-                                            }
-                                            onClick={() => act("move")}
-                                        />
-                                        <ToolbarButton
-                                            title={
-                                                selectedItems.every(
-                                                    (i) => i.starred,
-                                                )
-                                                    ? "Bỏ gắn dấu sao"
-                                                    : "Gắn dấu sao"
-                                            }
-                                            icon={
-                                                <StarBorderIcon fontSize="small" />
-                                            }
-                                            onClick={() =>
-                                                act(
-                                                    selectedItems.every(
-                                                        (i) => i.starred,
-                                                    )
-                                                        ? "unstar"
-                                                        : "star",
-                                                )
-                                            }
-                                        />
-                                        <ToolbarButton
-                                            title="Chuyển vào thùng rác"
-                                            icon={
-                                                <DeleteOutlineIcon fontSize="small" />
-                                            }
-                                            onClick={() => act("trash")}
-                                        />
-                                        <ToolbarButton
-                                            title="Thao tác khác"
-                                            icon={
-                                                <MoreVertIcon fontSize="small" />
-                                            }
-                                            onClick={(e) => {
-                                                const rect =
-                                                    e.currentTarget.getBoundingClientRect();
-                                                setMenu({
-                                                    top: rect.bottom,
-                                                    left: rect.left,
-                                                    ids: selectedItems.map(
-                                                        (i) => i.id,
-                                                    ),
-                                                });
-                                            }}
-                                        />
-                                    </>
-                                )}
-                            </Stack>
-                        ) : (
-                            <Stack
-                                direction="row"
                                 spacing={1}
-                                alignItems="center"
+                                sx={{
+                                    px: { xs: 2, md: 3 },
+                                    pt: 2,
+                                    pb: 1,
+                                    minHeight: 64,
+                                }}
                             >
-                                <Chip
-                                    label={
-                                        kindFilter
-                                            ? KIND_FILTERS.find(
-                                                  (k) => k.kind === kindFilter,
-                                              )?.label
-                                            : "Loại"
-                                    }
-                                    onClick={(e) =>
-                                        setFilterMenu(e.currentTarget)
-                                    }
-                                    onDelete={
-                                        kindFilter
-                                            ? () => setKindFilter(null)
-                                            : undefined
-                                    }
-                                    deleteIcon={
-                                        kindFilter ? undefined : (
-                                            <ArrowDropDownIcon />
-                                        )
-                                    }
-                                    variant={kindFilter ? "filled" : "outlined"}
-                                    color={kindFilter ? "secondary" : "default"}
-                                    sx={{ borderRadius: 2 }}
-                                />
-                                {inTrash && items.length > 0 && (
-                                    <>
+                                <Box sx={{ flex: 1, minWidth: 0 }}>
+                                    {view.kind === "folder" ? (
+                                        <Breadcrumbs
+                                            separator={<ChevronRightIcon />}
+                                            maxItems={4}
+                                            itemsAfterCollapse={2}
+                                        >
+                                            <FolderCrumb
+                                                label="Drive của tôi"
+                                                current={!folderId}
+                                                onClick={() => navigate("/")}
+                                                onDrop={(e) =>
+                                                    onDropOnFolder("/", e)
+                                                }
+                                                onMenu={(e) =>
+                                                    setNewMenu({
+                                                        top: e.currentTarget.getBoundingClientRect()
+                                                            .bottom,
+                                                        left: e.currentTarget.getBoundingClientRect()
+                                                            .left,
+                                                    })
+                                                }
+                                            />
+                                            {crumbs.map((folder, index) => (
+                                                <FolderCrumb
+                                                    key={folder.id}
+                                                    label={folder.name}
+                                                    current={
+                                                        index ===
+                                                        crumbs.length - 1
+                                                    }
+                                                    onClick={() =>
+                                                        navigate(
+                                                            `/folder/${folder.id}`,
+                                                        )
+                                                    }
+                                                    onDrop={(e) =>
+                                                        onDropOnFolder(
+                                                            folder.id,
+                                                            e,
+                                                        )
+                                                    }
+                                                    onMenu={(e) =>
+                                                        setNewMenu({
+                                                            top: e.currentTarget.getBoundingClientRect()
+                                                                .bottom,
+                                                            left: e.currentTarget.getBoundingClientRect()
+                                                                .left,
+                                                        })
+                                                    }
+                                                />
+                                            ))}
+                                        </Breadcrumbs>
+                                    ) : (
                                         <Typography
-                                            variant="body2"
-                                            color="text.secondary"
-                                            sx={{
-                                                flex: 1,
-                                                display: {
-                                                    xs: "none",
-                                                    sm: "block",
-                                                },
-                                            }}
+                                            variant="h5"
+                                            component="h1"
+                                            noWrap
+                                            sx={{ fontWeight: 400 }}
                                         >
-                                            Các mục trong thùng rác vẫn còn trên
-                                            Telegram cho tới khi bị xoá vĩnh
-                                            viễn.
+                                            {view.kind === "search"
+                                                ? `Kết quả cho “${view.query}”`
+                                                : viewTitle}
                                         </Typography>
-                                        <Button
-                                            onClick={() => {
-                                                const ids = records
-                                                    .filter((r) => r.trashedAt)
-                                                    .map((r) => r.id);
-                                                setDialog({
-                                                    type: "forever",
-                                                    all: true,
-                                                    ...countForever(ids),
-                                                });
+                                    )}
+                                </Box>
+                                {layout === "grid" &&
+                                    view.kind !== "recent" && (
+                                        <Box
+                                            sx={{
+                                                display: "flex",
+                                                alignItems: "center",
                                             }}
                                         >
-                                            Dọn sạch thùng rác
-                                        </Button>
-                                    </>
-                                )}
-                            </Stack>
-                        )}
-                    </Box>
-                    {archiveTrashWarning && (
-                        <Alert
-                            severity="warning"
-                            action={
-                                <Button
-                                    color="inherit"
-                                    onClick={() => {
-                                        try {
-                                            sessionStorage.removeItem(
-                                                archiveTrashWarning,
-                                            );
-                                            setArchiveTrashWarning(null);
-                                        } catch {
-                                            // Keep the warning until acknowledgement can be saved.
-                                        }
+                                            <Button
+                                                size="small"
+                                                aria-haspopup="menu"
+                                                aria-expanded={Boolean(
+                                                    sortMenu,
+                                                )}
+                                                onClick={(e) =>
+                                                    setSortMenu(e.currentTarget)
+                                                }
+                                            >
+                                                {sort.key === "name"
+                                                    ? "Tên"
+                                                    : sort.key === "updatedAt"
+                                                    ? inTrash
+                                                        ? "Ngày xoá"
+                                                        : "Ngày sửa đổi"
+                                                    : "Kích thước"}
+                                            </Button>
+                                            <IconButton
+                                                size="small"
+                                                aria-label={
+                                                    sort.dir === "asc"
+                                                        ? "Đổi sang giảm dần"
+                                                        : "Đổi sang tăng dần"
+                                                }
+                                                onClick={() =>
+                                                    setSort((s) =>
+                                                        nextSort(
+                                                            s,
+                                                            "dir",
+                                                            s.dir === "asc"
+                                                                ? "desc"
+                                                                : "asc",
+                                                        ),
+                                                    )
+                                                }
+                                            >
+                                                {sort.dir === "asc" ? (
+                                                    <ArrowUpwardIcon fontSize="small" />
+                                                ) : (
+                                                    <ArrowDownwardIcon fontSize="small" />
+                                                )}
+                                            </IconButton>
+                                            <Menu
+                                                anchorEl={sortMenu}
+                                                open={Boolean(sortMenu)}
+                                                onClose={() =>
+                                                    setSortMenu(null)
+                                                }
+                                            >
+                                                {[
+                                                    ["name", "Tên"],
+                                                    [
+                                                        "updatedAt",
+                                                        inTrash
+                                                            ? "Ngày xoá"
+                                                            : "Ngày sửa đổi",
+                                                    ],
+                                                    ["size", "Kích thước"],
+                                                ].map(([value, label]) => (
+                                                    <MenuItem
+                                                        key={value}
+                                                        onClick={() => {
+                                                            setSort((s) =>
+                                                                nextSort(
+                                                                    s,
+                                                                    "key",
+                                                                    value,
+                                                                ),
+                                                            );
+                                                            setSortMenu(null);
+                                                        }}
+                                                    >
+                                                        <CheckIcon
+                                                            fontSize="small"
+                                                            sx={{
+                                                                mr: 1,
+                                                                visibility:
+                                                                    sort.key ===
+                                                                    value
+                                                                        ? "visible"
+                                                                        : "hidden",
+                                                            }}
+                                                        />
+                                                        {label}
+                                                    </MenuItem>
+                                                ))}
+                                                <Divider />
+                                                {[
+                                                    ["asc", "Tăng dần"],
+                                                    ["desc", "Giảm dần"],
+                                                ].map(([value, label]) => (
+                                                    <MenuItem
+                                                        key={value}
+                                                        onClick={() => {
+                                                            setSort((s) =>
+                                                                nextSort(
+                                                                    s,
+                                                                    "dir",
+                                                                    value,
+                                                                ),
+                                                            );
+                                                            setSortMenu(null);
+                                                        }}
+                                                    >
+                                                        <CheckIcon
+                                                            fontSize="small"
+                                                            sx={{
+                                                                mr: 1,
+                                                                visibility:
+                                                                    sort.dir ===
+                                                                    value
+                                                                        ? "visible"
+                                                                        : "hidden",
+                                                            }}
+                                                        />
+                                                        {label}
+                                                    </MenuItem>
+                                                ))}
+                                            </Menu>
+                                        </Box>
+                                    )}
+                                <ToggleButtonGroup
+                                    size="small"
+                                    exclusive
+                                    value={layout}
+                                    onChange={(_, value) => {
+                                        if (!value) return;
+                                        setLayout(value);
+                                        writePref("cloudgram.layout", value);
+                                    }}
+                                    sx={{
+                                        "& .MuiToggleButton-root": {
+                                            px: 1.5,
+                                            borderRadius: 999,
+                                        },
+                                        "& .Mui-selected": {
+                                            bgcolor:
+                                                "action.selected !important",
+                                        },
                                     }}
                                 >
-                                    Đã hiểu
-                                </Button>
-                            }
-                        >
-                            Lần giải nén trước bị ngắt khi đang chuyển ZIP gốc
-                            vào thùng rác. Hãy kiểm tra thư mục và thùng rác để
-                            biết ZIP hiện ở đâu; file chưa bị xoá vĩnh viễn.
-                        </Alert>
-                    )}
+                                    <ToggleButton
+                                        value="list"
+                                        aria-label="Bố cục danh sách"
+                                    >
+                                        <ViewListIcon fontSize="small" />
+                                    </ToggleButton>
+                                    <ToggleButton
+                                        value="grid"
+                                        aria-label="Bố cục lưới"
+                                    >
+                                        <GridViewIcon fontSize="small" />
+                                    </ToggleButton>
+                                </ToggleButtonGroup>
+                                <Tooltip title="Xem thông tin chi tiết">
+                                    <IconButton
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            setDetails(!details);
+                                        }}
+                                    >
+                                        <InfoOutlinedIcon
+                                            color={
+                                                details ? "primary" : "inherit"
+                                            }
+                                        />
+                                    </IconButton>
+                                </Tooltip>
+                            </Stack>
 
-                    <ResumeBanner
-                        key={resumeScan}
-                        onNotice={(value) =>
-                            setNotice({ ...value, kind: "resumeNotice" })
-                        }
-                    />
-
-                    {/* the items */}
-                    <Box
-                        ref={marquee.ref}
-                        onMouseDown={marquee.onMouseDown}
-                        onScroll={(e) =>
-                            scrollMemo.set(viewKey, e.currentTarget.scrollTop)
-                        }
-                        sx={{
-                            position: "relative",
-                            flex: 1,
-                            minHeight: 0,
-                            overflow: "auto",
-                            px: { xs: 1, md: 2 },
-                        }}
-                    >
-                        {marquee.box && (
+                            {/* filter chips, or the selection toolbar while something is selected */}
                             <Box
                                 sx={{
-                                    position: "absolute",
-                                    ...marquee.box,
-                                    border: 1,
-                                    borderColor: "primary.main",
-                                    bgcolor: "rgba(11,87,208,.12)",
-                                    pointerEvents: "none",
-                                    zIndex: 2,
+                                    px: { xs: 2, md: 3 },
+                                    pb: 1.5,
+                                    minHeight: 48,
                                 }}
-                            />
-                        )}
-                        {items.length ? (
-                            layout === "list" ? (
-                                <ItemList key={viewKey} {...listProps} />
-                            ) : (
-                                <Box sx={{ px: 1 }}>
-                                    <ItemGrid key={viewKey} {...listProps} />
-                                </Box>
-                            )
-                        ) : (
-                            <EmptyState
-                                view={view}
-                                title={viewTitle}
-                                onUpload={() => openPicker(false)}
-                            />
-                        )}
-                    </Box>
+                                onClick={(e) => e.stopPropagation()}
+                            >
+                                {selectedItems.length ? (
+                                    <Stack
+                                        direction="row"
+                                        alignItems="center"
+                                        spacing={0.5}
+                                        sx={{
+                                            bgcolor: (t) =>
+                                                t.palette.mode === "light"
+                                                    ? "#e9eef6"
+                                                    : "#282a2c",
+                                            borderRadius: 999,
+                                            px: 1,
+                                            height: 40,
+                                        }}
+                                    >
+                                        <IconButton
+                                            size="small"
+                                            onClick={() =>
+                                                setSelected(new Set())
+                                            }
+                                            aria-label="Bỏ chọn"
+                                        >
+                                            <CloseIcon fontSize="small" />
+                                        </IconButton>
+                                        <Typography
+                                            variant="body2"
+                                            sx={{ pr: 1 }}
+                                        >
+                                            Đã chọn {selectedItems.length}
+                                        </Typography>
+                                        {inTrash ? (
+                                            <>
+                                                {selectedItems.length === 1 &&
+                                                    selectedItems[0]
+                                                        .trashedAt &&
+                                                    canPreviewTrashed(
+                                                        selectedItems[0],
+                                                        previewKind,
+                                                    ) && (
+                                                        <ToolbarButton
+                                                            title="Xem trước"
+                                                            icon={
+                                                                <VisibilityOutlinedIcon fontSize="small" />
+                                                            }
+                                                            onClick={() =>
+                                                                act("open")
+                                                            }
+                                                        />
+                                                    )}
+                                                <ToolbarButton
+                                                    title="Khôi phục"
+                                                    icon={
+                                                        <RestoreFromTrashOutlinedIcon fontSize="small" />
+                                                    }
+                                                    onClick={() =>
+                                                        act("restore")
+                                                    }
+                                                />
+                                                <ToolbarButton
+                                                    title="Xoá vĩnh viễn"
+                                                    icon={
+                                                        <DeleteForeverOutlinedIcon fontSize="small" />
+                                                    }
+                                                    onClick={() =>
+                                                        act("deleteForever")
+                                                    }
+                                                />
+                                            </>
+                                        ) : (
+                                            <>
+                                                <ToolbarButton
+                                                    title="Tải xuống"
+                                                    icon={
+                                                        <FileDownloadOutlinedIcon fontSize="small" />
+                                                    }
+                                                    disabled={
+                                                        !selectedItems.some(
+                                                            (i) =>
+                                                                i.type ===
+                                                                    "file" &&
+                                                                i.file_id !=
+                                                                    null,
+                                                        )
+                                                    }
+                                                    onClick={() =>
+                                                        act("download")
+                                                    }
+                                                />
+                                                {selectedItems.length === 1 &&
+                                                    isArchiveFile(
+                                                        selectedItems[0],
+                                                    ) && (
+                                                        <ToolbarButton
+                                                            title="Giải nén"
+                                                            icon={
+                                                                <FolderZipOutlinedIcon fontSize="small" />
+                                                            }
+                                                            onClick={() =>
+                                                                act("extract")
+                                                            }
+                                                        />
+                                                    )}
+                                                {FILE_ENCRYPTION &&
+                                                    selectedItems.some(
+                                                        (item) =>
+                                                            item.type ===
+                                                                "file" &&
+                                                            !isEncrypted(item),
+                                                    ) && (
+                                                        <ToolbarButton
+                                                            title="Mã hoá lại"
+                                                            icon={
+                                                                <ReplayIcon fontSize="small" />
+                                                            }
+                                                            onClick={() =>
+                                                                act("reencrypt")
+                                                            }
+                                                        />
+                                                    )}
+                                                <ToolbarButton
+                                                    title="Sửa video"
+                                                    icon={
+                                                        <BuildIcon fontSize="small" />
+                                                    }
+                                                    disabled={
+                                                        !selectedItems.some(
+                                                            canRepair,
+                                                        )
+                                                    }
+                                                    onClick={() =>
+                                                        act("repair")
+                                                    }
+                                                />
+                                                <ToolbarButton
+                                                    title="Di chuyển"
+                                                    icon={
+                                                        <DriveFileMoveOutlinedIcon fontSize="small" />
+                                                    }
+                                                    onClick={() => act("move")}
+                                                />
+                                                <ToolbarButton
+                                                    title={
+                                                        selectedItems.every(
+                                                            (i) => i.starred,
+                                                        )
+                                                            ? "Bỏ gắn dấu sao"
+                                                            : "Gắn dấu sao"
+                                                    }
+                                                    icon={
+                                                        <StarBorderIcon fontSize="small" />
+                                                    }
+                                                    onClick={() =>
+                                                        act(
+                                                            selectedItems.every(
+                                                                (i) =>
+                                                                    i.starred,
+                                                            )
+                                                                ? "unstar"
+                                                                : "star",
+                                                        )
+                                                    }
+                                                />
+                                                <ToolbarButton
+                                                    title="Chuyển vào thùng rác"
+                                                    icon={
+                                                        <DeleteOutlineIcon fontSize="small" />
+                                                    }
+                                                    onClick={() => act("trash")}
+                                                />
+                                                <ToolbarButton
+                                                    title="Thao tác khác"
+                                                    icon={
+                                                        <MoreVertIcon fontSize="small" />
+                                                    }
+                                                    onClick={(e) => {
+                                                        const rect =
+                                                            e.currentTarget.getBoundingClientRect();
+                                                        setMenu({
+                                                            top: rect.bottom,
+                                                            left: rect.left,
+                                                            ids: selectedItems.map(
+                                                                (i) => i.id,
+                                                            ),
+                                                        });
+                                                    }}
+                                                />
+                                            </>
+                                        )}
+                                    </Stack>
+                                ) : (
+                                    <Stack
+                                        direction="row"
+                                        spacing={1}
+                                        alignItems="center"
+                                    >
+                                        <Chip
+                                            label={
+                                                kindFilter
+                                                    ? KIND_FILTERS.find(
+                                                          (k) =>
+                                                              k.kind ===
+                                                              kindFilter,
+                                                      )?.label
+                                                    : "Loại"
+                                            }
+                                            onClick={(e) =>
+                                                setFilterMenu(e.currentTarget)
+                                            }
+                                            onDelete={
+                                                kindFilter
+                                                    ? () => setKindFilter(null)
+                                                    : undefined
+                                            }
+                                            deleteIcon={
+                                                kindFilter ? undefined : (
+                                                    <ArrowDropDownIcon />
+                                                )
+                                            }
+                                            variant={
+                                                kindFilter
+                                                    ? "filled"
+                                                    : "outlined"
+                                            }
+                                            color={
+                                                kindFilter
+                                                    ? "secondary"
+                                                    : "default"
+                                            }
+                                            sx={{ borderRadius: 2 }}
+                                        />
+                                        {inTrash && items.length > 0 && (
+                                            <>
+                                                <Typography
+                                                    variant="body2"
+                                                    color="text.secondary"
+                                                    sx={{
+                                                        flex: 1,
+                                                        display: {
+                                                            xs: "none",
+                                                            sm: "block",
+                                                        },
+                                                    }}
+                                                >
+                                                    Các mục trong thùng rác vẫn
+                                                    còn trên Telegram cho tới
+                                                    khi bị xoá vĩnh viễn.
+                                                </Typography>
+                                                <Button
+                                                    onClick={() => {
+                                                        const ids = records
+                                                            .filter(
+                                                                (r) =>
+                                                                    r.trashedAt,
+                                                            )
+                                                            .map((r) => r.id);
+                                                        setDialog({
+                                                            type: "forever",
+                                                            all: true,
+                                                            ...countForever(
+                                                                ids,
+                                                            ),
+                                                        });
+                                                    }}
+                                                >
+                                                    Dọn sạch thùng rác
+                                                </Button>
+                                            </>
+                                        )}
+                                    </Stack>
+                                )}
+                            </Box>
+                            {archiveTrashWarning && (
+                                <Alert
+                                    severity="warning"
+                                    action={
+                                        <Button
+                                            color="inherit"
+                                            onClick={() => {
+                                                try {
+                                                    sessionStorage.removeItem(
+                                                        archiveTrashWarning,
+                                                    );
+                                                    setArchiveTrashWarning(
+                                                        null,
+                                                    );
+                                                } catch {
+                                                    // Keep the warning until acknowledgement can be saved.
+                                                }
+                                            }}
+                                        >
+                                            Đã hiểu
+                                        </Button>
+                                    }
+                                >
+                                    Lần giải nén trước bị ngắt khi đang chuyển
+                                    ZIP gốc vào thùng rác. Hãy kiểm tra thư mục
+                                    và thùng rác để biết ZIP hiện ở đâu; file
+                                    chưa bị xoá vĩnh viễn.
+                                </Alert>
+                            )}
 
-                    {dropping && (
-                        <Box
-                            sx={{
-                                position: "absolute",
-                                inset: 0,
-                                border: 2,
-                                borderColor: "primary.main",
-                                borderRadius: { md: 4 },
-                                bgcolor: "rgba(11,87,208,.08)",
-                                pointerEvents: "none",
-                                display: "flex",
-                                alignItems: "flex-end",
-                                justifyContent: "center",
-                                pb: 6,
-                            }}
-                        >
-                            <Stack
-                                direction="row"
-                                spacing={1.5}
-                                alignItems="center"
+                            <ResumeBanner
+                                key={resumeScan}
+                                onNotice={(value) =>
+                                    setNotice({
+                                        ...value,
+                                        kind: "resumeNotice",
+                                    })
+                                }
+                            />
+
+                            {/* the items */}
+                            <Box
+                                ref={marquee.ref}
+                                onMouseDown={marquee.onMouseDown}
+                                onScroll={(e) =>
+                                    scrollMemo.set(
+                                        viewKey,
+                                        e.currentTarget.scrollTop,
+                                    )
+                                }
                                 sx={{
-                                    bgcolor: "primary.main",
-                                    color: "#fff",
-                                    px: 3,
-                                    py: 1.5,
-                                    borderRadius: 999,
+                                    position: "relative",
+                                    flex: 1,
+                                    minHeight: 0,
+                                    overflow: "auto",
+                                    px: { xs: 1, md: 2 },
                                 }}
                             >
-                                <CloudUploadOutlinedIcon />
-                                <Typography>
-                                    Thả tệp để tải lên{" "}
-                                    {currentFolder
-                                        ? `“${currentFolder.name}”`
-                                        : "Drive của tôi"}
-                                </Typography>
-                            </Stack>
-                        </Box>
+                                {marquee.box && (
+                                    <Box
+                                        sx={{
+                                            position: "absolute",
+                                            ...marquee.box,
+                                            border: 1,
+                                            borderColor: "primary.main",
+                                            bgcolor: "rgba(11,87,208,.12)",
+                                            pointerEvents: "none",
+                                            zIndex: 2,
+                                        }}
+                                    />
+                                )}
+                                {items.length ? (
+                                    layout === "list" ? (
+                                        <ItemList
+                                            key={viewKey}
+                                            {...listProps}
+                                        />
+                                    ) : (
+                                        <Box sx={{ px: 1 }}>
+                                            <ItemGrid
+                                                key={viewKey}
+                                                {...listProps}
+                                            />
+                                        </Box>
+                                    )
+                                ) : (
+                                    <EmptyState
+                                        view={view}
+                                        title={viewTitle}
+                                        onUpload={() => openPicker(false)}
+                                    />
+                                )}
+                            </Box>
+
+                            {dropping && (
+                                <Box
+                                    sx={{
+                                        position: "absolute",
+                                        inset: 0,
+                                        border: 2,
+                                        borderColor: "primary.main",
+                                        borderRadius: { md: 4 },
+                                        bgcolor: "rgba(11,87,208,.08)",
+                                        pointerEvents: "none",
+                                        display: "flex",
+                                        alignItems: "flex-end",
+                                        justifyContent: "center",
+                                        pb: 6,
+                                    }}
+                                >
+                                    <Stack
+                                        direction="row"
+                                        spacing={1.5}
+                                        alignItems="center"
+                                        sx={{
+                                            bgcolor: "primary.main",
+                                            color: "#fff",
+                                            px: 3,
+                                            py: 1.5,
+                                            borderRadius: 999,
+                                        }}
+                                    >
+                                        <CloudUploadOutlinedIcon />
+                                        <Typography>
+                                            Thả tệp để tải lên{" "}
+                                            {currentFolder
+                                                ? `“${currentFolder.name}”`
+                                                : "Drive của tôi"}
+                                        </Typography>
+                                    </Stack>
+                                </Box>
+                            )}
+                        </>
                     )}
                 </Box>
                 {details &&
