@@ -218,6 +218,12 @@ const PATTERNS = [
         keys: ["id", "index"],
         handler: "shares.publicChunk",
     },
+    {
+        method: "GET",
+        re: /^\/api\/s\/([^/]+)\/slice\/(\d+)$/,
+        keys: ["id", "slice"],
+        handler: "shares.publicSlice",
+    },
 ];
 
 function route(method, pathname) {

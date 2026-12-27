@@ -14,27 +14,35 @@
  *     db.json  shares[id]          owner, sizes, expiry, encrypted meta
  *     shares/<id>/<n>.bin          one encrypted chunk each
  */
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { statfs } from "node:fs/promises";
 
 import { HttpError } from "./app.js";
 
 const DAY = 24 * 60 * 60 * 1000;
+const MB = 1024 * 1024;
+// Older shares on disk used 8 MiB chunks; new copy shares use 2 MiB so direct
+// uploads stay small and browser streaming starts/seeks quickly.
+export const LEGACY_SHARE_CHUNK = 8 * MB;
 // plaintext chunk size; each stored chunk is 16 bytes longer (the GCM tag)
-export const SHARE_CHUNK = 8 * 1024 * 1024;
+export const SHARE_CHUNK = 2 * MB;
 export const SHARE_LIMITS = {
-    chunkBytes: SHARE_CHUNK + 16,
-    fileBytes: 2 * 1024 * 1024 * 1024,
+    chunkBytes: LEGACY_SHARE_CHUNK + 16,
+    fileBytes: 2 * 1024 * MB,
     sharesPerUser: 500,
     maxDays: 3650,
     // an upload abandoned halfway is swept after this long
     incompleteTtl: DAY,
     // keep this much disk free for the rest of the VPS
-    diskReserve: 1024 * 1024 * 1024,
+    diskReserve: 1024 * MB,
+    maxSources: 64,
+    maxSourceBytes: 4000 * 524288,
+    proxyReadMax: MB,
 };
 
 const idRe = /^[A-Za-z0-9_-]{22}$/;
 const b64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const chunkSizeOf = (share) => share.chunkSize ?? LEGACY_SHARE_CHUNK;
 
 /** What a GET handler returns to stream a file instead of JSON. */
 export class FileReply {
@@ -74,14 +82,25 @@ export class Window {
 }
 
 export class Shares {
-    constructor({ db, authenticate, now, quota, quotaGuard = true }) {
+    constructor({
+        db,
+        authenticate,
+        now,
+        quota,
+        quotaGuard = true,
+        tgx = null,
+        owners = tgx?.owners ?? null,
+    }) {
         this.db = db;
         this.authenticate = authenticate;
         this.now = now;
         this.quota = quota;
         this.quotaGuard = quotaGuard;
+        this.tgx = tgx;
+        this.owners = owners;
+        this.uploadKeys = new Map();
         this.metaByIp = new Window(300, 15 * 60 * 1000);
-        this.chunkByIp = new Window(3000, 15 * 60 * 1000);
+        this.chunkByIp = new Window(6000, 15 * 60 * 1000);
     }
 
     get #all() {
@@ -116,22 +135,57 @@ export class Shares {
     #view(id, share) {
         return {
             id,
+            mode: share.mode ?? "copy",
             createdAt: share.createdAt,
             expiresAt: share.expiresAt,
             bytes: share.bytes,
+            size: share.size ?? share.bytes,
             complete: share.complete,
         };
+    }
+
+    async #uploader(req, res) {
+        const id = this.#id(req.params.id);
+        const supplied = req.headers?.["x-share-key"];
+        if (supplied !== undefined) {
+            const entry = this.uploadKeys.get(id);
+            const given = Buffer.from(
+                typeof supplied === "string" ? supplied : "",
+            );
+            const wanted = Buffer.from(entry?.key ?? "");
+            const share = this.#all[id];
+            if (
+                !entry ||
+                !share ||
+                share.owner !== entry.owner ||
+                given.length !== wanted.length ||
+                !timingSafeEqual(given, wanted)
+            ) {
+                throw new HttpError(404, "share_not_found");
+            }
+            return share;
+        }
+        const { user } = await this.authenticate(req, res);
+        return this.#own(user, id);
+    }
+
+    revokeUploadKeys(username) {
+        for (const [id, entry] of this.uploadKeys) {
+            if (entry.owner === username) this.uploadKeys.delete(id);
+        }
     }
 
     // ----- owner side -------------------------------------------------------
 
     /**
-     * Reserve a share before its chunks arrive. `bytes` is the plaintext size,
-     * which only sizes the reservation; the real size is inside the encrypted
-     * meta, and the reader checks it.
+     * Reserve a copy share before its chunks arrive, or create an instant
+     * zero-copy proxy share backed by the owner's shared-Telegram messages.
      */
     async create(req, res) {
         const { user } = await this.authenticate(req, res);
+        const mode = req.body.mode ?? "copy";
+        if (mode !== "copy" && mode !== "proxy")
+            throw new HttpError(400, "bad_mode");
         const bytes = Number(req.body.bytes);
         if (
             !Number.isInteger(bytes) ||
@@ -155,9 +209,81 @@ export class Shares {
             typeof meta?.ct !== "string" ||
             !b64.test(meta.iv) ||
             !b64.test(meta.ct) ||
-            meta.ct.length > 8192
+            meta.ct.length > 32768
         ) {
             throw new HttpError(400, "bad_meta");
+        }
+
+        if (mode === "proxy") {
+            if (!this.tgx || !this.owners)
+                throw new HttpError(400, "proxy_unavailable");
+            const rawSources = req.body.sources;
+            if (
+                !Array.isArray(rawSources) ||
+                rawSources.length < 1 ||
+                rawSources.length > SHARE_LIMITS.maxSources
+            ) {
+                throw new HttpError(400, "bad_sources");
+            }
+            const sources = [];
+            let storedBytes = 0;
+            for (const item of rawSources) {
+                const msgId = Number(item?.id);
+                const size = Number(item?.size);
+                if (
+                    !Number.isSafeInteger(msgId) ||
+                    msgId <= 0 ||
+                    !Number.isSafeInteger(size) ||
+                    size < 0 ||
+                    size > SHARE_LIMITS.maxSourceBytes
+                ) {
+                    throw new HttpError(400, "bad_sources");
+                }
+                if (!this.owners.owns(user.id, msgId))
+                    throw new HttpError(404, "not_found");
+                storedBytes += size;
+                sources.push({ id: msgId, size });
+            }
+            // Account for per-512 KiB GCM tag overhead on encrypted files.
+            const maxStored =
+                SHARE_LIMITS.fileBytes +
+                Math.ceil(SHARE_LIMITS.fileBytes / 524288) * 16 +
+                1024;
+            if (storedBytes > maxStored) {
+                throw new HttpError(400, "bad_size", {
+                    max: SHARE_LIMITS.fileBytes,
+                });
+            }
+
+            const mine = Object.values(this.#all).filter(
+                (s) => s.owner === user.username,
+            );
+            if (mine.length >= SHARE_LIMITS.sharesPerUser)
+                throw new HttpError(409, "too_many_shares");
+
+            const id = randomBytes(16).toString("base64url");
+            const createdAt = this.now();
+            const expiresAt = days === null ? null : createdAt + days * DAY;
+            this.#all[id] = {
+                owner: user.username,
+                ownerId: user.id,
+                mode: "proxy",
+                createdAt,
+                expiresAt,
+                bytes: 0,
+                size: bytes,
+                sources,
+                meta: { iv: meta.iv, ct: meta.ct },
+                complete: true,
+            };
+            await this.db.save();
+            return {
+                id,
+                mode: "proxy",
+                complete: true,
+                createdAt,
+                expiresAt,
+            };
         }
 
         // Keep the final quota check and reservation in one synchronous turn.
@@ -187,27 +313,37 @@ export class Shares {
         }
 
         const id = randomBytes(16).toString("base64url");
+        const uploadKey = randomBytes(24).toString("base64url");
         this.#all[id] = {
             owner: user.username,
+            mode: "copy",
             createdAt: this.now(),
             expiresAt: days === null ? null : this.now() + days * DAY,
             bytes,
+            chunkSize: SHARE_CHUNK,
             chunks: Math.max(1, Math.ceil(bytes / SHARE_CHUNK)),
             meta: { iv: meta.iv, ct: meta.ct },
             complete: false,
         };
+        this.uploadKeys.set(id, { key: uploadKey, owner: user.username });
         await this.db.save();
-        return { id, chunkSize: SHARE_CHUNK, chunks: this.#all[id].chunks };
+        return {
+            id,
+            mode: "copy",
+            chunkSize: SHARE_CHUNK,
+            chunks: this.#all[id].chunks,
+            uploadKey,
+        };
     }
 
     async putChunk(req, res) {
-        const { user } = await this.authenticate(req, res);
-        const share = this.#own(user, req.params.id);
+        const share = await this.#uploader(req, res);
         const index = Number(req.params.index);
         if (share.complete) throw new HttpError(409, "share_complete");
         if (!Number.isInteger(index) || index < 0 || index >= share.chunks)
             throw new HttpError(400, "bad_chunk");
-        if (req.raw.length < 16 || req.raw.length > SHARE_LIMITS.chunkBytes)
+        const maxChunk = chunkSizeOf(share) + 16;
+        if (req.raw.length < 16 || req.raw.length > maxChunk)
             throw new HttpError(400, "bad_chunk");
         await this.db.writeChunk(req.params.id, index, req.raw);
         return { ok: true };
@@ -216,11 +352,13 @@ export class Shares {
     async complete(req, res) {
         const { user } = await this.authenticate(req, res);
         const share = this.#own(user, req.params.id);
+        if (share.mode === "proxy") return this.#view(req.params.id, share);
         for (let i = 0; i < share.chunks; i += 1) {
             if (!(await this.db.chunkSize(req.params.id, i)))
                 throw new HttpError(409, "chunk_missing", { index: i });
         }
         share.complete = true;
+        this.uploadKeys.delete(req.params.id);
         await this.db.save();
         return this.#view(req.params.id, share);
     }
@@ -246,9 +384,20 @@ export class Shares {
     publicMeta(req) {
         this.metaByIp.take(req.ip, this.now());
         const share = this.#live(req.params.id);
+        if (share.mode === "proxy") {
+            return {
+                mode: "proxy",
+                meta: share.meta,
+                sources: share.sources.map((s) => ({ size: s.size })),
+                createdAt: share.createdAt,
+                expiresAt: share.expiresAt,
+            };
+        }
         return {
+            mode: "copy",
             meta: share.meta,
             chunks: share.chunks,
+            chunkSize: chunkSizeOf(share),
             createdAt: share.createdAt,
             expiresAt: share.expiresAt,
         };
@@ -257,6 +406,7 @@ export class Shares {
     async publicChunk(req) {
         this.chunkByIp.take(req.ip, this.now());
         const share = this.#live(req.params.id);
+        if (share.mode === "proxy") throw new HttpError(404, "share_not_found");
         const index = Number(req.params.index);
         if (!Number.isInteger(index) || index < 0 || index >= share.chunks)
             throw new HttpError(404, "share_not_found");
@@ -265,12 +415,59 @@ export class Shares {
         return new FileReply(this.db.chunkPath(req.params.id, index), size);
     }
 
+    async publicSlice(req) {
+        this.chunkByIp.take(req.ip, this.now());
+        const share = this.#live(req.params.id);
+        if (share.mode !== "proxy" || !this.tgx)
+            throw new HttpError(404, "share_not_found");
+        const sliceIndex = Number(req.params.slice);
+        if (
+            !Number.isInteger(sliceIndex) ||
+            sliceIndex < 0 ||
+            sliceIndex >= share.sources.length
+        ) {
+            throw new HttpError(404, "share_not_found");
+        }
+        const source = share.sources[sliceIndex];
+        const parseIntParam = (value) =>
+            typeof value === "string" && /^\d+$/.test(value)
+                ? Number(value)
+                : NaN;
+        const offset = parseIntParam(req.query?.offset);
+        const limit = parseIntParam(req.query?.limit);
+        if (
+            !Number.isSafeInteger(offset) ||
+            offset < 0 ||
+            offset >= source.size ||
+            !Number.isSafeInteger(limit) ||
+            limit < 1 ||
+            limit > SHARE_LIMITS.proxyReadMax
+        ) {
+            throw new HttpError(400, "bad_range");
+        }
+        const take = Math.min(limit, source.size - offset);
+        try {
+            return await this.tgx.readFile(
+                share.ownerId,
+                source.id,
+                offset,
+                take,
+            );
+        } catch (error) {
+            if (error instanceof HttpError && error.status === 404)
+                throw new HttpError(404, "share_not_found");
+            throw error;
+        }
+    }
+
     // ----- housekeeping -----------------------------------------------------
 
     async #drop(id) {
+        const share = this.#all[id];
+        this.uploadKeys.delete(id);
         delete this.#all[id];
         await this.db.save();
-        await this.db.deleteShare(id);
+        if (share?.mode !== "proxy") await this.db.deleteShare(id);
     }
 
     async dropOwner(username) {

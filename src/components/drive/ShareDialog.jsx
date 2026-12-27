@@ -26,6 +26,7 @@ import { describeError } from "../../services/api";
 import {
     createShare,
     isExpired,
+    isProxyShareAvailable,
     revokeShare,
     shareLink,
 } from "../../services/shares";
@@ -132,9 +133,11 @@ export default function ShareDialog({
         }
     }
 
+    const proxyMode = isProxyShareAvailable();
     const progressLabel = {
-        download: "Đang lấy tệp từ Telegram…",
-        upload: "Đang mã hoá và tải lên máy chủ…",
+        proxy: "Đang tạo link chia sẻ…",
+        download: "Đang chuẩn bị tệp từ Telegram…",
+        upload: "Đang mã hoá và đẩy lên máy chủ…",
         remove: "Đang xoá link…",
     }[work?.stage];
 
@@ -223,12 +226,13 @@ export default function ShareDialog({
                     {choosing && (
                         <>
                             <Typography variant="body2" color="text.secondary">
-                                Ai có link đều tải được tệp mà không cần tài
-                                khoản. Một bản sao mã hoá (
-                                {formatSize(record.size ?? 0)}) được lưu trên
-                                máy chủ CloudGram; khoá giải mã chỉ nằm trong
-                                link nên máy chủ không đọc được. Khi link hết
-                                hạn hoặc bị xoá, bản sao bị xoá theo.
+                                {proxyMode
+                                    ? `Ai có link đều xem hoặc tải được tệp (${formatSize(
+                                          record.size ?? 0,
+                                      )}) mà không cần tài khoản. Tạo link tức thì không chép thêm bản sao lên VPS; khoá giải mã chỉ nằm trong link nên máy chủ không đọc được.`
+                                    : `Ai có link đều xem hoặc tải được tệp mà không cần tài khoản. Một bản sao mã hoá (${formatSize(
+                                          record.size ?? 0,
+                                      )}) được lưu trên máy chủ CloudGram; khoá giải mã chỉ nằm trong link nên máy chủ không đọc được. Khi link hết hạn hoặc bị xoá, bản sao bị xoá theo.`}
                             </Typography>
                             <Typography variant="subtitle2" sx={{ mt: 2 }}>
                                 Thời hạn của link

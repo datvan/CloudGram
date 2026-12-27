@@ -10,13 +10,12 @@ import {
 import { Store } from "../redux/store";
 import { messagesOf } from "./splitPlan";
 import {
+    downloadEncrypted,
     downloadIntegrity,
     downloadParts,
-    encryptedRange,
     filePart,
 } from "./transfer";
 import { lockArchiveTemp } from "../services/archive/archiveTemp.js";
-import { CHUNK } from "../services/fileCrypto";
 
 /** The full-size copy of a photo: its location type and byte size. */
 function largestPhotoSize(photo) {
@@ -231,8 +230,10 @@ export async function fetchFile(
         const record = getRecord(id);
         const ids =
             record?.file_id === file_id ||
-            (record?.parts?.length > 1 && record.parity?.retired?.includes(file_id))
-                ? messagesOf(record) : [file_id];
+            (record?.parts?.length > 1 &&
+                record.parity?.retired?.includes(file_id))
+                ? messagesOf(record)
+                : [file_id];
         if (ids.length > 1) {
             const blob = await fetchSlices(
                 id,
@@ -280,35 +281,29 @@ export async function fetchFile(
                     : null;
             if (owned && size > TO_DISK && !disk)
                 throw new Error("archive_source_opfs_required");
-            const chunks = [];
             try {
                 signal?.throwIfAborted();
                 assertCurrent?.();
-                if (!size)
-                    await encryptedRange(client, file, record.enc, 0, -1);
-                for (let start = 0; start < size; start += CHUNK) {
-                    const bytes = await encryptedRange(
-                        client,
-                        file,
-                        record.enc,
-                        start,
-                        Math.min(size - 1, start + CHUNK - 1),
-                    );
-                    check();
-                    if (disk) await disk.write(bytes, start);
-                    else chunks.push(bytes);
-                    dispatch(
-                        downloadProgress(
-                            id,
-                            ((start + bytes.length) / size) * 100,
-                        ),
-                    );
-                }
-                if (owned) check();
-                const blob = new Blob(
-                    [disk ? await disk.finish() : new Blob(chunks)],
-                    { type: record.mime || "application/octet-stream" },
+                const plain = await downloadEncrypted(
+                    client,
+                    file,
+                    record.enc,
+                    {
+                        write: disk?.write,
+                        check,
+                        onProgress: (loaded) =>
+                            dispatch(
+                                downloadProgress(
+                                    id,
+                                    (loaded / Math.max(1, size)) * 100,
+                                ),
+                            ),
+                    },
                 );
+                if (owned) check();
+                const blob = new Blob([disk ? await disk.finish() : plain], {
+                    type: record.mime || "application/octet-stream",
+                });
                 dispatch(completedProgress(id));
                 return owned
                     ? { blob, dispose: disk?.dispose ?? (async () => {}) }
@@ -447,26 +442,18 @@ async function fetchSlices(
             );
             if (records[i].enc) {
                 const enc = records[i].enc;
-                if (!enc.size)
-                    await encryptedRange(client, file, enc, 0, -1, integrity);
-                for (let at = 0; at < enc.size; at += CHUNK) {
-                    const bytes = await encryptedRange(
-                        client,
-                        file,
-                        enc,
-                        at,
-                        Math.min(enc.size - 1, at + CHUNK - 1),
-                        integrity,
-                    );
-                    if (owned) check();
-                    await disk.write(bytes, start + at);
-                    dispatch(
-                        downloadProgress(
-                            id,
-                            ((start + at + bytes.length) / total) * 100,
+                await downloadEncrypted(client, file, enc, {
+                    integrity,
+                    check: owned ? check : undefined,
+                    write: (bytes, offset) => disk.write(bytes, start + offset),
+                    onProgress: (loaded) =>
+                        dispatch(
+                            downloadProgress(
+                                id,
+                                ((start + loaded) / Math.max(1, total)) * 100,
+                            ),
                         ),
-                    );
-                }
+                });
                 if (integrity) {
                     if (owned) check();
                     await integrity.finish();

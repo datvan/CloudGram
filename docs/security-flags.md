@@ -12,7 +12,7 @@ security exposure.
 | `VITE_FEATURE_FILE_ENCRYPTION`        | Frontend build environment | `0` disables encryption for new uploads; existing encrypted files still require their keys                                                                                        |
 | `VITE_FEATURE_SLICE_INTEGRITY`        | Frontend build environment | Default on; only `0` disables per-slice `partsHash` at upload, quick checks after split uploads, whole-file download hash checks and on-demand quick/deep checks in Details         |
 | `VITE_FEATURE_PARITY`                 | Frontend build environment | Default on; only `0` disables automatic protection, recovery operations and the protection UI for split files                                                                    |
-| `VITE_SECURITY_STREAM_GUARD`          | Frontend build environment | Stream requests require a requesting tab and audio/video destination; responses carry restrictive CSP and nosniff, with passive MIME fallback                                     |
+| `VITE_SECURITY_STREAM_GUARD`          | Frontend build environment | Stream requests (`/stream/` and `/share-stream/`) require a requesting tab and audio/video destination; responses carry restrictive CSP and nosniff, with passive MIME fallback |
 | `VITE_SECURITY_UPLOAD_OWNER`          | Frontend build environment | Queued, retrying and in-flight uploads remain bound to their original account session; stale dialogs, resume and Dropbox producers stop before enqueuing into a different account; share creation/revocation, tree backup, restore and Telegram import also stop after an account change |
 | `VITE_SECURITY_LOG_OWNER`             | Frontend build environment | Pending upload-log batches capture owner and key before logout; reads discard results after an account switch                                                                     |
 | `CLOUDGRAM_SECURITY_CREDENTIAL_GUARD` | API environment            | Login cannot issue a session using a verifier superseded during password verification                                                                                             |
@@ -191,6 +191,10 @@ Set the flag to `0` and restart to disable the route and discard existing keys.
 The browser uses `VITE_PLAY_DIRECT_URL` when both it and the key are present;
 network failure falls back to the cookie route for the rest of that upload.
 The direct-host nginx location permits only PUT and OPTIONS from the app origin.
+Copy-mode share uploads (`PUT /api/shares/<id>/chunks/<index>`) also accept a
+per-share `X-Share-Key` on the direct host (revoked on completion, removal,
+logout, password change, reset or account deletion) and fall back to the
+same-origin cookie route if unreachable.
 
 ### Direct Telegram proxy reads
 

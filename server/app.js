@@ -237,6 +237,8 @@ export class CloudGramApi {
             now,
             quota: shareQuota,
             quotaGuard: shareQuotaGuard,
+            tgx,
+            owners,
             authenticate: (req, res) => this.authenticate(req, res),
         });
         this.play = new Play({
@@ -292,6 +294,7 @@ export class CloudGramApi {
         if (reset) {
             if (this.thumbs) await this.thumbs.deleteUser(user.id);
             this.tgx?.revokeDirectUploads?.(name);
+            this.shares.revokeUploadKeys(name);
             this.#revokeReadKeys(name);
             // the vault is sealed by the old password, so it goes too
             delete user.verifier;
@@ -315,6 +318,7 @@ export class CloudGramApi {
         const user = this.db.data.users[name];
         if (!user) throw new Error(`no user ${name}`);
         this.tgx?.revokeDirectUploads?.(name);
+        this.shares.revokeUploadKeys(name);
         this.#revokeReadKeys(name);
         if (this.thumbs) await this.thumbs.deleteUser(user.id);
         await this.db.deleteTree(user.id);
@@ -986,6 +990,7 @@ export class CloudGramApi {
             const session = this.db.data.sessions[sha256(token)];
             if (session) {
                 this.tgx?.revokeDirectUploads?.(session.username);
+                this.shares.revokeUploadKeys(session.username);
                 this.#revokeReadKeys(session.username);
                 this.#releaseLeaseOf(session.username, req.body.browserId);
                 // a video relayed to a player holds its own key, not the cookie
@@ -1001,6 +1006,7 @@ export class CloudGramApi {
     async logoutOthers(req, res) {
         const { user, sessionKey } = await this.#passwordSession(req, res);
         this.#dropSessions(user.username, sessionKey);
+        this.shares.revokeUploadKeys(user.username);
         await this.play.dropOwner(user.username);
         await this.db.save();
         return { ok: true };
@@ -1035,6 +1041,7 @@ export class CloudGramApi {
         Object.assign(user, { kdf, verifier, wrappedDek });
         delete user.quick;
         this.#dropSessions(user.username, sessionKey);
+        this.shares.revokeUploadKeys(user.username);
         await this.play.dropOwner(user.username);
         await this.db.save();
         return { ok: true };

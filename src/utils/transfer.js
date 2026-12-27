@@ -244,9 +244,7 @@ export async function uploadParts(client, file, options = {}) {
     if (!resume.fileId && hashing) resume.partHashes = [];
     const fileId = (resume.fileId ??= helpers.generateRandomLong());
     const done = (resume.done ??= new Set());
-    const integrity = hashing
-        ? partIntegrity(parts, resume.partHashes)
-        : null;
+    const integrity = hashing ? partIntegrity(parts, resume.partHashes) : null;
     const dcId = client.session.dcId;
     const partBytes = (index) => Math.min(partSize, size - index * partSize);
     let next = 0;
@@ -325,7 +323,12 @@ export async function uploadParts(client, file, options = {}) {
 const downloadTurns = turns(DOWNLOAD_DEFAULTS.inflight);
 const receivedMeter = rateMeter();
 
-export async function pooledFilePart(client, target, index, partSize = DOWNLOAD_DEFAULTS.partSize) {
+export async function pooledFilePart(
+    client,
+    target,
+    index,
+    partSize = DOWNLOAD_DEFAULTS.partSize,
+) {
     await downloadTurns.take();
     try {
         return await filePart(client, target, index, partSize);
@@ -391,6 +394,108 @@ export function downloadIntegrity(record, size, slice, total) {
 
 /** Bytes a second arriving lately, all downloads together. */
 export const downloadRate = () => receivedMeter.rate();
+
+/**
+ * Download and decrypt an entire encrypted file by reading each 1 MiB
+ * ciphertext block once in parallel batches, avoiding the 3x re-read and
+ * serial round-trips of calling `encryptedRange` per 512 KiB chunk.
+ */
+export async function downloadEncrypted(
+    client,
+    file,
+    enc,
+    {
+        write,
+        onProgress,
+        integrity,
+        check,
+        batchBlocks = DOWNLOAD_DEFAULTS.inflight,
+    } = {},
+) {
+    if ((file.cipherSize ?? file.size) !== encryptedSize(enc.size))
+        throw new Error("Encrypted file size mismatch");
+    const key = await importFileKey(enc);
+    if (!enc.size) {
+        check?.();
+        const block = await pooledFilePart(client, file, 0, MB);
+        check?.();
+        if (integrity) await integrity.add(block, 0);
+        if (block.length < 16) throw new Error("Encrypted file truncated");
+        await decryptFileChunk(key, enc, 0, block.subarray(0, 16), true);
+        onProgress?.(0);
+        return write ? null : new Uint8Array(0);
+    }
+
+    const totalCipher = encryptedSize(enc.size);
+    const totalBlocks = Math.ceil(totalCipher / MB);
+    const totalChunks = chunkCount(enc.size);
+    const out = write ? null : new Uint8Array(enc.size);
+    let carry = new Uint8Array(0);
+    let chunkIndex = 0;
+    let written = 0;
+
+    for (
+        let blockStart = 0;
+        blockStart < totalBlocks;
+        blockStart += batchBlocks
+    ) {
+        check?.();
+        const count = Math.min(batchBlocks, totalBlocks - blockStart);
+        const blocks = await Promise.all(
+            Array.from({ length: count }, (_, i) =>
+                pooledFilePart(client, file, blockStart + i, MB),
+            ),
+        );
+        check?.();
+        if (integrity) {
+            for (const [i, block] of blocks.entries()) {
+                await integrity.add(block, (blockStart + i) * MB);
+                check?.();
+            }
+        }
+        const combinedLen =
+            carry.length + blocks.reduce((sum, b) => sum + b.length, 0);
+        const combined = new Uint8Array(combinedLen);
+        combined.set(carry, 0);
+        let pos = carry.length;
+        for (const block of blocks) {
+            combined.set(block, pos);
+            pos += block.length;
+        }
+
+        const jobs = [];
+        let cursor = 0;
+        while (chunkIndex < totalChunks) {
+            const plainLen = Math.min(CHUNK, enc.size - chunkIndex * CHUNK);
+            const cipherLen = plainLen + 16;
+            if (cursor + cipherLen > combined.length) break;
+            const index = chunkIndex++;
+            const isLast = index === totalChunks - 1;
+            const slice = combined.subarray(cursor, cursor + cipherLen);
+            cursor += cipherLen;
+            jobs.push({ index, isLast, slice });
+        }
+        carry = combined.slice(cursor);
+
+        const decrypted = await Promise.all(
+            jobs.map(({ index, isLast, slice }) =>
+                decryptFileChunk(key, enc, index, slice, isLast),
+            ),
+        );
+        check?.();
+        for (const plain of decrypted) {
+            if (write) await write(plain, written);
+            else out.set(plain, written);
+            written += plain.length;
+            check?.();
+            onProgress?.(written);
+        }
+    }
+
+    if (chunkIndex !== totalChunks || carry.length !== 0)
+        throw new Error("Encrypted file truncated");
+    return out;
+}
 
 /** Read and authenticate whole encrypted chunks before returning a plaintext range. */
 export async function encryptedRange(client, file, enc, start, end, integrity) {

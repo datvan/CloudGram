@@ -11,9 +11,16 @@ import { join } from "node:path";
 import { CloudGramApi } from "../app.js";
 import { Db } from "../db.js";
 import { createApiServer } from "../http.js";
-import { SHARE_CHUNK } from "../shares.js";
+import { LEGACY_SHARE_CHUNK, SHARE_CHUNK } from "../shares.js";
+import { Owners } from "../owners.js";
+import { TelegramProxy } from "../tg-proxy.js";
 import * as vault from "../../src/services/crypto.js";
+import * as fc from "../../src/services/fileCrypto.js";
 import * as sc from "../../src/services/shareCrypto.js";
+import {
+    createShareReader,
+    shareMediaKind,
+} from "../../src/services/shareStream.js";
 
 const ORIGIN = "https://cg.test";
 const DAY = 24 * 60 * 60 * 1000;
@@ -246,4 +253,371 @@ test("uploads need the owner, the origin, bytes and quota", async () => {
     await api.sweep();
     await signIn();
     assert.equal((await call("GET", "/api/shares")).body.shares.length, 0);
+});
+
+test("direct upload uses X-Share-Key without cookie and revokes on complete and logout", async () => {
+    await signIn();
+    const plain = new Uint8Array(4096).map((_, i) => (i * 13) % 251);
+    const { key, secret } = await sc.newShareKey();
+    const meta = await sc.encryptMeta(key, {
+        name: "clip.mp4",
+        mime: "video/mp4",
+        size: plain.length,
+    });
+    const created = await call("POST", "/api/shares", {
+        bytes: plain.length,
+        days: 7,
+        meta,
+    });
+    assert.equal(created.status, 200);
+    const { id, uploadKey } = created.body;
+    assert.ok(typeof uploadKey === "string" && uploadKey.length >= 24);
+
+    const sealed = await sc.encryptChunk(key, 0, plain);
+    // wrong key rejected
+    assert.equal(
+        (
+            await putChunk(id, 0, sealed, {
+                Cookie: "",
+                "X-Share-Key": "wrong-key",
+            })
+        ).status,
+        404,
+    );
+    // valid key succeeds without cookie
+    assert.equal(
+        (
+            await putChunk(id, 0, sealed, {
+                Cookie: "",
+                "X-Share-Key": uploadKey,
+            })
+        ).status,
+        200,
+    );
+    assert.equal(
+        (await call("POST", `/api/shares/${id}/complete`, {})).status,
+        200,
+    );
+    // uploadKey revoked after complete
+    assert.equal(
+        (
+            await putChunk(id, 0, sealed, {
+                Cookie: "",
+                "X-Share-Key": uploadKey,
+            })
+        ).status,
+        404,
+    );
+
+    // reader streams and downloads copy share
+    const info = await (await fetch(`${base}/api/s/${id}`)).json();
+    assert.equal(info.mode, "copy");
+    assert.equal(info.chunkSize, SHARE_CHUNK);
+    const reader = createShareReader({
+        id,
+        info,
+        key: await sc.importShareKey(secret),
+        meta: await sc.decryptMeta(await sc.importShareKey(secret), info.meta),
+        fetchChunk: async (sid, index) =>
+            new Uint8Array(
+                await (
+                    await fetch(`${base}/api/s/${sid}/${index}`)
+                ).arrayBuffer(),
+            ),
+    });
+    const partial = await reader.readRange(100, 599);
+    assert.deepEqual(partial.bytes, plain.subarray(100, 600));
+    const blob = await reader.download();
+    assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), plain);
+
+    // logout revokes in-flight upload keys
+    const second = await call("POST", "/api/shares", {
+        bytes: plain.length,
+        days: 1,
+        meta,
+    });
+    assert.equal(second.status, 200);
+    await call("POST", "/api/auth/logout", {});
+    assert.equal(
+        (
+            await putChunk(second.body.id, 0, sealed, {
+                Cookie: "",
+                "X-Share-Key": second.body.uploadKey,
+            })
+        ).status,
+        404,
+    );
+    await signIn();
+    await call("DELETE", `/api/shares/${id}`, {});
+    await call("DELETE", `/api/shares/${second.body.id}`, {});
+});
+
+test("legacy 8 MiB share records stay readable without mode or chunkSize fields", async () => {
+    await signIn();
+    const plain = new Uint8Array(1024).fill(9);
+    const { key, secret } = await sc.newShareKey();
+    const meta = await sc.encryptMeta(key, {
+        name: "old.bin",
+        mime: "application/octet-stream",
+        size: plain.length,
+    });
+    const created = await call("POST", "/api/shares", {
+        bytes: plain.length,
+        days: null,
+        meta,
+    });
+    const { id } = created.body;
+    await putChunk(id, 0, await sc.encryptChunk(key, 0, plain));
+    await call("POST", `/api/shares/${id}/complete`, {});
+    // Simulate a record written before mode/chunkSize were stored
+    delete api.db.data.shares[id].mode;
+    delete api.db.data.shares[id].chunkSize;
+    const res = await fetch(`${base}/api/s/${id}`);
+    const info = await res.json();
+    assert.equal(info.mode, "copy");
+    assert.equal(info.chunkSize, LEGACY_SHARE_CHUNK);
+    const got = await fetchShare(id, secret);
+    assert.deepEqual(got.bytes, plain);
+    await call("DELETE", `/api/shares/${id}`, {});
+});
+
+test("zero-copy proxy shares stream encrypted single & split files with zero disk quota", async () => {
+    const pDir = await mkdtemp(join(tmpdir(), "cg-proxy-shares-"));
+    const pDb = await new Db(pDir).open();
+    const owners = await new Owners(pDir).open();
+    const stored = new Map();
+    const tgx = new TelegramProxy({
+        owners,
+        telegram: {
+            savePart: async () => true,
+            send: async () => {
+                throw new Error("unused");
+            },
+            getMessages: async (ids) =>
+                ids.map((id) =>
+                    stored.has(id)
+                        ? {
+                              id,
+                              document: {
+                                  id,
+                                  accessHash: 0,
+                                  fileReference: Buffer.alloc(0),
+                                  size: stored.get(id).length,
+                                  mimeType: "video/mp4",
+                                  attributes: [],
+                              },
+                          }
+                        : null,
+                ),
+            getFile: async (doc, offset, limit) =>
+                stored.get(doc.id).subarray(offset, offset + limit),
+            deleteMessages: async () => {},
+        },
+    });
+    let pClock = Date.now();
+    const pApi = new CloudGramApi({
+        db: pDb,
+        pepper: "y".repeat(40),
+        now: () => pClock,
+        shareQuota: 100, // tiny disk quota: proxy shares must still work (0 disk bytes)
+        tgx,
+        owners,
+    });
+    const pServer = createApiServer(pApi, {
+        origin: ORIGIN,
+        secureCookies: false,
+        log: { error() {} },
+    });
+    await new Promise((resolve) => pServer.listen(0, "127.0.0.1", resolve));
+    const pBase = `http://127.0.0.1:${pServer.address().port}`;
+    let pCookie = "";
+    const pCall = async (method, path, body) => {
+        const res = await fetch(pBase + path, {
+            method,
+            headers: {
+                ...(body ? { "Content-Type": "application/json" } : {}),
+                ...(pCookie ? { Cookie: pCookie } : {}),
+                Origin: ORIGIN,
+            },
+            body: body ? JSON.stringify(body) : undefined,
+        });
+        const set = res.headers.getSetCookie();
+        if (set.length) pCookie = set[0].split(";")[0];
+        return { status: res.status, body: await res.json() };
+    };
+
+    try {
+        const token = await pApi.issueSetup("alice");
+        const kdf = { ...vault.newKdf(), iterations: 600_000 };
+        const { loginKey, kek } = await vault.deriveKeys("long password!", kdf);
+        const { wrappedDek } = await vault.createDek(kek);
+        await pCall("POST", "/api/auth/setup", {
+            token,
+            kdf,
+            loginKey,
+            wrappedDek,
+            remember: true,
+        });
+        const aliceId = pDb.data.users.alice.id;
+
+        // Build two encrypted slices (slice 0: 600 KiB across 2 enc chunks, slice 1: 120 KiB)
+        async function sealSlice(plain) {
+            const enc = { ...fc.newFileKey(), size: plain.length };
+            const k = await fc.importFileKey(enc);
+            const count = fc.chunkCount(plain.length);
+            const out = new Uint8Array(fc.encryptedSize(plain.length));
+            let at = 0;
+            for (let i = 0; i < count; i += 1) {
+                const chunk = plain.subarray(
+                    i * fc.CHUNK,
+                    Math.min(plain.length, (i + 1) * fc.CHUNK),
+                );
+                const c = await fc.encryptChunk(
+                    k,
+                    enc,
+                    i,
+                    chunk,
+                    i === count - 1,
+                );
+                out.set(c, at);
+                at += c.length;
+            }
+            return { enc, cipher: Buffer.from(out) };
+        }
+        const plain0 = new Uint8Array(600 * 1024).map((_, i) => (i * 7) % 251);
+        const plain1 = new Uint8Array(120 * 1024).map(
+            (_, i) => (i * 11 + 3) % 251,
+        );
+        const fullPlain = new Uint8Array(plain0.length + plain1.length);
+        fullPlain.set(plain0, 0);
+        fullPlain.set(plain1, plain0.length);
+
+        const s0 = await sealSlice(plain0);
+        const s1 = await sealSlice(plain1);
+        stored.set(101, s0.cipher);
+        stored.set(102, s1.cipher);
+        stored.set(999, Buffer.from("someone else"));
+        await owners.add(aliceId, 101);
+        await owners.add(aliceId, 102);
+        await owners.add("other-user-id", 999);
+
+        const { key, secret } = await sc.newShareKey();
+        const meta = await sc.encryptMeta(key, {
+            name: "movie.mp4",
+            mime: "video/mp4",
+            size: fullPlain.length,
+            parts: [
+                {
+                    size: plain0.length,
+                    cipherSize: s0.cipher.length,
+                    enc: s0.enc,
+                },
+                {
+                    size: plain1.length,
+                    cipherSize: s1.cipher.length,
+                    enc: s1.enc,
+                },
+            ],
+        });
+
+        // Unowned message ID is rejected
+        const stolen = await pCall("POST", "/api/shares", {
+            mode: "proxy",
+            bytes: 12,
+            days: 7,
+            meta,
+            sources: [{ id: 999, size: 12 }],
+        });
+        assert.equal(stolen.status, 404);
+
+        // Owned split file succeeds immediately even though size > shareQuota (100 bytes)
+        const created = await pCall("POST", "/api/shares", {
+            mode: "proxy",
+            bytes: fullPlain.length,
+            days: 7,
+            meta,
+            sources: [
+                { id: 101, size: s0.cipher.length },
+                { id: 102, size: s1.cipher.length },
+            ],
+        });
+        assert.equal(created.status, 200);
+        assert.equal(created.body.mode, "proxy");
+        assert.equal(created.body.complete, true);
+        const shareId = created.body.id;
+
+        // Public meta exposes mode=proxy and slice sizes, NEVER raw message IDs
+        const info = await (await fetch(`${pBase}/api/s/${shareId}`)).json();
+        assert.equal(info.mode, "proxy");
+        assert.deepEqual(info.sources, [
+            { size: s0.cipher.length },
+            { size: s1.cipher.length },
+        ]);
+        assert.equal("id" in info.sources[0], false);
+
+        // Bad range rejected
+        assert.equal(
+            (
+                await fetch(
+                    `${pBase}/api/s/${shareId}/slice/0?offset=0&limit=9999999`,
+                )
+            ).status,
+            400,
+        );
+        assert.equal(
+            (await fetch(`${pBase}/api/s/${shareId}/slice/9?offset=0&limit=10`))
+                .status,
+            404,
+        );
+
+        // Stream range across slice boundary & full download via createShareReader
+        const decodedMeta = await sc.decryptMeta(
+            await sc.importShareKey(secret),
+            info.meta,
+        );
+        assert.equal(shareMediaKind(decodedMeta), "video");
+        const reader = createShareReader({
+            id: shareId,
+            info,
+            key: await sc.importShareKey(secret),
+            meta: decodedMeta,
+            fetchSlice: async (sid, slice, offset, limit) => {
+                const r = await fetch(
+                    `${pBase}/api/s/${sid}/slice/${slice}?offset=${offset}&limit=${limit}`,
+                );
+                assert.equal(r.status, 200);
+                return new Uint8Array(await r.arrayBuffer());
+            },
+        });
+        // Range spanning end of slice 0 into slice 1 (590 KiB .. 620 KiB)
+        const crossStart = 590 * 1024;
+        const crossEnd = 620 * 1024 - 1;
+        const cross = await reader.readRange(crossStart, crossEnd);
+        assert.deepEqual(
+            cross.bytes,
+            fullPlain.subarray(crossStart, crossEnd + 1),
+        );
+        // Out of range returns { error: "range", size }
+        const oob = await reader.readRange(
+            fullPlain.length,
+            fullPlain.length + 10,
+        );
+        assert.equal(oob.error, "range");
+        assert.equal(oob.size, fullPlain.length);
+
+        // Full download reconstructs exact file
+        const blob = await reader.download();
+        assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), fullPlain);
+
+        // If owner removes the source message from owners, public slice returns 404
+        await owners.remove(aliceId, [102]);
+        assert.equal(
+            (await fetch(`${pBase}/api/s/${shareId}/slice/1?offset=0&limit=16`))
+                .status,
+            404,
+        );
+    } finally {
+        pServer.close();
+        await rm(pDir, { recursive: true, force: true });
+    }
 });

@@ -3,7 +3,12 @@ import PropTypes from "prop-types";
 import { Box, Paper, Stack, Typography } from "@mui/material";
 
 /** The centred card every sign-in step sits on, like Google's account pages. */
-export default function AuthShell({ title, subtitle, children }) {
+export default function AuthShell({
+    title,
+    subtitle,
+    maxWidth = 448,
+    children,
+}) {
     return (
         <Box
             sx={{
@@ -13,13 +18,14 @@ export default function AuthShell({ title, subtitle, children }) {
                 justifyContent: "center",
                 bgcolor: "background.default",
                 px: 2,
+                py: 2,
             }}
         >
             <Paper
                 elevation={0}
                 sx={{
                     width: "100%",
-                    maxWidth: 448,
+                    maxWidth,
                     p: { xs: 3, sm: 5 },
                     borderRadius: 7,
                     border: 1,
@@ -56,5 +62,6 @@ export default function AuthShell({ title, subtitle, children }) {
 AuthShell.propTypes = {
     title: PropTypes.node,
     subtitle: PropTypes.node,
+    maxWidth: PropTypes.number,
     children: PropTypes.node,
 };
