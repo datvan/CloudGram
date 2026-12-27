@@ -145,6 +145,10 @@ const EVENTS = {
         ms: "num",
         visibility: ["visible", "hidden", "prerender"],
     },
+    "conn.leaseYield": {
+        reason: ["revoked", "busy", "disconnected"],
+        gapMs: "num",
+    },
     "remove.original": {
         result: ["deleted", "kept", "changed", "locked", "permission"],
     },

@@ -172,28 +172,45 @@ test("lease takeover waits for the holder to let go", async () => {
 
     // the first test left a lease with another browser id; let it go
     api.leases.clear();
-    assert.equal(
-        (await a("POST", "/api/lease", { browserId: A })).body.status,
-        "granted",
+    const granted = await a(
+        "POST",
+        "/api/lease",
+        { browserId: A },
+        { "User-Agent": "Mozilla/5.0 Chrome/131 Windows" },
     );
+    assert.equal(granted.body.status, "granted");
+    assert.equal(granted.body.ttl, 45_000);
     assert.equal(
         (await b("POST", "/api/lease", { browserId: B })).body.status,
         "busy",
     );
     assert.equal(
-        (await b("POST", "/api/lease", { browserId: B, takeover: true })).body
-            .status,
+        (
+            await b(
+                "POST",
+                "/api/lease",
+                { browserId: B, takeover: true },
+                { "User-Agent": "Mozilla/5.0 Firefox/133 Linux" },
+            )
+        ).body.status,
         "waiting",
     );
     // B still has to wait while A has not heard about it
     assert.equal(
-        (await b("POST", "/api/lease", { browserId: B })).body.status,
+        (
+            await b(
+                "POST",
+                "/api/lease",
+                { browserId: B },
+                { "User-Agent": "Mozilla/5.0 Firefox/133 Linux" },
+            )
+        ).body.status,
         "waiting",
     );
-    assert.equal(
-        (await a("POST", "/api/lease", { browserId: A })).body.status,
-        "revoked",
-    );
+    const revoked = await a("POST", "/api/lease", { browserId: A });
+    assert.equal(revoked.body.status, "revoked");
+    assert.equal(revoked.body.holder, "Mozilla/5.0 Firefox/133 Linux");
+    assert.equal(typeof revoked.body.since, "number");
     // only B may write the session now? not yet, A has not released
     assert.equal(
         (

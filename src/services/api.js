@@ -26,7 +26,8 @@ async function request(method, path, body, signal, keepalive) {
             signal,
             keepalive,
         });
-    } catch {
+    } catch (error) {
+        if (error?.name === "TimeoutError") throw new ApiError(0, "timeout");
         throw new ApiError(0, "offline");
     }
     return parse(res);
@@ -98,7 +99,12 @@ export const api = {
     getThumbs: (ids) => request("POST", "/vault/thumbs/get", { ids }),
     deleteThumbs: (ids) => request("POST", "/vault/thumbs/delete", { ids }),
     lease: (browserId, takeover) =>
-        request("POST", "/lease", { browserId, takeover }),
+        request(
+            "POST",
+            "/lease",
+            { browserId, takeover },
+            AbortSignal.timeout(6_000),
+        ),
     release: (browserId) => request("POST", "/lease/release", { browserId }),
     createShare: (body) => request("POST", "/shares", body),
     completeShare: (id) => request("POST", `/shares/${id}/complete`),

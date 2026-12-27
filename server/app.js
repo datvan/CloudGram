@@ -57,7 +57,7 @@ export const LIMITS = {
 const DAY = 24 * 60 * 60 * 1000;
 const REMEMBER_TTL = 30 * DAY;
 const SHORT_TTL = 12 * 60 * 60 * 1000;
-const LEASE_TTL = 30 * 1000;
+const LEASE_TTL = 45 * 1000;
 const TAKEOVER_TTL = 60 * 1000;
 const MIN_ITERATIONS = 600_000;
 const COOKIE = "cg_session";
@@ -1210,7 +1210,11 @@ export class CloudGramApi {
 
         if (live && lease.holder === browserId) {
             if (pending && pending.browserId !== browserId) {
-                return { status: "revoked" };
+                return {
+                    status: "revoked",
+                    holder: pending.label,
+                    since: pending.since,
+                };
             }
             lease.expires = now + LEASE_TTL;
             return { status: "granted", ttl: LEASE_TTL };

@@ -59,15 +59,18 @@ import { Store } from "../redux/store";
 
 const SESSION_LABEL = "telegram-session";
 const HEARTBEAT = 10_000;
-// stop using Telegram well before the server's 30 s lease could lapse
-const LEASE_GRACE = 22_000;
+// stop using Telegram well before the server's 45 s lease could lapse
+const LEASE_GRACE = 35_000;
+const HEARTBEAT_BUSY_LIMIT = 10_000;
+const RECONNECT_INITIAL = 2_000;
+const RECONNECT_MAX = 15_000;
 
 let dek = null;
 let account = null;
 let heartbeat = null;
 let stopBeat = null;
 let leaseGrantedAt = 0;
-let leasePoll = null;
+let stopRecovery = null;
 let quickClient = null;
 
 let diagLease = false;
@@ -472,7 +475,7 @@ export async function logout() {
         // signing out anyway; the user asked to
     }
     stopHeartbeat();
-    clearInterval(leasePoll);
+    stopLeaseRecovery();
     await stopClient();
     await closeQuickClient();
     try {
@@ -517,12 +520,130 @@ async function enter(key) {
     await acquireLease(false);
 }
 
+function stopLeaseRecovery() {
+    if (typeof stopRecovery === "function") stopRecovery();
+    stopRecovery = null;
+}
+
+async function resumeAfterLease() {
+    connection("leaseOk", true);
+    leaseGrantedAt = Date.now();
+    startHeartbeat();
+    await refresh().catch(swallow("account.leaseRefresh"));
+    startThumbMigration();
+    await connectTelegram();
+}
+
+function startLeasePoll(intervalMs) {
+    stopLeaseRecovery();
+    let active = true;
+    const poll = setInterval(async () => {
+        if (!active) return;
+        try {
+            const next = await api.lease(browserId(), false);
+            if (!active) return;
+            if (next.status === "granted") {
+                stopLeaseRecovery();
+                await resumeAfterLease();
+            } else {
+                set({ lease: next, notice: null });
+            }
+        } catch (error) {
+            swallow("account.leasePoll")(error);
+            // transient; the next tick tries again
+        }
+    }, intervalMs);
+    stopRecovery = () => {
+        active = false;
+        clearInterval(poll);
+    };
+}
+
+function startDisconnectedRecovery() {
+    stopLeaseRecovery();
+    let active = true;
+    let inFlight = false;
+    let delay = RECONNECT_INITIAL;
+    let timer = null;
+
+    const schedule = (ms) => {
+        if (!active) return;
+        clearTimeout(timer);
+        timer = setTimeout(attempt, ms);
+    };
+
+    const attempt = async () => {
+        if (!active || inFlight || !dek || !account) return;
+        inFlight = true;
+        clearTimeout(timer);
+        timer = null;
+        try {
+            const next = await api.lease(browserId(), false);
+            if (!active) return;
+            if (next.status === "granted") {
+                stopLeaseRecovery();
+                await resumeAfterLease();
+                return;
+            }
+            stopLeaseRecovery();
+            set({ phase: "lease", lease: next, notice: null });
+            startLeasePoll(next.status === "waiting" ? 2000 : 5000);
+            return;
+        } catch (error) {
+            swallow("account.leasePoll")(error);
+            if (!active) return;
+            const waitMs = delay;
+            delay = Math.min(delay * 2, RECONNECT_MAX);
+            schedule(waitMs);
+        } finally {
+            inFlight = false;
+        }
+    };
+
+    const triggerNow = () => {
+        if (!active) return;
+        delay = RECONNECT_INITIAL;
+        void attempt();
+    };
+    const onVisible = () => {
+        if (document.visibilityState === "visible") triggerNow();
+    };
+    const hasWindow = typeof window?.addEventListener === "function";
+    const hasDocument = typeof document?.addEventListener === "function";
+    if (hasWindow) window.addEventListener("online", triggerNow);
+    if (hasDocument) document.addEventListener("visibilitychange", onVisible);
+    stopRecovery = () => {
+        active = false;
+        clearTimeout(timer);
+        timer = null;
+        if (hasWindow) window.removeEventListener("online", triggerNow);
+        if (hasDocument)
+            document.removeEventListener("visibilitychange", onVisible);
+    };
+    schedule(RECONNECT_INITIAL);
+}
+
 export async function acquireLease(takeover) {
-    clearInterval(leasePoll);
+    stopLeaseRecovery();
     let res;
     try {
         res = await api.lease(browserId(), takeover);
     } catch (error) {
+        if (
+            !takeover &&
+            error instanceof ApiError &&
+            (error.code === "offline" || error.code === "timeout")
+        ) {
+            stopThumbMigration();
+            connection("leaseLost", false);
+            set({
+                phase: "lease",
+                lease: { status: "disconnected" },
+                notice: "Mất kết nối tới máy chủ CloudGram.",
+            });
+            startDisconnectedRecovery();
+            return;
+        }
         await closeQuickClient();
         set({ phase: "error", error: describeError(error) });
         return;
@@ -537,40 +658,21 @@ export async function acquireLease(takeover) {
     }
     stopThumbMigration();
     connection("leaseLost", false);
-    set({ phase: "lease", lease: res });
+    set({ phase: "lease", lease: res, notice: null });
     // keep asking: a waiting takeover gets the lease as soon as the other
     // browser lets go, and a plain "busy" clears when it closes
-    leasePoll = setInterval(
-        async () => {
-            try {
-                const next = await api.lease(browserId(), false);
-                if (next.status === "granted") {
-                    connection("leaseOk", true);
-                    clearInterval(leasePoll);
-                    leaseGrantedAt = Date.now();
-                    startHeartbeat();
-                    await refresh().catch(swallow("account.leaseRefresh"));
-                    startThumbMigration();
-                    await connectTelegram();
-                } else {
-                    set({ lease: next });
-                }
-            } catch (error) {
-                swallow("account.leasePoll")(error);
-                // transient; the next tick tries again
-            }
-        },
-        res.status === "waiting" ? 2000 : 5000,
-    );
+    startLeasePoll(res.status === "waiting" ? 2000 : 5000);
 }
 
 function startHeartbeat() {
     stopHeartbeat();
+    let active = true;
     let previous = Date.now();
     let busySince = 0;
     const beat = async () => {
+        if (!active) return;
         // a call that hangs must not silence the grace check below
-        if (busySince && Date.now() - busySince < LEASE_GRACE) return;
+        if (busySince && Date.now() - busySince < HEARTBEAT_BUSY_LIMIT) return;
         busySince = Date.now();
         try {
             const now = Date.now();
@@ -583,30 +685,43 @@ function startHeartbeat() {
                 });
             try {
                 const res = await api.lease(browserId(), false);
+                if (!active) return;
                 if (res.status === "granted") {
                     leaseGrantedAt = Date.now();
                     return;
                 }
                 // another browser asked to take over, or already holds it
-                await yieldTelegram(res.status === "revoked");
+                const reason = res.status === "revoked" ? "revoked" : "busy";
+                await yieldTelegram(res.status === "revoked", {
+                    reason,
+                    lease: {
+                        status: reason,
+                        holder: res.holder,
+                        since: res.since,
+                    },
+                    gapMs: gap,
+                });
                 return;
             } catch (error) {
                 swallow("account.heartbeat")(error);
+                if (!active) return;
                 // fall through to the grace check
             }
             if (Date.now() - leaseGrantedAt > LEASE_GRACE) {
                 // cannot prove we still hold it, so stop before someone else may
-                await yieldTelegram(
-                    false,
-                    "Mất kết nối tới máy chủ CloudGram.",
-                );
+                await yieldTelegram(false, {
+                    reason: "disconnected",
+                    lease: { status: "disconnected" },
+                    notice: "Mất kết nối tới máy chủ CloudGram.",
+                    gapMs: gap,
+                });
             }
         } finally {
             busySince = 0;
         }
     };
     // A minimized window slows page timers to one a minute, longer than the
-    // 30 s lease, so the beat is paced by a worker instead.
+    // 45 s lease, so the beat is paced by a worker instead.
     let ticker = null;
     try {
         const code = `let t;onmessage=(e)=>{clearInterval(t);if(e.data>0)t=setInterval(()=>postMessage(0),e.data)}`;
@@ -633,6 +748,7 @@ function startHeartbeat() {
     const hasDocument = typeof document?.addEventListener === "function";
     if (hasDocument) document.addEventListener("visibilitychange", visible);
     stopBeat = () => {
+        active = false;
         ticker?.terminate();
         if (hasDocument)
             document.removeEventListener("visibilitychange", visible);
@@ -646,10 +762,18 @@ function stopHeartbeat() {
     stopBeat = null;
 }
 
-async function yieldTelegram(release, notice) {
+async function yieldTelegram(
+    release,
+    { reason, lease, notice, gapMs = 0 } = {},
+) {
+    diag("conn.leaseYield", {
+        reason: reason ?? "busy",
+        gapMs: Math.max(0, Math.round(gapMs)),
+    });
     stopThumbMigration();
     connection("leaseLost", false);
     stopHeartbeat();
+    stopLeaseRecovery();
     await stopClient();
     if (release) {
         try {
@@ -658,11 +782,17 @@ async function yieldTelegram(release, notice) {
             // the lease runs out on its own
         }
     }
+    const disconnected = reason === "disconnected";
     set({
         phase: "lease",
-        lease: { status: "yielded" },
-        notice: notice ?? "CloudGram đang được dùng trên thiết bị khác.",
+        lease: lease ?? { status: reason ?? "yielded" },
+        notice:
+            notice ??
+            (disconnected
+                ? "Mất kết nối tới máy chủ CloudGram."
+                : "CloudGram đang được dùng trên thiết bị khác."),
     });
+    if (disconnected) startDisconnectedRecovery();
 }
 
 async function connectTelegram() {
