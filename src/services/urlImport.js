@@ -27,7 +27,9 @@ export async function cleanupUrlTemp() {
     try { await createOpfsSink({ dirName: "url-import-temp" }).cleanupStale(); } catch { /* Best effort. */ }
 }
 
-export async function probeUrlHelper(deps = {}) {
+export async function probeUrlHelper(deps = {}, url) {
+    let isGofile = false;
+    try { isGofile = new URL(url).hostname === "gofile.io"; } catch { /* Other links retain the existing probe behavior. */ }
     const controller = new AbortController();
     let timer;
     try {
@@ -40,11 +42,28 @@ export async function probeUrlHelper(deps = {}) {
                     headers: { "X-CloudGram": "1" }, signal: controller.signal,
                 });
                 if (!response.ok) return "outdated";
-                return (await response.json()).fetch === true ? "ready" : "outdated";
+                const status = await response.json();
+                return status.fetch === true && (!isGofile || (status.folders === true && Array.isArray(status.sites) && status.sites.includes("gofile"))) ? "ready" : "outdated";
             } catch { return "offline"; }
         })();
         return await Promise.race([request, timeout]);
     } finally { clearTimeout(timer); }
+}
+
+export async function listViaHelper({ url, signal }, deps = {}) {
+    let response;
+    try {
+        response = await (deps.fetch || globalThis.fetch)(`${HELPER_URL}/list?url=${encodeURIComponent(url)}`, {
+            headers: { "X-CloudGram": "1" }, signal,
+        });
+    } catch (error) {
+        if (signal?.aborted || error?.name === "AbortError") throw error;
+        throw failure("helper_missing");
+    }
+    let body;
+    try { body = await response.json(); } catch { throw failure("upstream"); }
+    if (!response.ok || body.error) throw failure(body.error?.code || "upstream");
+    return { name: body.name, files: body.files };
 }
 
 export async function downloadViaHelper({ url, signal, onInfo, onProgress }, deps = {}) {

@@ -456,7 +456,7 @@ export default function DropboxDialog({
                             >
                                 Dán link HTTPS của tệp hoặc thư mục Dropbox vào{" "}
                                 {targetName}. Dropbox đi thẳng qua trình duyệt;
-                                các link khác (ví dụ Filester) cần Helper chạy
+                                các link khác (ví dụ Filester, Gofile) cần Helper chạy
                                 trên máy tính này. Giữ tab mở đến khi xong.
                             </Typography>
                             <Stack spacing={1}>

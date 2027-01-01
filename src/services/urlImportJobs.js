@@ -1,10 +1,10 @@
 import { useSyncExternalStore } from "react";
-import { getRecord, getSnapshot, removeRecords } from "./drive";
+import { createFolder, getRecord, getSnapshot, removeRecords } from "./drive";
 import { uploadScope } from "./uploadLog";
 import { UPLOAD_OWNER } from "../config/security";
 import { onClientChange } from "./telegram";
 import { cancelUploads, enqueueUpload, isQueued, hasJob, retryUpload } from "../utils/uploadQueue";
-import { downloadViaHelper, probeUrlHelper } from "./urlImport.js";
+import { downloadViaHelper, listViaHelper, probeUrlHelper } from "./urlImport.js";
 
 const messages = {
     helper_missing: "Không tìm thấy công cụ tải liên kết.",
@@ -15,13 +15,19 @@ const messages = {
     blocked_address: "Địa chỉ này không được phép tải.",
     not_found: "Không tìm thấy tệp.",
     not_a_file: "Trang này không phải liên kết tải xuống được hỗ trợ.",
+    browser_missing: "Cần cài Chrome, Edge hoặc Brave trên máy tính này.",
+    folder_unsupported: "Chưa hỗ trợ thư mục con, thư mục trống hoặc quá 100 tệp.",
+    password_protected: "Không hỗ trợ liên kết có mật khẩu.",
+    rate_limited: "Gofile đang giới hạn yêu cầu, hãy thử lại sau.",
+    premium_required: "Gofile yêu cầu tài khoản Premium cho tệp này.",
+    file_unavailable: "Tệp bị khóa hoặc máy chủ quá tải, hãy thử lại sau.",
     range_unsupported: "Máy chủ không hỗ trợ tải từng phần.",
     upstream: "Không thể tải tệp từ máy chủ nguồn.",
     size_changed: "Kích thước tệp đã thay đổi khi tải.",
     upload_failed: "Không thể lưu tệp tải lên, hãy thử lại.",
 };
 const active = (job) => ["waiting", "working", "uploading"].includes(job.status);
-const defaults = { getRecord, getSnapshot, removeRecords, uploadScope, owner: UPLOAD_OWNER, onClientChange, cancelUploads, enqueueUpload, isQueued, hasJob, retryUpload, downloadViaHelper, probeUrlHelper, now: Date.now, pause: () => new Promise((resolve) => setTimeout(resolve, 1000)) };
+const defaults = { createFolder, getRecord, getSnapshot, removeRecords, uploadScope, owner: UPLOAD_OWNER, onClientChange, cancelUploads, enqueueUpload, isQueued, hasJob, retryUpload, downloadViaHelper, listViaHelper, probeUrlHelper, now: Date.now, pause: () => new Promise((resolve) => setTimeout(resolve, 1000)) };
 
 export function createUrlImportStore(deps = {}) {
     const d = { ...defaults, ...deps };
@@ -63,9 +69,27 @@ export function createUrlImportStore(deps = {}) {
         try {
             if (!job.saved) {
                 patch(job, { status: "working" });
-                const probe = await d.probeUrlHelper();
+                const probe = await d.probeUrlHelper({}, job.link);
                 assertCurrent(job);
                 if (probe !== "ready") throw Object.assign(new Error(probe), { code: probe === "outdated" ? "helper_outdated" : "helper_missing" });
+                let page;
+                try { page = new URL(job.link); } catch { /* Let the helper handle invalid links. */ }
+                if (page?.hostname === "gofile.io" && !page.hash && !job.link.includes("#")) {
+                    const list = await d.listViaHelper({ url: job.link, signal: job.abort.signal });
+                    assertCurrent(job);
+                    if (list.files.length > 1) {
+                        const folder = d.getSnapshot().records.find((r) => r.type === "folder" && !r.trashedAt && r.name === list.name && (r.parent ?? null) === (job.parentID ?? null)) || d.createFolder(list.name, job.parentID);
+                        const base = `https://gofile.io${page.pathname}`;
+                        const children = list.files.map((file) => ({
+                            id: nextId++, link: `${base}#${encodeURIComponent(file.id)}`, name: file.name, total: file.size,
+                            parentID: folder.id, asMedia: job.asMedia, scope: job.scope, status: "waiting", received: 0,
+                            error: "", errorCode: "", abort: new AbortController(), saved: null,
+                        }));
+                        jobs.splice(jobs.indexOf(job), 1, ...children);
+                        publish();
+                        return;
+                    }
+                }
                 let lastProgress = -Infinity;
                 const saved = await d.downloadViaHelper({
                     url: job.link, signal: job.abort.signal,

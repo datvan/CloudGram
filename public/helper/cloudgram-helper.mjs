@@ -14,6 +14,7 @@
 // Pieces are cut by copying the streams (no re-encoding, no quality loss),
 // so neither CPU nor GPU encoding is involved. Stop it with Ctrl+C.
 import http from "node:http";
+import { StringDecoder } from "node:string_decoder";
 import https from "node:https";
 import dns from "node:dns";
 import net from "node:net";
@@ -872,6 +873,153 @@ function fetchFailure(code) {
     return Object.assign(new Error(code), { fetchCode: code });
 }
 
+function findBrowser() {
+    const roots = [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA].filter(Boolean);
+    const choices = [
+        ["Google/Chrome/Application/chrome.exe", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"],
+        ["Microsoft/Edge/Application/msedge.exe", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"],
+        ["BraveSoftware/Brave-Browser/Application/brave.exe", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "/usr/bin/brave-browser", "/usr/bin/brave"],
+    ];
+    for (const [windows, ...others] of choices) {
+        for (const candidate of [...roots.map((root) => path.join(root, windows)), ...others]) {
+            if (fs.existsSync(candidate)) return candidate;
+        }
+    }
+    return null;
+}
+
+let browserQueue = Promise.resolve();
+const browserChildren = new Set();
+process.once("exit", () => {
+    for (const child of browserChildren) child.kill();
+});
+
+export function browserCapture(options, deps = {}) {
+    const { pageUrl, signal } = options;
+    if (typeof pageUrl !== "string" || !/^https:\/\/gofile\.io\/d\/[A-Za-z0-9-]{4,64}$/.test(pageUrl)) {
+        return Promise.reject(fetchFailure("bad_url"));
+    }
+    const task = browserQueue.then(() => captureBrowser(options, deps));
+    browserQueue = task.catch(() => {});
+    return task;
+}
+
+async function captureBrowser({ pageUrl, responsePrefix, signal, timeoutMs = 45000 }, deps) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    const browser = await (deps.findBrowser || findBrowser)();
+    if (!browser) throw fetchFailure("browser_missing");
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+
+    let child;
+    try {
+        child = (deps.spawn || spawn)(browser, [
+            "--headless=new", "--remote-debugging-pipe",
+            `--user-data-dir=${deps.profileDir || path.join(process.env.LOCALAPPDATA || os.homedir(), "CloudGramHelper", "browser")}`,
+            "--no-first-run", "--no-default-browser-check", "about:blank",
+        ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], shell: false, windowsHide: true });
+    } catch {
+        throw fetchFailure("browser_failed");
+    }
+    browserChildren.add(child);
+    let exited = false;
+    let finished = false;
+    let timer;
+    let abort;
+    let fail;
+    const pending = new Map();
+    let nextId = 0;
+    let buffer = "";
+    const decoder = new StringDecoder("utf8");
+    let sessionId;
+    let selected;
+    let capturing = false;
+    const methods = new Map();
+    const closed = new Promise((resolve) => {
+        child.once("exit", () => {
+            exited = true;
+            resolve();
+            if (!finished) fail(fetchFailure("browser_failed"));
+        });
+    });
+    const result = new Promise((resolve, reject) => {
+        fail = reject;
+        const send = (method, params = {}, session) => new Promise((ok, bad) => {
+            const id = ++nextId;
+            pending.set(id, { ok, bad });
+            try {
+                child.stdio[3].write(JSON.stringify({ id, method, params, ...(session ? { sessionId: session } : {}) }) + "\0");
+            } catch {
+                pending.delete(id);
+                bad(fetchFailure("browser_failed"));
+            }
+        });
+        child.once("error", () => fail(fetchFailure("browser_failed")));
+        child.stdio[3].on("error", () => fail(fetchFailure("browser_failed")));
+        child.stdio[4].on("error", () => fail(fetchFailure("browser_failed")));
+        child.stdio[4].on("data", (chunk) => {
+            buffer += decoder.write(chunk);
+            let end;
+            while ((end = buffer.indexOf("\0")) !== -1) {
+                const frame = buffer.slice(0, end);
+                buffer = buffer.slice(end + 1);
+                let message;
+                try { message = JSON.parse(frame); } catch { fail(fetchFailure("browser_failed")); return; }
+                if (message.id) {
+                    const request = pending.get(message.id);
+                    if (request) {
+                        pending.delete(message.id);
+                        if (message.error) request.bad(fetchFailure("browser_failed"));
+                        else request.ok(message.result || {});
+                    }
+                } else if (message.sessionId === sessionId && message.method === "Network.requestWillBeSent") {
+                    methods.set(message.params.requestId, message.params.request.method);
+                } else if (message.sessionId === sessionId && message.method === "Network.responseReceived") {
+                    const { requestId, response } = message.params;
+                    if (!capturing && methods.get(requestId) === "GET" && response.url.startsWith(responsePrefix)) {
+                        capturing = true;
+                        selected = { requestId, status: response.status };
+                    }
+                } else if (message.sessionId === sessionId && message.method === "Network.loadingFinished" && selected?.requestId === message.params.requestId) {
+                    const captured = selected;
+                    selected = null;
+                    Promise.all([
+                        send("Network.getResponseBody", { requestId: captured.requestId }, sessionId),
+                    ]).then(async ([body]) => {
+                        const cookies = await send("Network.getCookies", { urls: ["https://gofile.io/", "https://api.gofile.io/"] }, sessionId);
+                        resolve({ status: captured.status, body: body.base64Encoded ? Buffer.from(body.body, "base64").toString("utf8") : body.body, cookies: cookies.cookies.map(({ name, value, domain }) => ({ name, value, domain })) });
+                    }).catch(fail);
+                }
+            }
+        });
+        timer = setTimeout(() => fail(fetchFailure("browser_timeout")), timeoutMs);
+        abort = () => fail(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        signal?.addEventListener("abort", abort, { once: true });
+        (async () => {
+            const target = await send("Target.createTarget", { url: "about:blank" });
+            const attached = await send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+            sessionId = attached.sessionId;
+            await send("Network.enable", {}, sessionId);
+            await send("Page.navigate", { url: pageUrl }, sessionId);
+        })().catch(fail);
+    });
+    try {
+        return await result;
+    } finally {
+        finished = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        if (!exited) {
+            try { child.stdio[3].write(JSON.stringify({ id: ++nextId, method: "Browser.close", params: {} }) + "\0"); } catch {}
+            let killTimer;
+            await Promise.race([closed, new Promise((resolve) => {
+                killTimer = setTimeout(() => { child.kill(); resolve(); }, 3000);
+            })]);
+            clearTimeout(killTimer);
+        }
+        browserChildren.delete(child);
+    }
+}
+
 function checkedUrl(value) {
     let url;
     try { url = new URL(value); } catch { throw fetchFailure("bad_url"); }
@@ -915,11 +1063,19 @@ async function upstreamRequest(value, options, state, signal) {
             request.end(options.body);
         });
         if ([301, 302, 303, 307, 308].includes(response.statusCode) && response.headers.location) {
+            let next;
+            try { next = checkedUrl(new URL(response.headers.location, url).href); }
+            catch (err) { response.destroy(); throw err.fetchCode === "blocked_address" ? err : fetchFailure("upstream"); }
+            if (options.gofile && next.hostname === "gofile.io" && /^\/d\//.test(next.pathname))
+                return { response, url, expired: true };
             response.destroy();
             if (redirects >= 5) throw fetchFailure("upstream");
-            try { url = checkedUrl(new URL(response.headers.location, url).href); }
-            catch (err) { throw err.fetchCode === "blocked_address" ? err : fetchFailure("upstream"); }
-            if (response.statusCode === 303 || ([301, 302].includes(response.statusCode) && options.method === "POST"))
+            url = next;
+            if (options.headers?.Cookie && !(url.hostname === "gofile.io" || url.hostname.endsWith(".gofile.io"))) {
+                const { Cookie, ...headers } = options.headers;
+                options = { ...options, headers };
+            }
+            if ([301, 302, 303].includes(response.statusCode) && options.method === "POST")
                 options = { method: "GET", headers: { "User-Agent": FETCH_UA } };
             continue;
         }
@@ -956,9 +1112,75 @@ const fetchResolvers = [{
             expires: state.deps.now() + (Number(data.expires_in) > 0 ? Number(data.expires_in) * 1000 : 1800000) };
     },
 }, {
+    match: (url) => url.hostname === "gofile.io" && /^\/d\/[A-Za-z0-9-]{4,64}\/?$/.test(url.pathname),
+    async resolve(url, state, signal, previous) {
+        let capture = await gofileCapture(url, state, signal, previous);
+        const child = url.hash ? decodeURIComponent(url.hash.slice(1)) : null;
+        const select = () => child ? capture.files.find((file) => file.id === child) :
+            capture.files.length === 1 ? capture.files[0] : null;
+        let file = select();
+        if (((child && !file) || (file && (file.isFrozen || file.overloaded || !file.link))) &&
+            state.deps.now() - capture.time >= 60000) {
+            capture = await gofileCapture(url, state, signal, capture);
+            file = select();
+        }
+        if (!file) throw fetchFailure(child ? "not_found" : "folder_unsupported");
+        if (file.isFrozen || file.overloaded || !file.link) throw fetchFailure("file_unavailable");
+        let link;
+        try { link = checkedUrl(file.link); } catch { throw fetchFailure("upstream"); }
+        if (!link.hostname.endsWith(".gofile.io")) throw fetchFailure("upstream");
+        return { url: link.href, name: file.name, cookie: capture.cookie, gofile: true, capture, expires: Infinity };
+    },
+}, {
     match: () => true,
     async resolve(url) { return { url: url.href, expires: Infinity }; },
 }];
+ 
+async function gofileCapture(url, state, signal, previous) {
+        const id = url.pathname.split("/")[2];
+        const pageUrl = `https://gofile.io/d/${id}`;
+        const cached = state.gofilePages.get(pageUrl);
+        if (cached && (!previous || cached !== previous)) return cached;
+        const last = state.gofileCaptures.get(pageUrl);
+        if (last !== undefined && state.deps.now() - last < 60000) throw fetchFailure("upstream");
+        if (state.gofilePending.has(pageUrl)) throw fetchFailure("upstream");
+        state.gofilePending.add(pageUrl);
+        let capture;
+        try {
+            capture = await state.deps.browserCapture({ pageUrl, responsePrefix: `https://api.gofile.io/contents/${id}`, signal });
+            if (!signal.aborted) state.gofileCaptures.set(pageUrl, state.deps.now());
+        } catch (err) {
+            if (!signal.aborted && err.fetchCode !== "browser_missing")
+                state.gofileCaptures.set(pageUrl, state.deps.now());
+            throw err;
+        } finally {
+            state.gofilePending.delete(pageUrl);
+        }
+        if (capture.status === 429) throw fetchFailure("rate_limited");
+        let result;
+        try { result = JSON.parse(capture.body); } catch { throw fetchFailure("upstream"); }
+        if (String(result.status).includes("rateLimit")) throw fetchFailure("rate_limited");
+        if (result.status === "error-notFound") throw fetchFailure("not_found");
+        if (result.status === "error-notPremium") throw fetchFailure("premium_required");
+        if (capture.status !== 200 || result.status !== "ok" || !result.data) throw fetchFailure("upstream");
+        const data = result.data;
+        if (data.canAccess === false)
+            throw fetchFailure(data.password || data.hasPassword || data.passwordProtected ? "password_protected" : "not_found");
+        let files;
+        if (data.type === "folder") {
+            const children = Object.entries(data.children || {});
+            if (!children.length || children.some(([, file]) => file?.type !== "file") ||
+                (result.metadata?.hasNextPage || data.metadata?.hasNextPage) || children.length < data.childrenCount)
+                throw fetchFailure("folder_unsupported");
+            files = children.map(([key, file]) => ({ ...file, id: file.id || key }));
+        } else if (data.type === "file") files = [{ ...data, id: data.id || id }];
+        else throw fetchFailure("upstream");
+        const cookie = capture.cookies?.find((item) => item.name === "accountToken" && item.value && /^\.?gofile\.io$/.test(item.domain || ""));
+        if (!cookie || /[;\r\n]/.test(cookie.value)) throw fetchFailure("upstream");
+        const page = { name: data.name, files, cookie: `accountToken=${cookie.value}`, time: state.deps.now() };
+        state.gofilePages.set(pageUrl, page);
+        return page;
+}
 
 function fetchName(headers, url, fallback) {
     const disposition = headers["content-disposition"] || "";
@@ -977,31 +1199,42 @@ async function handleFetch(req, res, url, state) {
     res.once("close", close);
     try {
         const page = checkedUrl(url.searchParams.get("url") || "");
+        const resolver = fetchResolvers.find((entry) => entry.match(page));
+        const gofile = resolver === fetchResolvers[1];
+        if (url.pathname === "/list") {
+            if (!gofile) throw fetchFailure("bad_url");
+            const key = `https://gofile.io/d/${page.pathname.split("/")[2]}`;
+            const cached = state.gofilePages.get(key);
+            const capture = await gofileCapture(page, state, controller.signal,
+                cached && state.deps.now() - cached.time >= 60000 ? cached : undefined);
+            return reply(res, 200, { name: capture.name, files: capture.files.map(({ id, name, size }) => ({ id, name, size: size ?? null })) });
+        }
         const range = req.headers.range;
         const match = range && /^bytes=(\d+)-$/.exec(range);
         if (range && !match) throw fetchFailure("range_unsupported");
         const key = page.href;
-        const resolver = fetchResolvers.find((entry) => entry.match(page));
-        let entry = state.fetchCache.get(key);
+        let entry = gofile ? undefined : state.fetchCache.get(key);
         if (!entry || entry.expires <= state.deps.now()) {
             entry = await resolver.resolve(page, state, controller.signal);
-            state.fetchCache.set(key, entry);
+            if (!gofile) state.fetchCache.set(key, entry);
         }
         let result;
         for (let attempt = 0; attempt < 2; attempt++) {
             result = await upstreamRequest(entry.url, {
-                headers: { "User-Agent": FETCH_UA, ...(range ? { Range: range } : {}) },
+                gofile: entry.gofile,
+                headers: { "User-Agent": FETCH_UA, ...(range ? { Range: range } : {}), ...(entry.cookie ? { Cookie: entry.cookie } : {}) },
             }, state, controller.signal);
-            if (attempt === 0 && [401, 403, 404, 410].includes(result.response.statusCode)) {
+            if (attempt === 0 && (result.expired || [401, 403, 404, 410].includes(result.response.statusCode))) {
                 result.response.destroy();
-                state.fetchCache.delete(key);
-                entry = await resolver.resolve(page, state, controller.signal);
-                state.fetchCache.set(key, entry);
+                if (!gofile) state.fetchCache.delete(key);
+                entry = await resolver.resolve(page, state, controller.signal, entry.capture);
+                if (!gofile) state.fetchCache.set(key, entry);
                 continue;
             }
             break;
         }
         const { response, url: finalUrl } = result;
+        if (result.expired) { response.destroy(); if (!gofile) state.fetchCache.delete(key); throw fetchFailure("upstream"); }
         const status = response.statusCode;
         if (status !== 200 && status !== 206) {
             response.destroy();
@@ -1032,8 +1265,8 @@ async function handleFetch(req, res, url, state) {
     } catch (err) {
         if (res.destroyed) return;
         if (res.headersSent) return res.destroy();
-        const code = err.fetchCode || "upstream";
-        const status = { bad_url: 400, blocked_address: 403, not_found: 404, not_a_file: 415, range_unsupported: 502, upstream: 502 }[code] || 502;
+        const code = ["browser_timeout", "browser_failed"].includes(err.fetchCode) ? "upstream" : err.fetchCode || "upstream";
+        const status = { bad_url: 400, blocked_address: 403, not_found: 404, not_a_file: 415, range_unsupported: 502, upstream: 502, browser_missing: 424, folder_unsupported: 422, password_protected: 403, rate_limited: 429, premium_required: 402, file_unavailable: 409 }[code] || 502;
         reply(res, status, { error: { code } });
     } finally {
         res.removeListener("close", close);
@@ -1120,7 +1353,7 @@ async function handle(req, res, state) {
     }
     if (req.headers["x-cloudgram"] !== "1") return deny("header");
 
-    if (req.method === "GET" && url.pathname === "/fetch")
+    if (req.method === "GET" && ["/fetch", "/list"].includes(url.pathname))
         return handleFetch(req, res, url, state);
 
     if (isExtract) return handleExtract(req, res, url, route, state);
@@ -1145,6 +1378,8 @@ async function handle(req, res, state) {
             ffprobe: has(FFPROBE),
             convert: true,
             fetch: true,
+            folders: true,
+            sites: ["filester", "gofile"],
         });
 
     if (req.method === "POST" && url.pathname === "/jobs") {
@@ -2406,6 +2641,7 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
             now: deps.now || Date.now,
             fetchRequest: deps.fetchRequest || https.request,
             fetchLookup: deps.fetchLookup || dns.lookup,
+            browserCapture: deps.browserCapture || browserCapture,
             statfs: deps.statfs || fs.promises.statfs,
             open: deps.open || fs.promises.open,
             opendir: deps.opendir || fs.promises.opendir,
@@ -2420,6 +2656,9 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         extractors: deps.extractors ?? (await findExtractors()),
         jobs: new Map(),
         fetchCache: new Map(),
+        gofileCaptures: new Map(),
+        gofilePages: new Map(),
+        gofilePending: new Set(),
     };
     const root = path.join(state.base, "cloudgram-helper-extract");
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
