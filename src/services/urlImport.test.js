@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { File } from "node:buffer";
-import { downloadViaHelper, probeUrlHelper } from "./urlImport.js";
+import { downloadViaHelper, listViaHelper, probeUrlHelper } from "./urlImport.js";
 
 globalThis.File ??= File;
 const bytes = (s) => new TextEncoder().encode(s);
@@ -104,11 +104,28 @@ test("passes Gofile errors through without retrying", async () => {
     }
 });
 
+test("lists through the helper and reports helper failures", async () => {
+    const url = "https://gofile.io/d/example";
+    const signal = new AbortController().signal;
+    const expected = { name: "group", files: [{ id: "x", name: "alpha", size: 3 }] };
+    const result = await listViaHelper({ url, signal }, { fetch: async (request, options) => {
+        assert.equal(new URL(request).searchParams.get("url"), url);
+        assert.equal(options.headers["X-CloudGram"], "1");
+        assert.equal(options.signal, signal);
+        return Response.json(expected);
+    } });
+    assert.deepEqual(result, expected);
+    await assert.rejects(listViaHelper({ url }, { fetch: async () => Response.json({ error: { code: "rate_limited" } }, { status: 429 }) }), { code: "rate_limited" });
+    await assert.rejects(listViaHelper({ url }, { fetch: async () => Response.json({}, { status: 500 }) }), { code: "upstream" });
+    await assert.rejects(listViaHelper({ url }, { fetch: async () => { throw new TypeError("offline"); } }), { code: "helper_missing" });
+});
+
 test("requires Gofile support only for Gofile links", async () => {
     const probe = (status, url) => probeUrlHelper({ fetch: async () => Response.json(status) }, url);
     assert.equal(await probe({ fetch: true }, "https://gofile.io/d/id"), "outdated");
     assert.equal(await probe({ fetch: true, sites: ["filester"] }, "https://gofile.io/d/id"), "outdated");
-    assert.equal(await probe({ fetch: true, sites: ["filester", "gofile"] }, "https://GOFILE.io/d/id"), "ready");
+    assert.equal(await probe({ fetch: true, sites: ["filester", "gofile"] }, "https://GOFILE.io/d/id"), "outdated");
+    assert.equal(await probe({ fetch: true, folders: true, sites: ["filester", "gofile"] }, "https://GOFILE.io/d/id"), "ready");
     assert.equal(await probe({ fetch: true }, "https://filester.example/file"), "ready");
     assert.equal(await probe({ fetch: true }, "not a url"), "ready");
 });
