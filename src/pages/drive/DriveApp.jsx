@@ -1,4 +1,5 @@
 import { cleanTempStorage } from "../../services/archive/cleanTemp";
+import { cleanupUrlTemp } from "../../services/urlImport";
 import {
     diag,
     diagRun,
@@ -142,6 +143,7 @@ import {
 } from "../../services/account";
 import { describeError } from "../../services/api";
 import { importsBusy, startUpdate } from "../../services/dropboxImport";
+import { urlImportsBusy } from "../../services/urlImportJobs";
 import { startIngestWatcher } from "../../services/ingestInbox";
 import {
     countForever,
@@ -297,6 +299,7 @@ export default function DriveApp({ mode, onToggleMode }) {
         parseSort(readPref("cloudgram.sort", null)),
     );
     const [sortMenu, setSortMenu] = useState(null);
+    useEffect(() => { void cleanupUrlTemp(); }, []);
     useEffect(() => {
         writePref("cloudgram.sort", JSON.stringify(sort));
     }, [sort]);
@@ -608,6 +611,7 @@ export default function DriveApp({ mode, onToggleMode }) {
                 drive.getSnapshot().dirty ||
                 uploading ||
                 importsBusy() ||
+                urlImportsBusy() ||
                 cutBusy.current
             ) {
                 event.preventDefault();
