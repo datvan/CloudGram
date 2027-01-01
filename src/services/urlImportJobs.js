@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { getRecord, getSnapshot } from "./drive";
+import { getRecord, getSnapshot, removeRecords } from "./drive";
 import { uploadScope } from "./uploadLog";
 import { UPLOAD_OWNER } from "../config/security";
 import { onClientChange } from "./telegram";
@@ -21,7 +21,7 @@ const messages = {
     upload_failed: "Không thể lưu tệp tải lên, hãy thử lại.",
 };
 const active = (job) => ["waiting", "working", "uploading"].includes(job.status);
-const defaults = { getRecord, getSnapshot, uploadScope, owner: UPLOAD_OWNER, onClientChange, cancelUploads, enqueueUpload, isQueued, hasJob, retryUpload, downloadViaHelper, probeUrlHelper, now: Date.now, pause: () => new Promise((resolve) => setTimeout(resolve, 1000)) };
+const defaults = { getRecord, getSnapshot, removeRecords, uploadScope, owner: UPLOAD_OWNER, onClientChange, cancelUploads, enqueueUpload, isQueued, hasJob, retryUpload, downloadViaHelper, probeUrlHelper, now: Date.now, pause: () => new Promise((resolve) => setTimeout(resolve, 1000)) };
 
 export function createUrlImportStore(deps = {}) {
     const d = { ...defaults, ...deps };
@@ -35,11 +35,13 @@ export function createUrlImportStore(deps = {}) {
         job.saved = null;
         if (saved) await saved.dispose();
     };
-    const stop = (job) => {
+    const stop = (job, removePlaceholder = false) => {
         job.abort.abort();
         const held = job.recordId != null && d.hasJob(job.recordId);
         const failed = (job.status === "error" && job.errorCode === "upload_failed") || (held && !d.isQueued(job.recordId));
+        const record = removePlaceholder && held && job.enqueued && owns(job) && d.getRecord(job.recordId);
         if (held) d.cancelUploads([job.recordId]);
+        if (record && !record.file_id) void d.removeRecords([job.recordId]);
         if (!held || failed) void dispose(job);
         else void (async () => {
             while (d.hasJob(job.recordId)) await d.pause();
@@ -93,6 +95,7 @@ export function createUrlImportStore(deps = {}) {
             const record = d.enqueueUpload({ file: job.saved.file, parentID: job.parentID, name: job.name, asMedia: job.asMedia, recordId: job.recordId });
             if (!record) throw Object.assign(new Error("upload_failed"), { code: "upload_failed" });
             job.recordId = record.id;
+            job.enqueued = true;
             await new Promise((resolve) => {
                 let released = false;
                 const release = () => { if (!released) { released = true; resolve(); } };
@@ -151,7 +154,7 @@ export function createUrlImportStore(deps = {}) {
     function cancelUrlImport(id) {
         const job = jobs.find((j) => j.id === id);
         if (!job || !active(job)) return;
-        stop(job); patch(job, { status: "cancelled" });
+        stop(job, true); patch(job, { status: "cancelled" });
     }
     function retryUrlImport(id) {
         const job = jobs.find((j) => j.id === id);
@@ -166,7 +169,7 @@ export function createUrlImportStore(deps = {}) {
         }
     }
     function clearFinishedUrl() {
-        for (const job of jobs) if (!active(job)) stop(job);
+        for (const job of jobs) if (!active(job)) stop(job, job.status === "error" && job.errorCode === "upload_failed");
         jobs = jobs.filter(active); publish();
     }
     return { startUrlImport, cancelUrlImport, retryUrlImport, clearFinishedUrl, useUrlJobs: () => useSyncExternalStore(subscribe, getJobs), urlImportsBusy: () => jobs.some(active), subscribe, getJobs };

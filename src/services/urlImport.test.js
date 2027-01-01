@@ -113,11 +113,39 @@ test("resumes a short stream with the written offset", async () => {
     await result.dispose();
 });
 
-test("five consecutive failures discard the file", async () => {
+test("five failures before any bytes discard the file", async () => {
     let count = 0;
-    const { state, deps } = fixture(async () => ++count === 1 ? response("abc") : response("", { status: 206, range: "bytes 3-5/6", broken: true }));
+    const { state, deps } = fixture(async () => ++count === 1 ? response("", { broken: true }) : response("", { status: 206, range: "bytes 0-5/6", broken: true }));
+    const delays = []; deps.sleep = async (ms) => { delays.push(ms); };
     await assert.rejects(downloadViaHelper({ url: "https://example.com" }, deps), { code: "upstream" });
-    assert.equal(count, 6);
+    assert.equal(state.requests.length, 5);
+    assert.deepEqual(delays, [1000, 2000, 4000, 8000]);
+    assert.equal(state.discarded, true);
+});
+
+test("resumes after a long helper outage", async () => {
+    let count = 0, time = 0;
+    const { state, deps } = fixture(async () => {
+        count++;
+        if (count === 1) return response("abc");
+        if (count <= 9) throw new TypeError("offline");
+        return response("def", { status: 206, range: "bytes 3-5/6" });
+    });
+    const delays = []; deps.now = () => time; deps.sleep = async (ms) => { delays.push(ms); time += ms; };
+    const result = await downloadViaHelper({ url: "x" }, deps);
+    assert.equal(await result.file.text(), "abcdef");
+    assert.ok(time > 15000);
+    assert.ok(delays.every((ms) => ms <= 30000));
+    assert.equal(state.requests.at(-1)[1].headers.Range, "bytes=3-");
+    await result.dispose();
+});
+
+test("discards after 30 minutes without new bytes", async () => {
+    let count = 0, time = 0;
+    const { state, deps } = fixture(async () => ++count === 1 ? response("abc") : Promise.reject(new TypeError("offline")));
+    deps.now = () => time; deps.sleep = async (ms) => { time += ms; };
+    await assert.rejects(downloadViaHelper({ url: "x" }, deps), { code: "upstream" });
+    assert.equal(time, 30 * 60 * 1000);
     assert.equal(state.discarded, true);
 });
 

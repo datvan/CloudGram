@@ -52,6 +52,8 @@ export async function downloadViaHelper({ url, signal, onInfo, onProgress }, dep
     const sink = deps.sink || createOpfsSink({ dirName: "url-import-temp" });
     const estimate = deps.estimate || (() => navigator.storage.estimate());
     const pause = deps.sleep || sleep;
+    const now = deps.now || Date.now;
+    let lastByteAt;
     let entry;
     let receivedResponse = false;
     let initialized = false;
@@ -130,6 +132,7 @@ export async function downloadViaHelper({ url, signal, onInfo, onProgress }, dep
                             checkAbort(signal);
                             if (result.done) break;
                             const bytes = result.value;
+                            if (bytes.byteLength) lastByteAt = now();
                             if (done + buffered + bytes.byteLength > total) throw failure("size_changed");
                             for (let offset = 0; offset < bytes.byteLength;) {
                                 buffer ||= new Uint8Array(CHUNK);
@@ -158,9 +161,12 @@ export async function downloadViaHelper({ url, signal, onInfo, onProgress }, dep
                 }
             }
             failures = done > start ? 0 : failures + 1;
-            if (failures >= 5) throw lastError;
-            await pause(1000 * 2 ** Math.max(0, failures - 1), signal);
+            if (!done && failures >= 5) throw lastError;
+            const remaining = done ? 30 * 60 * 1000 - (now() - lastByteAt) : Infinity;
+            if (remaining <= 0) throw lastError;
+            await pause(Math.min(remaining, 30000, 1000 * 2 ** Math.min(5, Math.max(0, failures - 1))), signal);
             checkAbort(signal);
+            if (done && now() - lastByteAt >= 30 * 60 * 1000) throw lastError;
         }
     } catch (error) {
         controller.abort();
