@@ -96,6 +96,23 @@ test("rejects an initial partial response without retrying", async () => {
     assert.equal(state.openName, undefined);
 });
 
+test("passes Gofile errors through without retrying", async () => {
+    for (const code of ["browser_missing", "folder_unsupported", "password_protected", "rate_limited", "premium_required", "file_unavailable"]) {
+        const { state, deps } = fixture(async () => Response.json({ error: { code } }, { status: 400 }));
+        await assert.rejects(downloadViaHelper({ url: "https://gofile.io/d/id" }, deps), { code });
+        assert.equal(state.requests.length, 1);
+    }
+});
+
+test("requires Gofile support only for Gofile links", async () => {
+    const probe = (status, url) => probeUrlHelper({ fetch: async () => Response.json(status) }, url);
+    assert.equal(await probe({ fetch: true }, "https://gofile.io/d/id"), "outdated");
+    assert.equal(await probe({ fetch: true, sites: ["filester"] }, "https://gofile.io/d/id"), "outdated");
+    assert.equal(await probe({ fetch: true, sites: ["filester", "gofile"] }, "https://GOFILE.io/d/id"), "ready");
+    assert.equal(await probe({ fetch: true }, "https://filester.example/file"), "ready");
+    assert.equal(await probe({ fetch: true }, "not a url"), "ready");
+});
+
 test("preserves the helper's initial not_a_file error", async () => {
     const { state, deps } = fixture(async () => Response.json({ error: { code: "not_a_file" } }, { status: 415 }));
     await assert.rejects(downloadViaHelper({ url: "x" }, deps), { code: "not_a_file" });

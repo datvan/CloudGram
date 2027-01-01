@@ -142,6 +142,29 @@ test("cancel does not remove a record the job did not enqueue", async () => {
     assert.deepEqual(state.removed, []);
 });
 
+test("probes the job link and shows Gofile helper errors", async () => {
+    const messages = {
+        browser_missing: "Cần cài Chrome, Edge hoặc Brave trên máy tính này.",
+        folder_unsupported: "Chỉ hỗ trợ một tệp hoặc thư mục chứa đúng một tệp.",
+        password_protected: "Không hỗ trợ liên kết có mật khẩu.",
+        rate_limited: "Gofile đang giới hạn yêu cầu, hãy thử lại sau.",
+        premium_required: "Gofile yêu cầu tài khoản Premium cho tệp này.",
+        file_unavailable: "Tệp bị khóa hoặc máy chủ quá tải, hãy thử lại sau.",
+    };
+    for (const [code, message] of Object.entries(messages)) {
+        let probed;
+        const { store } = fixture({
+            probeUrlHelper: async (_deps, url) => { probed = url; return "ready"; },
+            downloadViaHelper: async () => { throw Object.assign(new Error(code), { code }); },
+        });
+        store.startUrlImport(["https://gofile.io/d/id"], null);
+        await until(() => status(store) === "error");
+        assert.equal(probed, "https://gofile.io/d/id");
+        assert.equal(store.getJobs()[0].errorCode, code);
+        assert.equal(store.getJobs()[0].error, message);
+    }
+});
+
 test("helper errors can be retried", async () => {
     let calls = 0; const { state, store, poll } = fixture({ probeUrlHelper: async () => ++calls === 1 ? "offline" : "ready" });
     store.startUrlImport(["a"], null); await until(() => status(store) === "error"); assert.equal(store.getJobs()[0].errorCode, "helper_missing");

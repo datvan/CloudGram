@@ -27,7 +27,9 @@ export async function cleanupUrlTemp() {
     try { await createOpfsSink({ dirName: "url-import-temp" }).cleanupStale(); } catch { /* Best effort. */ }
 }
 
-export async function probeUrlHelper(deps = {}) {
+export async function probeUrlHelper(deps = {}, url) {
+    let isGofile = false;
+    try { isGofile = new URL(url).hostname === "gofile.io"; } catch { /* Other links retain the existing probe behavior. */ }
     const controller = new AbortController();
     let timer;
     try {
@@ -40,7 +42,8 @@ export async function probeUrlHelper(deps = {}) {
                     headers: { "X-CloudGram": "1" }, signal: controller.signal,
                 });
                 if (!response.ok) return "outdated";
-                return (await response.json()).fetch === true ? "ready" : "outdated";
+                const status = await response.json();
+                return status.fetch === true && (!isGofile || (Array.isArray(status.sites) && status.sites.includes("gofile"))) ? "ready" : "outdated";
             } catch { return "offline"; }
         })();
         return await Promise.race([request, timeout]);

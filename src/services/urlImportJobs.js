@@ -15,6 +15,12 @@ const messages = {
     blocked_address: "Địa chỉ này không được phép tải.",
     not_found: "Không tìm thấy tệp.",
     not_a_file: "Trang này không phải liên kết tải xuống được hỗ trợ.",
+    browser_missing: "Cần cài Chrome, Edge hoặc Brave trên máy tính này.",
+    folder_unsupported: "Chỉ hỗ trợ một tệp hoặc thư mục chứa đúng một tệp.",
+    password_protected: "Không hỗ trợ liên kết có mật khẩu.",
+    rate_limited: "Gofile đang giới hạn yêu cầu, hãy thử lại sau.",
+    premium_required: "Gofile yêu cầu tài khoản Premium cho tệp này.",
+    file_unavailable: "Tệp bị khóa hoặc máy chủ quá tải, hãy thử lại sau.",
     range_unsupported: "Máy chủ không hỗ trợ tải từng phần.",
     upstream: "Không thể tải tệp từ máy chủ nguồn.",
     size_changed: "Kích thước tệp đã thay đổi khi tải.",
@@ -63,7 +69,7 @@ export function createUrlImportStore(deps = {}) {
         try {
             if (!job.saved) {
                 patch(job, { status: "working" });
-                const probe = await d.probeUrlHelper();
+                const probe = await d.probeUrlHelper({}, job.link);
                 assertCurrent(job);
                 if (probe !== "ready") throw Object.assign(new Error(probe), { code: probe === "outdated" ? "helper_outdated" : "helper_missing" });
                 let lastProgress = -Infinity;
