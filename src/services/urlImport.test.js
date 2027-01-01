@@ -28,7 +28,7 @@ function fixture(fetch) {
         },
     };
     const deps = {
-        sink, estimate: async () => ({ quota: 100, usage: 0 }), sleep: async () => {},
+        sink, sleep: async () => {},
         fetch: async (...args) => { state.requests.push(args); return fetch(...args); },
     };
     return { state, deps };
@@ -77,7 +77,6 @@ test("buffers small chunks and flushes a dropped stream before resuming", async 
             },
         });
     });
-    deps.estimate = async () => ({ quota: total, usage: 0 });
     const result = await downloadViaHelper({ url: "https://example.com" }, deps);
     assert.equal(state.openName, "download");
     assert.equal(result.file.name, remoteName);
@@ -156,11 +155,17 @@ test("rejects changed total on resume", async () => {
     assert.equal(state.discarded, true);
 });
 
-test("rejects insufficient space before opening", async () => {
+test("discards and does not retry when a write runs out of space", async () => {
     const { state, deps } = fixture(async () => response("abcdef"));
-    deps.estimate = async () => ({ quota: 5, usage: 0 });
+    const open = deps.sink.open;
+    deps.sink.open = async (...args) => {
+        const entry = await open(...args);
+        entry.append = async () => { throw Object.assign(new Error("NO_SPACE"), { code: "NO_SPACE" }); };
+        return entry;
+    };
     await assert.rejects(downloadViaHelper({ url: "https://example.com" }, deps), { code: "NO_SPACE" });
-    assert.equal(state.chunks.length, 0);
+    assert.equal(state.discarded, true);
+    assert.equal(state.requests.length, 1);
 });
 
 test("onInfo exception stops before writing", async () => {

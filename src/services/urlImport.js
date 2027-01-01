@@ -50,7 +50,6 @@ export async function probeUrlHelper(deps = {}) {
 export async function downloadViaHelper({ url, signal, onInfo, onProgress }, deps = {}) {
     const fetcher = deps.fetch || globalThis.fetch;
     const sink = deps.sink || createOpfsSink({ dirName: "url-import-temp" });
-    const estimate = deps.estimate || (() => navigator.storage.estimate());
     const pause = deps.sleep || sleep;
     const now = deps.now || Date.now;
     let lastByteAt;
@@ -100,9 +99,6 @@ export async function downloadViaHelper({ url, signal, onInfo, onProgress }, dep
                         catch { name = "download"; }
                         onInfo?.({ name, size: total });
                         checkAbort(signal);
-                        const { quota, usage } = await estimate();
-                        checkAbort(signal);
-                        if (!Number.isFinite(quota) || !Number.isFinite(usage) || quota - usage < total) throw failure("NO_SPACE");
                         entry = await sink.open("download");
                         initialized = true;
                     } else {
