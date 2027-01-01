@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import PropTypes from "prop-types";
 
 import {
@@ -29,6 +29,14 @@ import {
     startUpdate,
     useImports,
 } from "../../services/dropboxImport";
+import {
+    cancelUrlImport,
+    clearFinishedUrl,
+    retryUrlImport,
+    startUrlImport,
+    useUrlJobs,
+} from "../../services/urlImportJobs";
+import { runCommand } from "../../services/archive/extractMessages";
 import { formatSize } from "../../utils/format";
 import MiniTask from "./MiniTask";
 
@@ -44,6 +52,19 @@ function loadCompress() {
 }
 
 function jobStatus(job) {
+    if (job.urlJob) {
+        return {
+            waiting: "Đang chờ…",
+            working: job.total
+                ? `Đang tải ${formatSize(job.received)} / ${formatSize(job.total)} · ${Math.min(100, Math.round((job.received / job.total) * 100))}%`
+                : `Đang tải ${formatSize(job.received)}`,
+            uploading: "Đang đưa lên Telegram…",
+            done: "Đã nhập xong",
+            skipped: "Đã bỏ qua tệp đã có",
+            error: job.error,
+            cancelled: "Đã dừng",
+        }[job.status];
+    }
     const status = {
         waiting: "Đang chờ…",
         working: job.total
@@ -74,7 +95,7 @@ function jobStatus(job) {
 
 function JobRow({ job }) {
     const fraction = job.total ? job.received / job.total : null;
-    const skipped = job.skipped.length;
+    const skipped = job.skipped?.length ?? 0;
     const updating = job.mode === "update";
     return (
         <Box sx={{ py: 1 }}>
@@ -85,11 +106,11 @@ function JobRow({ job }) {
                 >
                     {job.name || job.link}
                 </Typography>
-                {(job.status === "waiting" || job.status === "working") && (
+                {(job.status === "waiting" || job.status === "working" || (job.urlJob && job.status === "uploading")) && (
                     <Button
                         size="small"
                         color="inherit"
-                        onClick={() => cancelImport(job.id)}
+                        onClick={() => job.urlJob ? cancelUrlImport(job.id) : cancelImport(job.id)}
                     >
                         Dừng
                     </Button>
@@ -111,6 +132,24 @@ function JobRow({ job }) {
             >
                 {jobStatus(job)}
             </Typography>
+            {job.urlJob && job.status === "error" && (
+                <Box>
+                    {(job.errorCode === "helper_missing" || job.errorCode === "helper_outdated") && (
+                        <Box sx={{ my: 1 }}>
+                            <Typography variant="caption" component="div">
+                                Chạy lệnh này để khởi động hoặc cập nhật Helper trên máy:
+                            </Typography>
+                            <Typography component="code" sx={{ wordBreak: "break-all" }}>
+                                {runCommand(window.location.origin)}
+                            </Typography>
+                            <Button size="small" onClick={() => navigator.clipboard.writeText(runCommand(window.location.origin))}>
+                                Sao chép
+                            </Button>
+                        </Box>
+                    )}
+                    <Button size="small" onClick={() => retryUrlImport(job.id)}>Thử lại</Button>
+                </Box>
+            )}
             {updating && job.changed?.length > 0 && (
                 <Typography
                     variant="caption"
@@ -159,7 +198,12 @@ export default function DropboxDialog({
     onMinimize,
     onAttention,
 }) {
-    const jobs = useImports();
+    const dropboxJobs = useImports();
+    const urlJobs = useUrlJobs();
+    const jobs = useMemo(() => [
+        ...dropboxJobs.map((job) => ({ ...job, key: `dropbox:${job.id}` })),
+        ...urlJobs.map((job) => ({ ...job, key: `url:${job.id}`, urlJob: true })),
+    ], [dropboxJobs, urlJobs]);
     const [links, setLinks] = useState([""]);
     const [compress, setCompress] = useState(loadCompress);
     const [touched, setTouched] = useState(false);
@@ -171,20 +215,21 @@ export default function DropboxDialog({
     attention.current = onAttention;
     const [, setSeenVersion] = useState(0);
     const active = jobs.filter(
-        (job) => job.status === "waiting" || job.status === "working",
+        (job) => job.status === "waiting" || job.status === "working" || job.status === "uploading",
     );
     const unseen = jobs.filter(
         (job) =>
             job.status !== "waiting" &&
             job.status !== "working" &&
-            !seen.current.has(job.id),
+            job.status !== "uploading" &&
+            !seen.current.has(job.key),
     );
     const visible = jobs.filter(
         (job) => active.includes(job) || unseen.includes(job),
     );
     const newest = visible[visible.length - 1];
     const working = active.find((job) => job.status === "working");
-    const cardJob = working || unseen[unseen.length - 1] || active[0];
+    const cardJob = working || active.find((job) => job.status === "uploading") || unseen[unseen.length - 1] || active[0];
     const comparing =
         working?.mode === "update" &&
         !working.found &&
@@ -201,17 +246,25 @@ export default function DropboxDialog({
 
     useEffect(() => {
         for (const job of jobs) {
-            if (job.status === "error" && !alerted.current.has(job.id)) {
-                alerted.current.add(job.id);
+            if (job.status !== "error") alerted.current.delete(job.key);
+            if (job.status === "error" && !alerted.current.has(job.key)) {
+                alerted.current.add(job.key);
                 if (!open) attention.current(job);
             }
-            if (open && job.status !== "waiting" && job.status !== "working")
-                seen.current.add(job.id);
+            if (open && job.status !== "waiting" && job.status !== "working" && job.status !== "uploading")
+                seen.current.add(job.key);
         }
     }, [jobs, open]);
 
     const filled = links.map((l) => l.trim()).filter(Boolean);
-    const invalid = links.map((l) => l.trim() !== "" && !isDropboxLink(l));
+    const invalid = links.map((l) => {
+        if (!l.trim()) return false;
+        try {
+            return new URL(l.trim()).protocol !== "https:";
+        } catch {
+            return true;
+        }
+    });
     const canStart = filled.length > 0 && !invalid.some(Boolean);
     const folderLinkValid =
         isDropboxLink(links[0]) &&
@@ -267,7 +320,10 @@ export default function DropboxDialog({
             else startUpdate(update.id, links[0].trim(), { asMedia: compress });
             setUpdateSubmitted(true);
         } else {
-            startImport(filled, target, { asMedia: compress });
+            const dropbox = filled.filter(isDropboxLink);
+            const urls = filled.filter((link) => !isDropboxLink(link));
+            if (dropbox.length) startImport(dropbox, target, { asMedia: compress });
+            if (urls.length) startUrlImport(urls, target, { asMedia: compress });
         }
         setLinks([""]);
         setTouched(false);
@@ -275,7 +331,7 @@ export default function DropboxDialog({
     }
 
     const finished = jobs.some(
-        (j) => j.status !== "waiting" && j.status !== "working",
+        (j) => j.status !== "waiting" && j.status !== "working" && j.status !== "uploading",
     );
     function close() {
         setLinks([""]);
@@ -292,7 +348,7 @@ export default function DropboxDialog({
                 <MiniTask
                     title={
                         visible.length > 1
-                            ? `Dropbox: ${visible.length} việc`
+                            ? `Nhập link: ${visible.length} việc`
                             : `${
                                   cardJob.mode === "update"
                                       ? "Cập nhật"
@@ -314,7 +370,7 @@ export default function DropboxDialog({
                     onExpand={() => onExpand(newest)}
                 >
                     {active.length === 1 && (
-                        <Button onClick={() => cancelImport(active[0].id)}>
+                        <Button onClick={() => active[0].urlJob ? cancelUrlImport(active[0].id) : cancelImport(active[0].id)}>
                             Dừng
                         </Button>
                     )}
@@ -322,7 +378,7 @@ export default function DropboxDialog({
                         <Button
                             onClick={() => {
                                 for (const job of unseen)
-                                    seen.current.add(job.id);
+                                    seen.current.add(job.key);
                                 setSeenVersion((value) => value + 1);
                                 close();
                             }}
@@ -341,7 +397,7 @@ export default function DropboxDialog({
                 <DialogTitle>
                     {update
                         ? `Cập nhật “${update.name}” từ Dropbox`
-                        : "Nhập từ Dropbox"}
+                        : "Nhập từ link"}
                 </DialogTitle>
                 <DialogContent>
                     {update ? (
@@ -398,11 +454,10 @@ export default function DropboxDialog({
                                 color="text.secondary"
                                 sx={{ mb: 2 }}
                             >
-                                Dán link chia sẻ Dropbox của một tệp hoặc cả thư
-                                mục. Thư mục được tạo lại đúng cấu trúc trong{" "}
-                                {targetName}. Tệp đi thẳng từ Dropbox qua trình
-                                duyệt này lên Telegram, nên cần giữ tab mở đến
-                                khi xong.
+                                Dán link HTTPS của tệp hoặc thư mục Dropbox vào{" "}
+                                {targetName}. Dropbox đi thẳng qua trình duyệt;
+                                các link khác (ví dụ Filester) cần Helper chạy
+                                trên máy tính này. Giữ tab mở đến khi xong.
                             </Typography>
                             <Stack spacing={1}>
                                 {links.map((link, index) => (
@@ -446,7 +501,7 @@ export default function DropboxDialog({
                                             helperText={
                                                 invalid[index] &&
                                                 (touched || link.length > 20)
-                                                    ? "Không phải link chia sẻ Dropbox."
+                                                    ? "Hãy nhập link HTTPS hợp lệ."
                                                     : undefined
                                             }
                                         />
@@ -516,7 +571,7 @@ export default function DropboxDialog({
                                 Tiến trình
                             </Typography>
                             {jobs.map((job) => (
-                                <JobRow key={job.id} job={job} />
+                                <JobRow key={job.key} job={job} />
                             ))}
                             {jobs.some((j) => j.status === "error") && (
                                 <Alert severity="info" sx={{ mt: 1 }}>
@@ -529,7 +584,7 @@ export default function DropboxDialog({
                 </DialogContent>
                 <DialogActions>
                     {finished && (
-                        <Button onClick={clearFinished} sx={{ mr: "auto" }}>
+                        <Button onClick={() => { clearFinished(); clearFinishedUrl(); }} sx={{ mr: "auto" }}>
                             Xoá mục đã xong
                         </Button>
                     )}

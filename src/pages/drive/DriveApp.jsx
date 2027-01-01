@@ -142,6 +142,7 @@ import {
 } from "../../services/account";
 import { describeError } from "../../services/api";
 import { importsBusy, startUpdate } from "../../services/dropboxImport";
+import { urlImportsBusy } from "../../services/urlImportJobs";
 import { startIngestWatcher } from "../../services/ingestInbox";
 import {
     countForever,
@@ -608,6 +609,7 @@ export default function DriveApp({ mode, onToggleMode }) {
                 drive.getSnapshot().dirty ||
                 uploading ||
                 importsBusy() ||
+                urlImportsBusy() ||
                 cutBusy.current
             ) {
                 event.preventDefault();

@@ -203,7 +203,7 @@ export function NewMenu({
                 <ListItemIcon>
                     <CloudDownloadOutlinedIcon fontSize="small" />
                 </ListItemIcon>
-                Nhập từ link Dropbox
+                Nhập từ link
             </MenuItem>
         </Menu>
     );
