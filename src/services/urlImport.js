@@ -23,6 +23,10 @@ function sleep(ms, signal) {
     });
 }
 
+export async function cleanupUrlTemp() {
+    try { await createOpfsSink({ dirName: "url-import-temp" }).cleanupStale(); } catch { /* Best effort. */ }
+}
+
 export async function probeUrlHelper(deps = {}) {
     const controller = new AbortController();
     let timer;
@@ -78,6 +82,7 @@ export async function downloadViaHelper({ url, signal, onInfo, onProgress }, dep
             }
             if (response) {
                 checkAbort(signal);
+                if (!initialized && response.ok && response.status !== 200) throw failure("upstream");
                 if (!response.ok) {
                     let code;
                     try { code = (await response.json()).error?.code; } catch { /* Invalid helper response. */ }

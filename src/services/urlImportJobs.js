@@ -1,9 +1,9 @@
 import { useSyncExternalStore } from "react";
-import { getSnapshot } from "./drive";
-import { entryOf, uploadScope } from "./uploadLog";
+import { getRecord, getSnapshot } from "./drive";
+import { uploadScope } from "./uploadLog";
 import { UPLOAD_OWNER } from "../config/security";
 import { onClientChange } from "./telegram";
-import { enqueueTrackedUpload, isQueued, hasJob } from "../utils/uploadQueue";
+import { cancelUploads, enqueueUpload, isQueued, hasJob, retryUpload } from "../utils/uploadQueue";
 import { downloadViaHelper, probeUrlHelper } from "./urlImport.js";
 
 const messages = {
@@ -21,7 +21,7 @@ const messages = {
     upload_failed: "Không thể lưu tệp tải lên, hãy thử lại.",
 };
 const active = (job) => ["waiting", "working", "uploading"].includes(job.status);
-const defaults = { getSnapshot, uploadScope, entryOf, owner: UPLOAD_OWNER, onClientChange, enqueueTrackedUpload, isQueued, hasJob, downloadViaHelper, probeUrlHelper, now: Date.now };
+const defaults = { getRecord, getSnapshot, uploadScope, owner: UPLOAD_OWNER, onClientChange, cancelUploads, enqueueUpload, isQueued, hasJob, retryUpload, downloadViaHelper, probeUrlHelper, now: Date.now, pause: () => new Promise((resolve) => setTimeout(resolve, 1000)) };
 
 export function createUrlImportStore(deps = {}) {
     const d = { ...defaults, ...deps };
@@ -37,8 +37,14 @@ export function createUrlImportStore(deps = {}) {
     };
     const stop = (job) => {
         job.abort.abort();
-        job.upload?.cancel();
-        void dispose(job);
+        const held = job.recordId != null && d.hasJob(job.recordId);
+        const failed = (job.status === "error" && job.errorCode === "upload_failed") || (held && !d.isQueued(job.recordId));
+        if (held) d.cancelUploads([job.recordId]);
+        if (!held || failed) void dispose(job);
+        else void (async () => {
+            while (d.hasJob(job.recordId)) await d.pause();
+            await dispose(job);
+        })();
     };
     d.onClientChange(() => {
         if (!d.owner) return;
@@ -65,7 +71,7 @@ export function createUrlImportStore(deps = {}) {
                         assertCurrent(job);
                         patch(job, { name, total: size });
                         const records = d.getSnapshot().records.filter((r) => r.type === "file" && !r.trashedAt && (r.parent ?? null) === (job.parentID ?? null) && r.name === name && r.size === size);
-                        if (records.some((r) => r.file_id || d.isQueued(r.id))) {
+                        if (records.some((r) => r.file_id || d.hasJob(r.id))) {
                             patch(job, { status: "skipped" });
                             throw Object.assign(new Error("skipped"), { code: "skipped" });
                         }
@@ -84,17 +90,41 @@ export function createUrlImportStore(deps = {}) {
             assertCurrent(job);
             patch(job, { status: "uploading" });
             assertCurrent(job);
-            const upload = d.enqueueTrackedUpload({ file: job.saved.file, parentID: job.parentID, name: job.name, asMedia: job.asMedia, recordId: job.recordId, ...(job.retryUpload ? { resume: d.entryOf(job.recordId)?.resume } : {}) });
-            job.retryUpload = false;
-            job.upload = upload;
-            job.recordId = upload.record?.id ?? job.recordId;
-            const outcome = await upload.completion;
-            job.upload = null;
-            if (!current(job)) { await dispose(job); return; }
-            if (outcome === "stored") {
-                await dispose(job);
-                if (current(job)) patch(job, { status: "done" });
-            } else patch(job, { status: "error", errorCode: "upload_failed", error: messages.upload_failed });
+            const record = d.enqueueUpload({ file: job.saved.file, parentID: job.parentID, name: job.name, asMedia: job.asMedia, recordId: job.recordId });
+            if (!record) throw Object.assign(new Error("upload_failed"), { code: "upload_failed" });
+            job.recordId = record.id;
+            await new Promise((resolve) => {
+                let released = false;
+                const release = () => { if (!released) { released = true; resolve(); } };
+                const watch = async () => {
+                    while (current(job)) {
+                        const fresh = d.getRecord(job.recordId);
+                        const held = d.hasJob(job.recordId);
+                        if (!fresh || fresh.trashedAt || (!held && !fresh.file_id)) {
+                            if (held) stop(job);
+                            else await dispose(job);
+                            if (jobs.includes(job)) patch(job, { status: "cancelled" });
+                            release(); return;
+                        }
+                        if (fresh.file_id && !held) {
+                            await dispose(job);
+                            if (current(job)) patch(job, { status: "done" });
+                            release(); return;
+                        }
+                        if (fresh.file_id) { await d.pause(); continue; }
+                        const queued = d.isQueued(job.recordId);
+                        if (!queued && job.status !== "error") {
+                            patch(job, { status: "error", errorCode: "upload_failed", error: messages.upload_failed });
+                            release();
+                        } else if (queued && job.status === "error") {
+                            patch(job, { status: "uploading", errorCode: "", error: "" });
+                        }
+                        await d.pause();
+                    }
+                    release();
+                };
+                void watch();
+            });
         } catch (error) {
             if (!current(job) || job.status === "skipped") return;
             const code = error?.code || "upstream";
@@ -126,13 +156,17 @@ export function createUrlImportStore(deps = {}) {
     function retryUrlImport(id) {
         const job = jobs.find((j) => j.id === id);
         if (!job || job.status !== "error" || !owns(job)) return;
-        job.abort = new AbortController();
-        job.retryUpload = !!job.saved;
-        patch(job, { status: "waiting", error: "", errorCode: "", ...(job.saved ? {} : { received: 0, total: 0 }) });
-        void pump();
+        if (job.saved && job.recordId != null && d.hasJob(job.recordId)) {
+            d.retryUpload(job.recordId);
+            patch(job, { status: "uploading", error: "", errorCode: "" });
+        } else {
+            job.abort = new AbortController();
+            patch(job, { status: "waiting", error: "", errorCode: "", received: 0, total: 0 });
+            void pump();
+        }
     }
     function clearFinishedUrl() {
-        for (const job of jobs) if (!active(job)) void dispose(job);
+        for (const job of jobs) if (!active(job)) stop(job);
         jobs = jobs.filter(active); publish();
     }
     return { startUrlImport, cancelUrlImport, retryUrlImport, clearFinishedUrl, useUrlJobs: () => useSyncExternalStore(subscribe, getJobs), urlImportsBusy: () => jobs.some(active), subscribe, getJobs };

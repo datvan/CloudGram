@@ -1,4 +1,5 @@
 import { cleanTempStorage } from "../../services/archive/cleanTemp";
+import { cleanupUrlTemp } from "../../services/urlImport";
 import {
     diag,
     diagRun,
@@ -298,6 +299,7 @@ export default function DriveApp({ mode, onToggleMode }) {
         parseSort(readPref("cloudgram.sort", null)),
     );
     const [sortMenu, setSortMenu] = useState(null);
+    useEffect(() => { void cleanupUrlTemp(); }, []);
     useEffect(() => {
         writePref("cloudgram.sort", JSON.stringify(sort));
     }, [sort]);

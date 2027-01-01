@@ -89,6 +89,21 @@ test("buffers small chunks and flushes a dropped stream before resuming", async 
     await result.dispose();
 });
 
+test("rejects an initial partial response without retrying", async () => {
+    const { state, deps } = fixture(async () => response("abc", { status: 206, range: "bytes 0-2/6" }));
+    await assert.rejects(downloadViaHelper({ url: "x" }, deps), { code: "upstream" });
+    assert.equal(state.requests.length, 1);
+    assert.equal(state.requests[0][1].headers.Range, undefined);
+    assert.equal(state.openName, undefined);
+});
+
+test("preserves the helper's initial not_a_file error", async () => {
+    const { state, deps } = fixture(async () => Response.json({ error: { code: "not_a_file" } }, { status: 415 }));
+    await assert.rejects(downloadViaHelper({ url: "x" }, deps), { code: "not_a_file" });
+    assert.equal(state.requests.length, 1);
+    assert.equal(state.openName, undefined);
+});
+
 test("resumes a short stream with the written offset", async () => {
     let count = 0;
     const { state, deps } = fixture(async () => ++count === 1 ? response("abc") : response("def", { status: 206, range: "bytes 3-5/6" }));
