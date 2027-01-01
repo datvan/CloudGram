@@ -1063,10 +1063,18 @@ async function upstreamRequest(value, options, state, signal) {
             request.end(options.body);
         });
         if ([301, 302, 303, 307, 308].includes(response.statusCode) && response.headers.location) {
+            let next;
+            try { next = checkedUrl(new URL(response.headers.location, url).href); }
+            catch (err) { response.destroy(); throw err.fetchCode === "blocked_address" ? err : fetchFailure("upstream"); }
+            if (options.gofile && next.hostname === "gofile.io" && /^\/d\//.test(next.pathname))
+                return { response, url, expired: true };
             response.destroy();
             if (redirects >= 5) throw fetchFailure("upstream");
-            try { url = checkedUrl(new URL(response.headers.location, url).href); }
-            catch (err) { throw err.fetchCode === "blocked_address" ? err : fetchFailure("upstream"); }
+            url = next;
+            if (options.headers?.Cookie && !(url.hostname === "gofile.io" || url.hostname.endsWith(".gofile.io"))) {
+                const { Cookie, ...headers } = options.headers;
+                options = { ...options, headers };
+            }
             if (response.statusCode === 303 || ([301, 302].includes(response.statusCode) && options.method === "POST"))
                 options = { method: "GET", headers: { "User-Agent": FETCH_UA } };
             continue;
@@ -1104,6 +1112,46 @@ const fetchResolvers = [{
             expires: state.deps.now() + (Number(data.expires_in) > 0 ? Number(data.expires_in) * 1000 : 1800000) };
     },
 }, {
+    match: (url) => url.hostname === "gofile.io" && /^\/d\/[A-Za-z0-9-]{4,64}\/?$/.test(url.pathname),
+    async resolve(url, state, signal) {
+        const id = url.pathname.split("/")[2];
+        const pageUrl = `https://gofile.io/d/${id}`;
+        const last = state.gofileCaptures.get(pageUrl);
+        if (last !== undefined && state.deps.now() - last < 60000) throw fetchFailure("upstream");
+        if (state.gofilePending.has(pageUrl)) throw fetchFailure("upstream");
+        state.gofilePending.add(pageUrl);
+        let capture;
+        try {
+            capture = await state.deps.browserCapture({ pageUrl, responsePrefix: `https://api.gofile.io/contents/${id}`, signal });
+            state.gofileCaptures.set(pageUrl, state.deps.now());
+        } finally {
+            state.gofilePending.delete(pageUrl);
+        }
+        if (capture.status === 429) throw fetchFailure("rate_limited");
+        let result;
+        try { result = JSON.parse(capture.body); } catch { throw fetchFailure("upstream"); }
+        if (String(result.status).includes("rateLimit")) throw fetchFailure("rate_limited");
+        if (result.status === "error-notFound") throw fetchFailure("not_found");
+        if (result.status === "error-notPremium") throw fetchFailure("premium_required");
+        if (capture.status !== 200 || result.status !== "ok" || !result.data) throw fetchFailure("upstream");
+        const data = result.data;
+        if (data.canAccess === false)
+            throw fetchFailure(data.password || data.hasPassword || data.passwordProtected ? "password_protected" : "not_found");
+        let file = data;
+        if (data.type === "folder") {
+            const children = Object.values(data.children || {});
+            if (children.length !== 1 || children[0]?.type !== "file") throw fetchFailure("folder_unsupported");
+            file = children[0];
+        } else if (data.type !== "file") throw fetchFailure("upstream");
+        if (file.isFrozen || file.overloaded || !file.link) throw fetchFailure("file_unavailable");
+        let link;
+        try { link = checkedUrl(file.link); } catch { throw fetchFailure("upstream"); }
+        if (!link.hostname.endsWith(".gofile.io")) throw fetchFailure("upstream");
+        const cookie = capture.cookies?.find((item) => item.name === "accountToken" && item.value && /^\.?gofile\.io$/.test(item.domain || ""));
+        if (!cookie || /[;\r\n]/.test(cookie.value)) throw fetchFailure("upstream");
+        return { url: link.href, name: file.name, cookie: `accountToken=${cookie.value}`, gofile: true, expires: Infinity };
+    },
+}, {
     match: () => true,
     async resolve(url) { return { url: url.href, expires: Infinity }; },
 }];
@@ -1128,8 +1176,9 @@ async function handleFetch(req, res, url, state) {
         const range = req.headers.range;
         const match = range && /^bytes=(\d+)-$/.exec(range);
         if (range && !match) throw fetchFailure("range_unsupported");
-        const key = page.href;
         const resolver = fetchResolvers.find((entry) => entry.match(page));
+        const key = page.hostname === "gofile.io" && resolver !== fetchResolvers.at(-1)
+            ? `https://gofile.io${page.pathname.replace(/\/$/, "")}` : page.href;
         let entry = state.fetchCache.get(key);
         if (!entry || entry.expires <= state.deps.now()) {
             entry = await resolver.resolve(page, state, controller.signal);
@@ -1138,9 +1187,10 @@ async function handleFetch(req, res, url, state) {
         let result;
         for (let attempt = 0; attempt < 2; attempt++) {
             result = await upstreamRequest(entry.url, {
-                headers: { "User-Agent": FETCH_UA, ...(range ? { Range: range } : {}) },
+                gofile: entry.gofile,
+                headers: { "User-Agent": FETCH_UA, ...(range ? { Range: range } : {}), ...(entry.cookie ? { Cookie: entry.cookie } : {}) },
             }, state, controller.signal);
-            if (attempt === 0 && [401, 403, 404, 410].includes(result.response.statusCode)) {
+            if (attempt === 0 && (result.expired || [401, 403, 404, 410].includes(result.response.statusCode))) {
                 result.response.destroy();
                 state.fetchCache.delete(key);
                 entry = await resolver.resolve(page, state, controller.signal);
@@ -1150,6 +1200,7 @@ async function handleFetch(req, res, url, state) {
             break;
         }
         const { response, url: finalUrl } = result;
+        if (result.expired) { response.destroy(); state.fetchCache.delete(key); throw fetchFailure("upstream"); }
         const status = response.statusCode;
         if (status !== 200 && status !== 206) {
             response.destroy();
@@ -1180,8 +1231,8 @@ async function handleFetch(req, res, url, state) {
     } catch (err) {
         if (res.destroyed) return;
         if (res.headersSent) return res.destroy();
-        const code = err.fetchCode || "upstream";
-        const status = { bad_url: 400, blocked_address: 403, not_found: 404, not_a_file: 415, range_unsupported: 502, upstream: 502 }[code] || 502;
+        const code = ["browser_timeout", "browser_failed"].includes(err.fetchCode) ? "upstream" : err.fetchCode || "upstream";
+        const status = { bad_url: 400, blocked_address: 403, not_found: 404, not_a_file: 415, range_unsupported: 502, upstream: 502, browser_missing: 424, folder_unsupported: 422, password_protected: 403, rate_limited: 429, premium_required: 402, file_unavailable: 409 }[code] || 502;
         reply(res, status, { error: { code } });
     } finally {
         res.removeListener("close", close);
@@ -1293,6 +1344,7 @@ async function handle(req, res, state) {
             ffprobe: has(FFPROBE),
             convert: true,
             fetch: true,
+            sites: ["filester", "gofile"],
         });
 
     if (req.method === "POST" && url.pathname === "/jobs") {
@@ -2554,6 +2606,7 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
             now: deps.now || Date.now,
             fetchRequest: deps.fetchRequest || https.request,
             fetchLookup: deps.fetchLookup || dns.lookup,
+            browserCapture: deps.browserCapture || browserCapture,
             statfs: deps.statfs || fs.promises.statfs,
             open: deps.open || fs.promises.open,
             opendir: deps.opendir || fs.promises.opendir,
@@ -2568,6 +2621,8 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         extractors: deps.extractors ?? (await findExtractors()),
         jobs: new Map(),
         fetchCache: new Map(),
+        gofileCaptures: new Map(),
+        gofilePending: new Set(),
     };
     const root = path.join(state.base, "cloudgram-helper-extract");
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });

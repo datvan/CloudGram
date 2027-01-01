@@ -7,11 +7,12 @@ import test from "node:test";
 process.env.CLOUDGRAM_HELPER_NO_START = "1";
 const { startHelper } = await import("../../public/helper/cloudgram-helper.mjs");
 
-async function setup(t, handler, address = "8.8.8.8", now = Date.now) {
+async function setup(t, handler, address = "8.8.8.8", now = Date.now, browserCapture) {
     const calls = [];
     const server = await startHelper({ port: 0, deps: {
         extractors: [],
         now,
+        browserCapture,
         fetchLookup: (_host, _options, cb) => cb(null, [{ address, family: 4 }]),
         fetchRequest(url, options, callback) {
             const req = new EventEmitter();
@@ -132,4 +133,108 @@ test("HTML, unsupported ranges, invalid URLs and foreign origins are rejected", 
 test("direct filename star is decoded and encoded for the browser", async (t) => {
     const { call } = await setup(t, () => ({ headers: { "content-disposition": "attachment; filename*=UTF-8''hello%20world.txt" }, body: "x" }));
     assert.equal((await call("https://example.com/file")).headers["x-file-name"], "hello%20world.txt");
+});
+
+const gofilePage = "https://gofile.io/d/abcd";
+const gofileFile = { type: "file", name: "sample.txt", link: "https://store.gofile.io/file" };
+const captureResult = (data) => ({ status: 200, body: JSON.stringify({ status: "ok", data }), cookies: [{ name: "accountToken", value: "secret", domain: ".gofile.io" }] });
+
+test("gofile file and single-file folder stream with cookie", async (t) => {
+    for (const data of [gofileFile, { type: "folder", children: { a: gofileFile } }]) {
+        const captures = [];
+        const { call, calls } = await setup(t, () => ({ body: "hello" }), undefined, undefined, async (options) => {
+            captures.push(options);
+            return captureResult(data);
+        });
+        const result = await call(gofilePage + "/?foo=bar");
+        assert.equal(result.body, "hello");
+        assert.equal(result.headers["x-file-name"], "sample.txt");
+        assert.equal(calls[0].options.headers.Cookie, "accountToken=secret");
+        assert.equal(captures[0].pageUrl, gofilePage);
+        assert.equal(captures[0].responsePrefix, "https://api.gofile.io/contents/abcd");
+        assert.ok(!JSON.stringify(result).includes("secret"));
+    }
+});
+
+test("gofile errors are mapped", async (t) => {
+    const cases = [
+        [{ error: "browser_missing" }, 424, "browser_missing"],
+        [{ error: "browser_timeout" }, 502, "upstream"],
+        [{ error: "browser_failed" }, 502, "upstream"],
+        [captureResult({ type: "folder", children: {} }), 422, "folder_unsupported"],
+        [captureResult({ type: "folder", children: { a: gofileFile, b: gofileFile } }), 422, "folder_unsupported"],
+        [captureResult({ type: "folder", children: { a: { type: "folder" } } }), 422, "folder_unsupported"],
+        [captureResult({ canAccess: false, password: true }), 403, "password_protected"],
+        [captureResult({ canAccess: false }), 404, "not_found"],
+        [{ status: 200, body: JSON.stringify({ status: "error-notFound" }) }, 404, "not_found"],
+        [{ status: 429, body: "" }, 429, "rate_limited"],
+        [{ status: 200, body: JSON.stringify({ status: "error-rateLimit" }) }, 429, "rate_limited"],
+        [{ status: 200, body: JSON.stringify({ status: "error-notPremium" }) }, 402, "premium_required"],
+        ...[{ isFrozen: true }, { overloaded: true }, { link: "" }].map((extra) => [captureResult({ ...gofileFile, ...extra }), 409, "file_unavailable"]),
+        [captureResult({ ...gofileFile, link: "https://evil.example/file" }), 502, "upstream"],
+        [{ ...captureResult(gofileFile), cookies: [] }, 502, "upstream"],
+        [{ status: 200, body: "bad" }, 502, "upstream"],
+    ];
+    for (const [capture, status, code] of cases) {
+        const { call } = await setup(t, () => { throw new Error("unexpected request"); }, undefined, undefined, async () => {
+            if (capture.error) throw Object.assign(new Error(capture.error), { fetchCode: capture.error });
+            return capture;
+        });
+        const result = await call(gofilePage);
+        assert.equal(result.status, status, code);
+        assert.equal(JSON.parse(result.body).error.code, code);
+    }
+});
+
+test("gofile expired redirect retries a resumed range after cooldown", async (t) => {
+    let now = 100000;
+    let captures = 0;
+    const { call, calls } = await setup(t, (_url, options) => {
+        if (!options.headers.Range) return { body: "hello" };
+        if (captures === 1) return { status: 302, headers: { location: gofilePage } };
+        return { status: 206, headers: { "content-range": "bytes 2-4/5" }, body: "llo" };
+    }, undefined, () => now, async () => { captures++; return captureResult(gofileFile); });
+    assert.equal((await call(gofilePage)).body, "hello");
+    now += 60000;
+    const result = await call(gofilePage, { Range: "bytes=2-" });
+    assert.equal(result.body, "llo");
+    assert.equal(result.status, 206);
+    assert.equal(captures, 2);
+    assert.equal(calls.at(-1).options.headers.Range, "bytes=2-");
+});
+
+test("gofile 403 mid-resume recaptures and continues", async (t) => {
+    let now = 100000;
+    let captures = 0;
+    const { call, calls } = await setup(t, (_url, options) => {
+        if (!options.headers.Range) return { body: "hello" };
+        if (captures === 1) return { status: 403 };
+        return { status: 206, headers: { "content-range": "bytes 2-4/5" }, body: "llo" };
+    }, undefined, () => now, async () => { captures++; return captureResult(gofileFile); });
+    assert.equal((await call(gofilePage)).body, "hello");
+    now += 60000;
+    const result = await call(gofilePage, { Range: "bytes=2-" });
+    assert.equal(result.status, 206);
+    assert.equal(result.body, "llo");
+    assert.equal(captures, 2);
+    assert.equal(calls.at(-1).options.headers.Range, "bytes=2-");
+});
+test("gofile does not recapture within 60 seconds", async (t) => {
+    let captures = 0;
+    const { call } = await setup(t, () => ({ status: 302, headers: { location: gofilePage } }), undefined, () => 100000, async () => {
+        captures++; return captureResult(gofileFile);
+    });
+    const result = await call(gofilePage);
+    assert.equal(result.status, 502);
+    assert.equal(JSON.parse(result.body).error.code, "upstream");
+    assert.equal(captures, 1);
+});
+
+test("gofile cookie is stripped on off-site redirects", async (t) => {
+    const { call, calls } = await setup(t, (url) => url.hostname === "store.gofile.io"
+        ? { status: 302, headers: { location: "https://example.com/file" } } : { body: "ok" },
+    undefined, undefined, async () => captureResult(gofileFile));
+    assert.equal((await call(gofilePage)).body, "ok");
+    assert.equal(calls[0].options.headers.Cookie, "accountToken=secret");
+    assert.equal(calls[1].options.headers.Cookie, undefined);
 });
