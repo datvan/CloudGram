@@ -87,6 +87,7 @@ export function createOpfsSink({
                     ).getFile();
                     return {
                         size,
+                        file,
                         async readPart(index) {
                             return new Uint8Array(
                                 await file

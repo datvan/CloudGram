@@ -1,0 +1,149 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { File } from "node:buffer";
+import { downloadViaHelper, probeUrlHelper } from "./urlImport.js";
+
+globalThis.File ??= File;
+const bytes = (s) => new TextEncoder().encode(s);
+function response(text, { total = 6, status = 200, range, broken = false } = {}) {
+    return new Response(new ReadableStream({
+        start(controller) {
+            if (text) controller.enqueue(bytes(text));
+            if (broken) controller.error(new Error("dropped"));
+            else controller.close();
+        },
+    }), { status, headers: { "X-File-Name": "hello.txt", "X-File-Size": String(total), ...(range ? { "Content-Range": range } : {}) } });
+}
+function fixture(fetch) {
+    const state = { chunks: [], discarded: false, cleaned: false, requests: [] };
+    const sink = {
+        async cleanupStale() { state.cleaned = true; },
+        async open(name) {
+            state.openName = name;
+            return {
+                async append(chunk) { state.chunks.push(chunk.slice()); },
+                async finalize() { return { file: new File(state.chunks, "temp") }; },
+                async discard() { state.discarded = true; },
+            };
+        },
+    };
+    const deps = {
+        sink, estimate: async () => ({ quota: 100, usage: 0 }), sleep: async () => {},
+        fetch: async (...args) => { state.requests.push(args); return fetch(...args); },
+    };
+    return { state, deps };
+}
+
+test("downloads, reports metadata and progress, and disposes", async () => {
+    const { state, deps } = fixture(async () => response("abcdef"));
+    const info = [], progress = [];
+    const result = await downloadViaHelper({ url: "https://example.com/a", onInfo: (x) => info.push(x), onProgress: (...x) => progress.push(x) }, deps);
+    assert.deepEqual(info, [{ name: "hello.txt", size: 6 }]);
+    assert.deepEqual(progress, [[6, 6]]);
+    assert.equal(result.file.name, "hello.txt");
+    assert.equal(result.file.type, "text/plain");
+    assert.equal(await result.file.text(), "abcdef");
+    assert.equal(state.cleaned, true);
+    await result.dispose();
+    assert.equal(state.discarded, true);
+});
+
+test("buffers small chunks and flushes a dropped stream before resuming", async () => {
+    const chunkSize = 32 * 1024;
+    const firstChunks = 130;
+    const remainingChunks = 4;
+    const offset = firstChunks * chunkSize;
+    const total = (firstChunks + remainingChunks) * chunkSize;
+    const remoteName = `${"文".repeat(200)}.txt`;
+    let requests = 0;
+    const { state, deps } = fixture(async () => {
+        const first = requests++ === 0;
+        let sent = 0;
+        const limit = first ? firstChunks : remainingChunks;
+        return new Response(new ReadableStream({
+            pull(controller) {
+                if (sent < limit) {
+                    controller.enqueue(new Uint8Array(chunkSize).fill(first ? 65 : 66));
+                    sent++;
+                } else if (first) controller.error(new Error("dropped"));
+                else controller.close();
+            },
+        }), {
+            status: first ? 200 : 206,
+            headers: {
+                "X-File-Name": encodeURIComponent(remoteName),
+                "X-File-Size": String(total),
+                ...(!first && { "Content-Range": `bytes ${offset}-${total - 1}/${total}` }),
+            },
+        });
+    });
+    deps.estimate = async () => ({ quota: total, usage: 0 });
+    const result = await downloadViaHelper({ url: "https://example.com" }, deps);
+    assert.equal(state.openName, "download");
+    assert.equal(result.file.name, remoteName);
+    assert.equal(state.requests[1][1].headers.Range, `bytes=${offset}-`);
+    assert.deepEqual(state.chunks.map((chunk) => chunk.length), [4 * 1024 * 1024, 2 * chunkSize, 4 * chunkSize]);
+    const data = new Uint8Array(await result.file.arrayBuffer());
+    assert.ok(data.subarray(0, offset).every((value) => value === 65));
+    assert.ok(data.subarray(offset).every((value) => value === 66));
+    await result.dispose();
+});
+
+test("resumes a short stream with the written offset", async () => {
+    let count = 0;
+    const { state, deps } = fixture(async () => ++count === 1 ? response("abc") : response("def", { status: 206, range: "bytes 3-5/6" }));
+    const result = await downloadViaHelper({ url: "https://example.com" }, deps);
+    assert.equal(state.requests[1][1].headers.Range, "bytes=3-");
+    assert.equal(await result.file.text(), "abcdef");
+    await result.dispose();
+});
+
+test("five consecutive failures discard the file", async () => {
+    let count = 0;
+    const { state, deps } = fixture(async () => ++count === 1 ? response("abc") : response("", { status: 206, range: "bytes 3-5/6", broken: true }));
+    await assert.rejects(downloadViaHelper({ url: "https://example.com" }, deps), { code: "upstream" });
+    assert.equal(count, 6);
+    assert.equal(state.discarded, true);
+});
+
+test("rejects changed total on resume", async () => {
+    let count = 0;
+    const { state, deps } = fixture(async () => ++count === 1 ? response("abc") : response("def", { total: 7, status: 206, range: "bytes 3-6/7" }));
+    await assert.rejects(downloadViaHelper({ url: "https://example.com" }, deps), { code: "size_changed" });
+    assert.equal(state.discarded, true);
+});
+
+test("rejects insufficient space before opening", async () => {
+    const { state, deps } = fixture(async () => response("abcdef"));
+    deps.estimate = async () => ({ quota: 5, usage: 0 });
+    await assert.rejects(downloadViaHelper({ url: "https://example.com" }, deps), { code: "NO_SPACE" });
+    assert.equal(state.chunks.length, 0);
+});
+
+test("onInfo exception stops before writing", async () => {
+    const { state, deps } = fixture(async () => response("abcdef"));
+    const error = new Error("duplicate");
+    await assert.rejects(downloadViaHelper({ url: "https://example.com", onInfo() { throw error; } }, deps), (e) => e === error);
+    assert.equal(state.chunks.length, 0);
+});
+
+test("abort mid-stream discards file", async () => {
+    const controller = new AbortController();
+    const { state, deps } = fixture(async () => response("abcdef"));
+    await assert.rejects(downloadViaHelper({ url: "https://example.com", signal: controller.signal, onProgress() { controller.abort(); } }, deps), { name: "AbortError" });
+    assert.equal(state.discarded, true);
+});
+
+test("probe ready, outdated and offline", async () => {
+    assert.equal(await probeUrlHelper({ fetch: async () => Response.json({ fetch: true }) }), "ready");
+    assert.equal(await probeUrlHelper({ fetch: async () => Response.json({}) }), "outdated");
+    assert.equal(await probeUrlHelper({ fetch: async () => { throw new Error("offline"); } }), "offline");
+});
+
+test("missing size and excess bytes fail", async () => {
+    const missing = fixture(async () => new Response("x"));
+    await assert.rejects(downloadViaHelper({ url: "x" }, missing.deps), { code: "unknown_size" });
+    const extra = fixture(async () => response("abcdefg"));
+    await assert.rejects(downloadViaHelper({ url: "x" }, extra.deps), { code: "size_changed" });
+    assert.equal(extra.state.discarded, true);
+});
