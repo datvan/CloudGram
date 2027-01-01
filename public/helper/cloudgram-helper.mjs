@@ -1075,7 +1075,7 @@ async function upstreamRequest(value, options, state, signal) {
                 const { Cookie, ...headers } = options.headers;
                 options = { ...options, headers };
             }
-            if (response.statusCode === 303 || ([301, 302].includes(response.statusCode) && options.method === "POST"))
+            if ([301, 302, 303].includes(response.statusCode) && options.method === "POST")
                 options = { method: "GET", headers: { "User-Agent": FETCH_UA } };
             continue;
         }
@@ -1123,7 +1123,11 @@ const fetchResolvers = [{
         let capture;
         try {
             capture = await state.deps.browserCapture({ pageUrl, responsePrefix: `https://api.gofile.io/contents/${id}`, signal });
-            state.gofileCaptures.set(pageUrl, state.deps.now());
+            if (!signal.aborted) state.gofileCaptures.set(pageUrl, state.deps.now());
+        } catch (err) {
+            if (!signal.aborted && err.fetchCode !== "browser_missing")
+                state.gofileCaptures.set(pageUrl, state.deps.now());
+            throw err;
         } finally {
             state.gofilePending.delete(pageUrl);
         }

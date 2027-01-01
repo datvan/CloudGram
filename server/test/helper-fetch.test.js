@@ -46,7 +46,7 @@ async function setup(t, handler, address = "8.8.8.8", now = Date.now, browserCap
             res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() }));
         }).on("error", reject);
     });
-    return { call, calls };
+    return { call, calls, port: server.address().port };
 }
 
 const page = "https://filester.me/d/abc";
@@ -228,6 +228,76 @@ test("gofile does not recapture within 60 seconds", async (t) => {
     assert.equal(result.status, 502);
     assert.equal(JSON.parse(result.body).error.code, "upstream");
     assert.equal(captures, 1);
+});
+
+test("GET redirects retain range and only retain cookies on gofile hosts", async (t) => {
+    for (const status of [301, 302, 303]) {
+        for (const host of ["cdn.gofile.io", "example.com"]) {
+            const { call, calls } = await setup(t, (url) => url.hostname === "store.gofile.io"
+                ? { status, headers: { location: `https://${host}/file` } }
+                : { status: 206, headers: { "content-range": "bytes 2-4/5" }, body: "llo" },
+            undefined, undefined, async () => captureResult(gofileFile));
+            const result = await call(gofilePage, { Range: "bytes=2-" });
+            assert.equal(result.status, 206);
+            assert.equal(result.body, "llo");
+            assert.equal(calls[1].options.headers.Range, "bytes=2-");
+            assert.equal(calls[1].options.headers.Cookie, host === "cdn.gofile.io" ? "accountToken=secret" : undefined);
+        }
+    }
+    for (const status of [301, 302, 303]) {
+        const { call, calls } = await setup(t, (url) => {
+            if (url.hostname === "filester.me") return { status, headers: { location: "https://api.example.com/resolve" } };
+            if (url.hostname === "api.example.com") return resolved();
+            return { body: "ok" };
+        });
+        assert.equal((await call(page)).body, "ok");
+        assert.equal(calls[1].options.method, "GET");
+        assert.equal(calls[1].body, undefined);
+        assert.deepEqual(calls[1].options.headers, { "User-Agent": "Mozilla/5.0 (compatible; CloudGram Helper)" });
+    }
+});
+
+test("failed gofile captures are throttled except missing browser and client abort", async (t) => {
+    for (const failure of ["browser_timeout", "browser_failed", "response", "browser_missing"]) {
+        let now = 100000;
+        let captures = 0;
+        const { call } = await setup(t, () => ({ body: "ok" }), undefined, () => now, async () => {
+            captures++;
+            if (failure === "response") return { status: 500, body: "{}" };
+            throw Object.assign(new Error(failure), { fetchCode: failure });
+        });
+        await call(gofilePage);
+        await call(gofilePage);
+        assert.equal(captures, failure === "browser_missing" ? 2 : 1, failure);
+        now += 60000;
+        await call(gofilePage);
+        assert.equal(captures, failure === "browser_missing" ? 3 : 2, failure);
+    }
+
+    let captures = 0;
+    let started;
+    const ready = new Promise((resolve) => { started = resolve; });
+    let aborted;
+    const stopped = new Promise((resolve) => { aborted = resolve; });
+    const { call, port } = await setup(t, () => ({ body: "ok" }), undefined, () => 100000, async ({ signal }) => {
+        captures++;
+        if (captures > 1) return captureResult(gofileFile);
+        started();
+        await new Promise((resolve, reject) => signal.addEventListener("abort", () => {
+            aborted();
+            reject(signal.reason);
+        }, { once: true }));
+    });
+    const req = http.get({ host: "127.0.0.1", port,
+        path: `/fetch?url=${encodeURIComponent(gofilePage)}`,
+        headers: { Origin: "http://localhost:5173", "X-CloudGram": "1" },
+    });
+    req.on("error", () => {});
+    await ready;
+    req.destroy();
+    await stopped;
+    assert.equal((await call(gofilePage)).body, "ok");
+    assert.equal(captures, 2);
 });
 
 test("gofile cookie is stripped on off-site redirects", async (t) => {
