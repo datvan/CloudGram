@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
+import http from "node:http";
+import test from "node:test";
+
+process.env.CLOUDGRAM_HELPER_NO_START = "1";
+const { startHelper } = await import("../../public/helper/cloudgram-helper.mjs");
+
+async function setup(t, handler, address = "8.8.8.8", now = Date.now) {
+    const calls = [];
+    const server = await startHelper({ port: 0, deps: {
+        extractors: [],
+        now,
+        fetchLookup: (_host, _options, cb) => cb(null, [{ address, family: 4 }]),
+        fetchRequest(url, options, callback) {
+            const req = new EventEmitter();
+            req.setTimeout = () => {};
+            req.destroy = (err) => { if (err) req.emit("error", err); };
+            req.end = (body) => {
+                const send = () => {
+                    calls.push({ url: url.href, options, body });
+                    const spec = handler(url, options, body, calls);
+                    const response = Readable.from([spec.body || ""]);
+                    response.statusCode = spec.status || 200;
+                    response.headers = spec.headers || {};
+                    callback(response);
+                };
+                if (url.hostname.startsWith("[")) return send();
+                options.lookup(url.hostname, { family: 0 }, (err) => {
+                    if (err) req.emit("error", err); else send();
+                });
+            };
+            return req;
+        },
+    } });
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const call = (url, headers = {}) => new Promise((resolve, reject) => {
+        http.get({ host: "127.0.0.1", port: server.address().port,
+            path: `/fetch?url=${encodeURIComponent(url)}`,
+            headers: { Origin: "http://localhost:5173", "X-CloudGram": "1", ...headers },
+        }, (res) => {
+            const chunks = [];
+            res.on("data", (chunk) => chunks.push(chunk));
+            res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() }));
+        }).on("error", reject);
+    });
+    return { call, calls };
+}
+
+const page = "https://filester.me/d/abc";
+const json = (value) => ({ body: JSON.stringify(value) });
+const resolved = (token = "secret") => json({ success: true, file: "file", token, name: "a b.mp4", expires_in: 1800 });
+
+test("filester resolves, streams and resumes from cached link", async (t) => {
+    const { call, calls } = await setup(t, (url, options) => url.hostname === "filester.me" ? resolved() :
+        options.headers.Range ? { status: 206, headers: { "content-length": "3", "content-range": "bytes 2-4/5" }, body: "llo" } :
+        { headers: { "content-length": "5" }, body: "hello" });
+    const first = await call(page);
+    assert.equal(first.body, "hello");
+    assert.equal(first.headers["x-file-name"], "a%20b.mp4");
+    assert.equal(first.headers["x-file-size"], "5");
+    assert.match(first.headers["access-control-expose-headers"], /X-File-Name/);
+    assert.deepEqual(JSON.parse(calls[0].body), { file_slug: "abc" });
+    assert.match(calls[1].url, /^https:\/\/cn1\.filester\.me\/v2\/file\?token=secret/);
+    const resumed = await call(page, { Range: "bytes=2-" });
+    assert.equal(resumed.status, 206);
+    assert.equal(resumed.headers["content-range"], "bytes 2-4/5");
+    assert.equal(resumed.headers["x-file-size"], "5");
+    assert.equal(resumed.body, "llo");
+    assert.equal(calls.length, 3);
+});
+
+test("expired upstream link is resolved again", async (t) => {
+    let resolves = 0;
+    const { call } = await setup(t, (url) => {
+        if (url.hostname === "filester.me") return resolved(String(++resolves));
+        return url.searchParams.get("token") === "1" ? { status: 403 } : { body: "new" };
+    });
+    assert.equal((await call(page)).body, "new");
+    assert.equal(resolves, 2);
+});
+
+test("cached link expires at the resolver deadline", async (t) => {
+    let now = Date.now();
+    let resolves = 0;
+    const { call } = await setup(t, (url) => {
+        if (url.hostname === "filester.me") return resolved(String(++resolves));
+        return { body: url.searchParams.get("token") };
+    }, "8.8.8.8", () => now);
+    assert.equal((await call(page)).body, "1");
+    now += 1800000;
+    assert.equal((await call(page)).body, "2");
+    assert.equal(resolves, 2);
+});
+
+test("redirect to private literal and private DNS are blocked", async (t) => {
+    const first = await setup(t, () => ({ status: 302, headers: { location: "https://127.0.0.1/secret" } }));
+    const redirect = await first.call("https://example.com/file");
+    assert.equal(redirect.status, 403);
+    assert.equal(JSON.parse(redirect.body).error.code, "blocked_address");
+    const second = await setup(t, () => { throw new Error("must not connect"); }, "10.0.0.1");
+    const dns = await second.call("https://example.com/file");
+    assert.equal(dns.status, 403);
+    assert.equal(JSON.parse(dns.body).error.code, "blocked_address");
+});
+
+test("IPv6 transition addresses are blocked", async (t) => {
+    const { call } = await setup(t, () => { throw new Error("must not connect"); });
+    for (const address of ["2002:0a00:0001::1", "2001:0:c000:201::1"]) {
+        const response = await call(`https://[${address}]/file`);
+        assert.equal(response.status, 403);
+        assert.equal(JSON.parse(response.body).error.code, "blocked_address");
+    }
+});
+
+test("HTML, unsupported ranges, invalid URLs and foreign origins are rejected", async (t) => {
+    const { call } = await setup(t, (url) => url.pathname === "/html" ?
+        { headers: { "content-type": "text/html; charset=utf-8" }, body: "page" } : { body: "file" });
+    for (const [url, headers, status, code] of [
+        ["https://example.com/html", {}, 415, "not_a_file"],
+        ["https://example.com/file", { Range: "bytes=5-" }, 502, "range_unsupported"],
+        ["http://example.com/file", {}, 400, "bad_url"],
+    ]) {
+        const result = await call(url, headers);
+        assert.equal(result.status, status);
+        assert.equal(JSON.parse(result.body).error.code, code);
+    }
+    assert.equal((await call("https://example.com/file", { Origin: "https://evil.example" })).status, 403);
+});
+
+test("direct filename star is decoded and encoded for the browser", async (t) => {
+    const { call } = await setup(t, () => ({ headers: { "content-disposition": "attachment; filename*=UTF-8''hello%20world.txt" }, body: "x" }));
+    assert.equal((await call("https://example.com/file")).headers["x-file-name"], "hello%20world.txt");
+});

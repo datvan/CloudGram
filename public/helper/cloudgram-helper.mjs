@@ -14,6 +14,9 @@
 // Pieces are cut by copying the streams (no re-encoding, no quality loss),
 // so neither CPU nor GPU encoding is involved. Stop it with Ctrl+C.
 import http from "node:http";
+import https from "node:https";
+import dns from "node:dns";
+import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -840,6 +843,203 @@ async function handleConvert(req, res, url, route, state) {
     return reply(res, 200, { received: job.received });
 }
 
+// All DNS answers are checked and the checked address is passed directly to
+// the socket. Literal addresses bypass lookup, so they are checked separately.
+function publicAddress(address) {
+    const family = net.isIP(address);
+    if (family === 4) {
+        const [a, b, c] = address.split(".").map(Number);
+        return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
+            (a === 100 && b >= 64 && b <= 127) ||
+            (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+            (a === 192 && (b === 168 || b === 0 || (b === 88 && c === 99))) ||
+            (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+            (a === 203 && b === 0 && c === 113));
+    }
+    if (family !== 6 || address.includes(".") || address.includes("%")) return false;
+    const parts = address.toLowerCase().split("::");
+    if (parts.length > 2) return false;
+    const left = parts[0] ? parts[0].split(":") : [];
+    const right = parts[1] ? parts[1].split(":") : [];
+    const words = [...left, ...Array(parts.length === 2 ? 8 - left.length - right.length : 0).fill("0"), ...right].map((x) => parseInt(x, 16));
+    // Globally routed unicast only; excludes mapped, ULA, link-local and multicast.
+    return words.length === 8 && (words[0] & 0xe000) === 0x2000 &&
+        words[0] !== 0x2002 &&
+        !(words[0] === 0x2001 && (words[1] === 0 || words[1] === 0xdb8));
+}
+
+function fetchFailure(code) {
+    return Object.assign(new Error(code), { fetchCode: code });
+}
+
+function checkedUrl(value) {
+    let url;
+    try { url = new URL(value); } catch { throw fetchFailure("bad_url"); }
+    if (url.protocol !== "https:" || url.username || url.password)
+        throw fetchFailure("bad_url");
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    if (net.isIP(hostname) && !publicAddress(hostname))
+        throw fetchFailure("blocked_address");
+    return url;
+}
+
+function fetchLookup(lookup) {
+    return (hostname, options, callback) => {
+        lookup(hostname, { all: true, verbatim: true }, (err, addresses) => {
+            if (err) return callback(err);
+            if (!addresses.length || addresses.some((entry) => !publicAddress(entry.address)))
+                return callback(fetchFailure("blocked_address"));
+            const matching = options.family
+                ? addresses.filter((entry) => entry.family === options.family)
+                : addresses;
+            if (!matching.length) return callback(fetchFailure("upstream"));
+            if (options.all) return callback(null, matching);
+            callback(null, matching[0].address, matching[0].family);
+        });
+    };
+}
+
+async function upstreamRequest(value, options, state, signal) {
+    let url = checkedUrl(value);
+    for (let redirects = 0; ; redirects++) {
+        const response = await new Promise((resolve, reject) => {
+            const request = state.deps.fetchRequest(url, {
+                method: options.method || "GET",
+                headers: options.headers,
+                lookup: fetchLookup(state.deps.fetchLookup),
+                agent: false,
+                signal,
+            }, resolve);
+            request.setTimeout(60000, () => request.destroy(fetchFailure("upstream")));
+            request.on("error", reject);
+            request.end(options.body);
+        });
+        if ([301, 302, 303, 307, 308].includes(response.statusCode) && response.headers.location) {
+            response.destroy();
+            if (redirects >= 5) throw fetchFailure("upstream");
+            try { url = checkedUrl(new URL(response.headers.location, url).href); }
+            catch (err) { throw err.fetchCode === "blocked_address" ? err : fetchFailure("upstream"); }
+            if (response.statusCode === 303 || ([301, 302].includes(response.statusCode) && options.method === "POST"))
+                options = { method: "GET", headers: { "User-Agent": FETCH_UA } };
+            continue;
+        }
+        return { response, url };
+    }
+}
+
+const FETCH_UA = "Mozilla/5.0 (compatible; CloudGram Helper)";
+const fetchResolvers = [{
+    match: (url) => url.hostname === "filester.me" && /^\/d\/[^/]+\/?$/.test(url.pathname),
+    async resolve(url, state, signal) {
+        const slug = decodeURIComponent(url.pathname.split("/")[2]);
+        const body = JSON.stringify({ file_slug: slug });
+        const { response } = await upstreamRequest("https://filester.me/v2/api/public/download", {
+            method: "POST", body,
+            headers: { "User-Agent": FETCH_UA, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+        }, state, signal);
+        if (response.statusCode === 404) { response.destroy(); throw fetchFailure("not_found"); }
+        if (response.statusCode !== 200) { response.destroy(); throw fetchFailure("upstream"); }
+        let text = "";
+        for await (const chunk of response) {
+            text += chunk;
+            if (text.length > 1024 * 1024) { response.destroy(); throw fetchFailure("upstream"); }
+        }
+        let data;
+        try { data = JSON.parse(text); } catch { throw fetchFailure("upstream"); }
+        if (!data.success || !data.file || !data.token || !data.name) throw fetchFailure("upstream");
+        const server = checkedUrl(data.server || "https://cn1.filester.me");
+        const link = new URL(`/v2/${data.file}`, server);
+        link.searchParams.set("token", data.token);
+        link.searchParams.set("download", "true");
+        link.searchParams.set("n", data.name);
+        return { url: checkedUrl(link.href).href, name: data.name,
+            expires: state.deps.now() + (Number(data.expires_in) > 0 ? Number(data.expires_in) * 1000 : 1800000) };
+    },
+}, {
+    match: () => true,
+    async resolve(url) { return { url: url.href, expires: Infinity }; },
+}];
+
+function fetchName(headers, url, fallback) {
+    const disposition = headers["content-disposition"] || "";
+    const extended = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(disposition);
+    const ordinary = /filename\s*=\s*(?:"([^"]*)"|([^;]*))/i.exec(disposition);
+    let name = extended?.[1] || ordinary?.[1] || ordinary?.[2]?.trim() || fallback || url.pathname.split("/").pop() || "download";
+    if (extended || (!ordinary && !fallback)) {
+        try { name = decodeURIComponent(name); } catch { /* retain original */ }
+    }
+    return safeName(name);
+}
+
+async function handleFetch(req, res, url, state) {
+    const controller = new AbortController();
+    const close = () => { if (!res.writableFinished) controller.abort(); };
+    res.once("close", close);
+    try {
+        const page = checkedUrl(url.searchParams.get("url") || "");
+        const range = req.headers.range;
+        const match = range && /^bytes=(\d+)-$/.exec(range);
+        if (range && !match) throw fetchFailure("range_unsupported");
+        const key = page.href;
+        const resolver = fetchResolvers.find((entry) => entry.match(page));
+        let entry = state.fetchCache.get(key);
+        if (!entry || entry.expires <= state.deps.now()) {
+            entry = await resolver.resolve(page, state, controller.signal);
+            state.fetchCache.set(key, entry);
+        }
+        let result;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            result = await upstreamRequest(entry.url, {
+                headers: { "User-Agent": FETCH_UA, ...(range ? { Range: range } : {}) },
+            }, state, controller.signal);
+            if (attempt === 0 && [401, 403, 404, 410].includes(result.response.statusCode)) {
+                result.response.destroy();
+                state.fetchCache.delete(key);
+                entry = await resolver.resolve(page, state, controller.signal);
+                state.fetchCache.set(key, entry);
+                continue;
+            }
+            break;
+        }
+        const { response, url: finalUrl } = result;
+        const status = response.statusCode;
+        if (status !== 200 && status !== 206) {
+            response.destroy();
+            throw fetchFailure([404, 410].includes(status) ? "not_found" : "upstream");
+        }
+        if (match && Number(match[1]) > 0 && status === 200) {
+            response.destroy(); throw fetchFailure("range_unsupported");
+        }
+        if (/^\s*text\/html(?:\s*;|$)/i.test(response.headers["content-type"] || "")) {
+            response.destroy(); throw fetchFailure("not_a_file");
+        }
+        const contentRange = response.headers["content-range"];
+        if (status === 206 && !/^bytes \d+-\d+\/(?:\d+|\*)$/i.test(contentRange || "")) {
+            response.destroy(); throw fetchFailure("upstream");
+        }
+        const length = response.headers["content-length"];
+        const total = status === 206 ? contentRange.split("/")[1] : length;
+        const headers = {
+            "Content-Type": "application/octet-stream",
+            "Cache-Control": "no-store",
+            "X-File-Name": encodeURIComponent(fetchName(response.headers, finalUrl, entry.name)),
+        };
+        if (length !== undefined) headers["Content-Length"] = length;
+        if (status === 206) headers["Content-Range"] = contentRange;
+        if (total !== undefined && /^\d+$/.test(total)) headers["X-File-Size"] = total;
+        res.writeHead(status, headers);
+        await pipeline(response, res);
+    } catch (err) {
+        if (res.destroyed) return;
+        if (res.headersSent) return res.destroy();
+        const code = err.fetchCode || "upstream";
+        const status = { bad_url: 400, blocked_address: 403, not_found: 404, not_a_file: 415, range_unsupported: 502, upstream: 502 }[code] || 502;
+        reply(res, status, { error: { code } });
+    } finally {
+        res.removeListener("close", close);
+    }
+}
+
 function reply(res, code, body) {
     res.writeHead(code, { "Content-Type": "application/json" });
     res.end(JSON.stringify(body));
@@ -906,6 +1106,11 @@ async function handle(req, res, state) {
         "Access-Control-Expose-Headers",
         "Content-Length, Content-Range, Accept-Ranges",
     );
+    if (req.method === "GET" && url.pathname === "/fetch")
+        res.setHeader(
+            "Access-Control-Expose-Headers",
+            "Content-Length, Content-Range, Accept-Ranges, X-File-Name, X-File-Size",
+        );
     // Chrome asks before a public page may reach a local program
     res.setHeader("Access-Control-Allow-Private-Network", "true");
     res.setHeader("Access-Control-Max-Age", "600");
@@ -914,6 +1119,9 @@ async function handle(req, res, state) {
         return res.end();
     }
     if (req.headers["x-cloudgram"] !== "1") return deny("header");
+
+    if (req.method === "GET" && url.pathname === "/fetch")
+        return handleFetch(req, res, url, state);
 
     if (isExtract) return handleExtract(req, res, url, route, state);
     if (route[0] === "convert") {
@@ -936,6 +1144,7 @@ async function handle(req, res, state) {
             ffmpeg: has(FFMPEG),
             ffprobe: has(FFPROBE),
             convert: true,
+            fetch: true,
         });
 
     if (req.method === "POST" && url.pathname === "/jobs") {
@@ -2195,6 +2404,8 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         base: deps.jobBase || os.tmpdir(),
         deps: {
             now: deps.now || Date.now,
+            fetchRequest: deps.fetchRequest || https.request,
+            fetchLookup: deps.fetchLookup || dns.lookup,
             statfs: deps.statfs || fs.promises.statfs,
             open: deps.open || fs.promises.open,
             opendir: deps.opendir || fs.promises.opendir,
@@ -2208,6 +2419,7 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         },
         extractors: deps.extractors ?? (await findExtractors()),
         jobs: new Map(),
+        fetchCache: new Map(),
     };
     const root = path.join(state.base, "cloudgram-helper-extract");
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
