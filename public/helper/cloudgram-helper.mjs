@@ -14,6 +14,7 @@
 // Pieces are cut by copying the streams (no re-encoding, no quality loss),
 // so neither CPU nor GPU encoding is involved. Stop it with Ctrl+C.
 import http from "node:http";
+import { StringDecoder } from "node:string_decoder";
 import https from "node:https";
 import dns from "node:dns";
 import net from "node:net";
@@ -870,6 +871,153 @@ function publicAddress(address) {
 
 function fetchFailure(code) {
     return Object.assign(new Error(code), { fetchCode: code });
+}
+
+function findBrowser() {
+    const roots = [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA].filter(Boolean);
+    const choices = [
+        ["Google/Chrome/Application/chrome.exe", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"],
+        ["Microsoft/Edge/Application/msedge.exe", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"],
+        ["BraveSoftware/Brave-Browser/Application/brave.exe", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "/usr/bin/brave-browser", "/usr/bin/brave"],
+    ];
+    for (const [windows, ...others] of choices) {
+        for (const candidate of [...roots.map((root) => path.join(root, windows)), ...others]) {
+            if (fs.existsSync(candidate)) return candidate;
+        }
+    }
+    return null;
+}
+
+let browserQueue = Promise.resolve();
+const browserChildren = new Set();
+process.once("exit", () => {
+    for (const child of browserChildren) child.kill();
+});
+
+export function browserCapture(options, deps = {}) {
+    const { pageUrl, signal } = options;
+    if (typeof pageUrl !== "string" || !/^https:\/\/gofile\.io\/d\/[A-Za-z0-9-]{4,64}$/.test(pageUrl)) {
+        return Promise.reject(fetchFailure("bad_url"));
+    }
+    const task = browserQueue.then(() => captureBrowser(options, deps));
+    browserQueue = task.catch(() => {});
+    return task;
+}
+
+async function captureBrowser({ pageUrl, responsePrefix, signal, timeoutMs = 45000 }, deps) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    const browser = await (deps.findBrowser || findBrowser)();
+    if (!browser) throw fetchFailure("browser_missing");
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+
+    let child;
+    try {
+        child = (deps.spawn || spawn)(browser, [
+            "--headless=new", "--remote-debugging-pipe",
+            `--user-data-dir=${deps.profileDir || path.join(process.env.LOCALAPPDATA || os.homedir(), "CloudGramHelper", "browser")}`,
+            "--no-first-run", "--no-default-browser-check", "about:blank",
+        ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], shell: false, windowsHide: true });
+    } catch {
+        throw fetchFailure("browser_failed");
+    }
+    browserChildren.add(child);
+    let exited = false;
+    let finished = false;
+    let timer;
+    let abort;
+    let fail;
+    const pending = new Map();
+    let nextId = 0;
+    let buffer = "";
+    const decoder = new StringDecoder("utf8");
+    let sessionId;
+    let selected;
+    let capturing = false;
+    const methods = new Map();
+    const closed = new Promise((resolve) => {
+        child.once("exit", () => {
+            exited = true;
+            resolve();
+            if (!finished) fail(fetchFailure("browser_failed"));
+        });
+    });
+    const result = new Promise((resolve, reject) => {
+        fail = reject;
+        const send = (method, params = {}, session) => new Promise((ok, bad) => {
+            const id = ++nextId;
+            pending.set(id, { ok, bad });
+            try {
+                child.stdio[3].write(JSON.stringify({ id, method, params, ...(session ? { sessionId: session } : {}) }) + "\0");
+            } catch {
+                pending.delete(id);
+                bad(fetchFailure("browser_failed"));
+            }
+        });
+        child.once("error", () => fail(fetchFailure("browser_failed")));
+        child.stdio[3].on("error", () => fail(fetchFailure("browser_failed")));
+        child.stdio[4].on("error", () => fail(fetchFailure("browser_failed")));
+        child.stdio[4].on("data", (chunk) => {
+            buffer += decoder.write(chunk);
+            let end;
+            while ((end = buffer.indexOf("\0")) !== -1) {
+                const frame = buffer.slice(0, end);
+                buffer = buffer.slice(end + 1);
+                let message;
+                try { message = JSON.parse(frame); } catch { fail(fetchFailure("browser_failed")); return; }
+                if (message.id) {
+                    const request = pending.get(message.id);
+                    if (request) {
+                        pending.delete(message.id);
+                        if (message.error) request.bad(fetchFailure("browser_failed"));
+                        else request.ok(message.result || {});
+                    }
+                } else if (message.sessionId === sessionId && message.method === "Network.requestWillBeSent") {
+                    methods.set(message.params.requestId, message.params.request.method);
+                } else if (message.sessionId === sessionId && message.method === "Network.responseReceived") {
+                    const { requestId, response } = message.params;
+                    if (!capturing && methods.get(requestId) === "GET" && response.url.startsWith(responsePrefix)) {
+                        capturing = true;
+                        selected = { requestId, status: response.status };
+                    }
+                } else if (message.sessionId === sessionId && message.method === "Network.loadingFinished" && selected?.requestId === message.params.requestId) {
+                    const captured = selected;
+                    selected = null;
+                    Promise.all([
+                        send("Network.getResponseBody", { requestId: captured.requestId }, sessionId),
+                    ]).then(async ([body]) => {
+                        const cookies = await send("Network.getCookies", { urls: ["https://gofile.io/", "https://api.gofile.io/"] }, sessionId);
+                        resolve({ status: captured.status, body: body.base64Encoded ? Buffer.from(body.body, "base64").toString("utf8") : body.body, cookies: cookies.cookies.map(({ name, value, domain }) => ({ name, value, domain })) });
+                    }).catch(fail);
+                }
+            }
+        });
+        timer = setTimeout(() => fail(fetchFailure("browser_timeout")), timeoutMs);
+        abort = () => fail(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        signal?.addEventListener("abort", abort, { once: true });
+        (async () => {
+            const target = await send("Target.createTarget", { url: "about:blank" });
+            const attached = await send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+            sessionId = attached.sessionId;
+            await send("Network.enable", {}, sessionId);
+            await send("Page.navigate", { url: pageUrl }, sessionId);
+        })().catch(fail);
+    });
+    try {
+        return await result;
+    } finally {
+        finished = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        if (!exited) {
+            try { child.stdio[3].write(JSON.stringify({ id: ++nextId, method: "Browser.close", params: {} }) + "\0"); } catch {}
+            let killTimer;
+            await Promise.race([closed, new Promise((resolve) => {
+                killTimer = setTimeout(() => { child.kill(); resolve(); }, 3000);
+            })]);
+            clearTimeout(killTimer);
+        }
+        browserChildren.delete(child);
+    }
 }
 
 function checkedUrl(value) {
