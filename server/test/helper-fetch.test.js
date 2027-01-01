@@ -36,9 +36,9 @@ async function setup(t, handler, address = "8.8.8.8", now = Date.now, browserCap
         },
     } });
     t.after(() => new Promise((resolve) => server.close(resolve)));
-    const call = (url, headers = {}) => new Promise((resolve, reject) => {
+    const call = (url, headers = {}, route = "fetch") => new Promise((resolve, reject) => {
         http.get({ host: "127.0.0.1", port: server.address().port,
-            path: `/fetch?url=${encodeURIComponent(url)}`,
+            path: `/${route}?url=${encodeURIComponent(url)}`,
             headers: { Origin: "http://localhost:5173", "X-CloudGram": "1", ...headers },
         }, (res) => {
             const chunks = [];
@@ -138,6 +138,64 @@ test("direct filename star is decoded and encoded for the browser", async (t) =>
 const gofilePage = "https://gofile.io/d/abcd";
 const gofileFile = { type: "file", name: "sample.txt", link: "https://store.gofile.io/file" };
 const captureResult = (data) => ({ status: 200, body: JSON.stringify({ status: "ok", data }), cookies: [{ name: "accountToken", value: "secret", domain: ".gofile.io" }] });
+
+test("gofile lists and independently fetches folder children with shared captures", async (t) => {
+    let now = 100000;
+    let captures = 0;
+    const folder = {
+        type: "folder", name: "folder", childrenCount: 2,
+        children: {
+            a: { type: "file", name: "first.bin", size: 5, link: "https://store.gofile.io/a" },
+            b: { type: "file", name: "second.bin", size: 5, link: "https://store.gofile.io/b" },
+        },
+    };
+    const { call, calls } = await setup(t, (url, options) => {
+        if (url.pathname === "/a") return { status: captures > 1 ? 403 : 200, body: "first" };
+        if (options.headers.Range) return captures === 1
+            ? { status: 403 }
+            : { status: 206, headers: { "content-range": "bytes 2-4/5" }, body: "llo" };
+        return { body: "hello" };
+    }, undefined, () => now, async () => { captures++; return captureResult(folder); });
+    const listing = await call(gofilePage, {}, "list");
+    assert.deepEqual(JSON.parse(listing.body), { name: "folder", files: [
+        { id: "a", name: "first.bin", size: 5 }, { id: "b", name: "second.bin", size: 5 },
+    ] });
+    assert.equal((await call(gofilePage + "#a")).body, "first");
+    assert.equal((await call(gofilePage + "#b")).body, "hello");
+    assert.equal(captures, 1);
+    assert.equal((await call(gofilePage)).status, 422);
+    assert.equal((await call(gofilePage + "#missing")).status, 404);
+    assert.equal((await call(gofilePage, { Origin: "https://evil.example" }, "list")).status, 403);
+    now += 60000;
+    const range = await call(gofilePage + "#b", { Range: "bytes=2-" });
+    assert.equal(range.status, 206);
+    assert.equal(range.body, "llo");
+    assert.equal(calls.at(-1).options.headers.Range, "bytes=2-");
+    now += 60000;
+    assert.equal((await call(gofilePage + "#a")).status, 502);
+    assert.equal((await call(gofilePage + "#b")).body, "hello");
+    assert.equal(captures, 3);
+});
+
+test("gofile refuses incomplete folders and lists unavailable files", async (t) => {
+    const file = { type: "file", name: "item.bin", size: 1, isFrozen: true };
+    for (const capture of [
+        captureResult({ type: "folder", children: { a: file, b: { type: "folder" } } }),
+        { ...captureResult({ type: "folder", children: { a: file } }), body: JSON.stringify({ status: "ok", metadata: { hasNextPage: true }, data: { type: "folder", children: { a: file } } }) },
+        captureResult({ type: "folder", childrenCount: 2, children: { a: file } }),
+    ]) {
+        let now = 100000;
+        const { call } = await setup(t, () => ({ body: "unexpected" }), undefined, () => now, async () => capture);
+        assert.equal((await call(gofilePage, {}, "list")).status, 422);
+        now += 60000;
+        assert.equal((await call(gofilePage + "#a")).status, 422);
+    }
+    const { call } = await setup(t, () => ({ body: "ok" }), undefined, undefined, async () =>
+        captureResult({ type: "folder", name: "folder", children: { a: file, b: { ...file, isFrozen: false, link: "https://store.gofile.io/b" } } }));
+    assert.equal(JSON.parse((await call(gofilePage, {}, "list")).body).files.length, 2);
+    assert.equal((await call(gofilePage + "#a")).status, 409);
+    assert.equal((await call(gofilePage + "#b")).body, "ok");
+});
 
 test("gofile file and single-file folder stream with cookie", async (t) => {
     for (const data of [gofileFile, { type: "folder", children: { a: gofileFile } }]) {

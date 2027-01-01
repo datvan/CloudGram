@@ -1113,9 +1113,34 @@ const fetchResolvers = [{
     },
 }, {
     match: (url) => url.hostname === "gofile.io" && /^\/d\/[A-Za-z0-9-]{4,64}\/?$/.test(url.pathname),
-    async resolve(url, state, signal) {
+    async resolve(url, state, signal, previous) {
+        let capture = await gofileCapture(url, state, signal, previous);
+        const child = url.hash ? decodeURIComponent(url.hash.slice(1)) : null;
+        const select = () => child ? capture.files.find((file) => file.id === child) :
+            capture.files.length === 1 ? capture.files[0] : null;
+        let file = select();
+        if (((child && !file) || (file && (file.isFrozen || file.overloaded || !file.link))) &&
+            state.deps.now() - capture.time >= 60000) {
+            capture = await gofileCapture(url, state, signal, capture);
+            file = select();
+        }
+        if (!file) throw fetchFailure(child ? "not_found" : "folder_unsupported");
+        if (file.isFrozen || file.overloaded || !file.link) throw fetchFailure("file_unavailable");
+        let link;
+        try { link = checkedUrl(file.link); } catch { throw fetchFailure("upstream"); }
+        if (!link.hostname.endsWith(".gofile.io")) throw fetchFailure("upstream");
+        return { url: link.href, name: file.name, cookie: capture.cookie, gofile: true, capture, expires: Infinity };
+    },
+}, {
+    match: () => true,
+    async resolve(url) { return { url: url.href, expires: Infinity }; },
+}];
+ 
+async function gofileCapture(url, state, signal, previous) {
         const id = url.pathname.split("/")[2];
         const pageUrl = `https://gofile.io/d/${id}`;
+        const cached = state.gofilePages.get(pageUrl);
+        if (cached && (!previous || cached !== previous)) return cached;
         const last = state.gofileCaptures.get(pageUrl);
         if (last !== undefined && state.deps.now() - last < 60000) throw fetchFailure("upstream");
         if (state.gofilePending.has(pageUrl)) throw fetchFailure("upstream");
@@ -1141,24 +1166,21 @@ const fetchResolvers = [{
         const data = result.data;
         if (data.canAccess === false)
             throw fetchFailure(data.password || data.hasPassword || data.passwordProtected ? "password_protected" : "not_found");
-        let file = data;
+        let files;
         if (data.type === "folder") {
-            const children = Object.values(data.children || {});
-            if (children.length !== 1 || children[0]?.type !== "file") throw fetchFailure("folder_unsupported");
-            file = children[0];
-        } else if (data.type !== "file") throw fetchFailure("upstream");
-        if (file.isFrozen || file.overloaded || !file.link) throw fetchFailure("file_unavailable");
-        let link;
-        try { link = checkedUrl(file.link); } catch { throw fetchFailure("upstream"); }
-        if (!link.hostname.endsWith(".gofile.io")) throw fetchFailure("upstream");
+            const children = Object.entries(data.children || {});
+            if (!children.length || children.some(([, file]) => file?.type !== "file") ||
+                (result.metadata?.hasNextPage || data.metadata?.hasNextPage) || children.length < data.childrenCount)
+                throw fetchFailure("folder_unsupported");
+            files = children.map(([key, file]) => ({ ...file, id: file.id || key }));
+        } else if (data.type === "file") files = [{ ...data, id: data.id || id }];
+        else throw fetchFailure("upstream");
         const cookie = capture.cookies?.find((item) => item.name === "accountToken" && item.value && /^\.?gofile\.io$/.test(item.domain || ""));
         if (!cookie || /[;\r\n]/.test(cookie.value)) throw fetchFailure("upstream");
-        return { url: link.href, name: file.name, cookie: `accountToken=${cookie.value}`, gofile: true, expires: Infinity };
-    },
-}, {
-    match: () => true,
-    async resolve(url) { return { url: url.href, expires: Infinity }; },
-}];
+        const page = { name: data.name, files, cookie: `accountToken=${cookie.value}`, time: state.deps.now() };
+        state.gofilePages.set(pageUrl, page);
+        return page;
+}
 
 function fetchName(headers, url, fallback) {
     const disposition = headers["content-disposition"] || "";
@@ -1177,16 +1199,24 @@ async function handleFetch(req, res, url, state) {
     res.once("close", close);
     try {
         const page = checkedUrl(url.searchParams.get("url") || "");
+        const resolver = fetchResolvers.find((entry) => entry.match(page));
+        const gofile = resolver === fetchResolvers[1];
+        if (url.pathname === "/list") {
+            if (!gofile) throw fetchFailure("bad_url");
+            const key = `https://gofile.io/d/${page.pathname.split("/")[2]}`;
+            const cached = state.gofilePages.get(key);
+            const capture = await gofileCapture(page, state, controller.signal,
+                cached && state.deps.now() - cached.time >= 60000 ? cached : undefined);
+            return reply(res, 200, { name: capture.name, files: capture.files.map(({ id, name, size }) => ({ id, name, size: size ?? null })) });
+        }
         const range = req.headers.range;
         const match = range && /^bytes=(\d+)-$/.exec(range);
         if (range && !match) throw fetchFailure("range_unsupported");
-        const resolver = fetchResolvers.find((entry) => entry.match(page));
-        const key = page.hostname === "gofile.io" && resolver !== fetchResolvers.at(-1)
-            ? `https://gofile.io${page.pathname.replace(/\/$/, "")}` : page.href;
-        let entry = state.fetchCache.get(key);
+        const key = page.href;
+        let entry = gofile ? undefined : state.fetchCache.get(key);
         if (!entry || entry.expires <= state.deps.now()) {
             entry = await resolver.resolve(page, state, controller.signal);
-            state.fetchCache.set(key, entry);
+            if (!gofile) state.fetchCache.set(key, entry);
         }
         let result;
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -1196,15 +1226,15 @@ async function handleFetch(req, res, url, state) {
             }, state, controller.signal);
             if (attempt === 0 && (result.expired || [401, 403, 404, 410].includes(result.response.statusCode))) {
                 result.response.destroy();
-                state.fetchCache.delete(key);
-                entry = await resolver.resolve(page, state, controller.signal);
-                state.fetchCache.set(key, entry);
+                if (!gofile) state.fetchCache.delete(key);
+                entry = await resolver.resolve(page, state, controller.signal, entry.capture);
+                if (!gofile) state.fetchCache.set(key, entry);
                 continue;
             }
             break;
         }
         const { response, url: finalUrl } = result;
-        if (result.expired) { response.destroy(); state.fetchCache.delete(key); throw fetchFailure("upstream"); }
+        if (result.expired) { response.destroy(); if (!gofile) state.fetchCache.delete(key); throw fetchFailure("upstream"); }
         const status = response.statusCode;
         if (status !== 200 && status !== 206) {
             response.destroy();
@@ -1323,7 +1353,7 @@ async function handle(req, res, state) {
     }
     if (req.headers["x-cloudgram"] !== "1") return deny("header");
 
-    if (req.method === "GET" && url.pathname === "/fetch")
+    if (req.method === "GET" && ["/fetch", "/list"].includes(url.pathname))
         return handleFetch(req, res, url, state);
 
     if (isExtract) return handleExtract(req, res, url, route, state);
@@ -1348,6 +1378,7 @@ async function handle(req, res, state) {
             ffprobe: has(FFPROBE),
             convert: true,
             fetch: true,
+            folders: true,
             sites: ["filester", "gofile"],
         });
 
@@ -2626,6 +2657,7 @@ export async function startHelper({ port = PORT, deps = {} } = {}) {
         jobs: new Map(),
         fetchCache: new Map(),
         gofileCaptures: new Map(),
+        gofilePages: new Map(),
         gofilePending: new Set(),
     };
     const root = path.join(state.base, "cloudgram-helper-extract");
