@@ -67,6 +67,9 @@ function record(evt, fields, scope) {
     ring.push(result.event);
     if (ring.length > 500) ring.shift();
     queue.push({ event: result.event, scope });
+    // A 874-file drop emitted ~1000 events in 3 s and overflowed the queue
+    // before the 5 s timer fired (VPS log, 2026-11-22): drain early instead.
+    if (queue.length >= 100 && !sending) flush();
     if (queue.length > 500) {
         const removed = queue.shift();
         countLost(1, removed.scope);

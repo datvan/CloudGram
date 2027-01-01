@@ -4,7 +4,12 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { sanitizeDiag } from "../diagSchema.js";
 
-async function load(throws = false, folders = [], windowExtra = {}) {
+async function load(
+    throws = false,
+    folders = [],
+    windowExtra = {},
+    folderLoader = async () => folders,
+) {
     const source = async (path) =>
         (await readFile(new URL(path, import.meta.url), "utf8"))
             .replace(/^import [\s\S]*?;\r?\n/gm, "")
@@ -45,7 +50,7 @@ async function load(throws = false, folders = [], windowExtra = {}) {
         },
         clearTimeout: (id) => timers.delete(id),
         uploadScope: () => ({}),
-        loadFolders: async () => folders,
+        loadFolders: folderLoader,
         saveFolders: async () => {},
         uuid4: () => "id",
     });
@@ -912,4 +917,247 @@ test("a picked folder is compared with remembered ones, and one that never answe
     assert.ok(steps.includes("sameEntry:end"));
     assert.ok(steps.includes("saveFolders:end"));
     assert.ok(!JSON.stringify(events()).includes("secret-token"));
+});
+
+async function loadSendBatch(throwing = false) {
+    const read = async (path) =>
+        (await readFile(new URL(path, import.meta.url), "utf8"))
+            .replace(/^import [\s\S]*?;\r?\n/gm, "")
+            .replace(/\bexport /g, "");
+    let logger = await read("../../src/services/diag.js");
+    if (throwing)
+        logger = logger.replace(
+            "function diag(evt, fields = {}) {",
+            'function diag(evt, fields = {}) { throw new Error("injected");',
+        );
+    const app = await readFile(
+        new URL("../../src/pages/drive/DriveApp.jsx", import.meta.url),
+        "utf8",
+    );
+    const send = app.slice(
+        app.indexOf("    async function sendBatch("),
+        app.indexOf("    /** The run no longer needs"),
+    );
+    let now = 0,
+        next = 0;
+    const timers = new Map();
+    const context = vm.createContext({
+        sanitizeDiag,
+        DIAG_LOG: true,
+        UPLOAD_OWNER: false,
+        LOG_OWNER: false,
+        navigator: { userAgent: "Chrome/131" },
+        window: { addEventListener() {} },
+        document: { addEventListener() {} },
+        performance: { now: () => now },
+        Date: { now: () => now },
+        setInterval: (fn, ms) => {
+            const id = ++next;
+            timers.set(id, { fn, ms, at: now + ms });
+            return id;
+        },
+        clearInterval: (id) => timers.delete(id),
+        setScanning() {},
+        setWriteWait() {},
+        mounted: { current: true },
+        uploadEntries: async () => ({
+            queued: 0,
+            resumed: 0,
+            replaced: 0,
+            renamed: 0,
+            linked: 0,
+            skipped: 0,
+        }),
+        uploadScope: () => ({}),
+        isMedia: () => false,
+    });
+    const api = vm.runInContext(
+        `${logger}\nconst trace = (fn) => { try { fn(); } catch {} };\n${send}\n;({sendBatch, downloadDiag})`,
+        context,
+    );
+    const advance = (ms) => {
+        const end = now + ms;
+        while (true) {
+            const due = [...timers.entries()]
+                .filter(([, timer]) => timer.at <= end)
+                .sort((a, b) => a[1].at - b[1].at)[0];
+            if (!due) break;
+            now = due[1].at;
+            due[1].at += due[1].ms;
+            due[1].fn();
+        }
+        now = end;
+    };
+    const run = {
+        diagId: "abc123",
+        asMedia: false,
+        removeOriginal: true,
+        counts: {
+            queued: 0,
+            resumed: 0,
+            replaced: 0,
+            renamed: 0,
+            linked: 0,
+            skipped: 0,
+        },
+    };
+    return { api, run, advance, events: () => JSON.parse(api.downloadDiag()) };
+}
+
+test("50 pending root queries identify queryAll and trigger permission watchdog", async () => {
+    const { api, run, advance, events } = await loadSendBatch();
+    const entries = Array.from({ length: 50 }, () => ({
+        handle: { root: { queryPermission: () => new Promise(() => {}) } },
+    }));
+    api.sendBatch(run, entries);
+    advance(15000);
+    const steps = events().filter((event) => event.evt === "upload.step");
+    assert.deepEqual(
+        steps.map((event) => [event.step, event.phase, event.n]),
+        [["queryAll", "start", 50]],
+    );
+    assert.equal(
+        events().find((event) => event.evt === "run.stall")?.stage,
+        "perm",
+    );
+});
+
+test("a blocked folder database reports loadFolders start only", async () => {
+    const { api, events } = await load(
+        false,
+        [],
+        {},
+        () => new Promise(() => {}),
+    );
+    api.askToWrite(
+        Array.from({ length: 50 }, () => entry(async () => "granted")),
+        { diagId: "abc123" },
+    );
+    assert.deepEqual(
+        events()
+            .filter((event) => event.evt === "upload.step")
+            .map((event) => `${event.step}:${event.phase}`),
+        ["loadFolders:start"],
+    );
+});
+
+test("outer permission watchdog remains open when inner permission settles", async () => {
+    const { api, advance, events } = await load();
+    const run = { diagId: "abc123", diagPermOuter: true };
+    assert.equal(
+        await api.waitForWrite(
+            [entry(async () => "granted")],
+            run,
+            new Promise(() => {}),
+        ),
+        true,
+    );
+    advance(15000);
+    assert.equal(
+        events().find((event) => event.evt === "run.stall")?.stage,
+        "perm",
+    );
+});
+
+test("50 files report stored-folder and picker step timelines", async () => {
+    const send = await loadSendBatch();
+    const roots = Array.from({ length: 50 }, () => ({
+        handle: { root: { queryPermission: async () => "granted" } },
+    }));
+    assert.equal(await send.api.sendBatch(send.run, roots), undefined);
+    const querySteps = send
+        .events()
+        .filter((event) => event.evt === "upload.step")
+        .map((event) => `${event.step}:${event.phase}`);
+    assert.deepEqual(querySteps, ["queryAll:start", "queryAll:end"]);
+    console.log(`query timeline: ${querySteps.join(" -> ")}`);
+    const makeEntries = () =>
+        Array.from({ length: 50 }, () => entry(async () => "granted"));
+    const remembered = {
+        resolve: async () => ["private"],
+        queryPermission: async () => "prompt",
+        requestPermission: async () => "granted",
+    };
+    const first = await load(false, [remembered]);
+    assert.equal(
+        await first.api.askToWrite(makeEntries(), { diagId: "abc123" }),
+        true,
+    );
+    const picked = { resolve: async () => ["private"] };
+    const other = { resolve: async () => null, isSameEntry: async () => false };
+    const second = await load(false, [other], {
+        showDirectoryPicker: async () => picked,
+    });
+    assert.equal(
+        await second.api.askToWrite(makeEntries(), { diagId: "abc123" }),
+        true,
+    );
+    const names = (all) =>
+        all
+            .filter((event) => event.evt === "upload.step")
+            .map((event) => `${event.step}:${event.phase}`);
+    const storedSteps = names(first.events()),
+        pickedSteps = names(second.events());
+    assert.deepEqual(storedSteps, [
+        "loadFolders:start",
+        "loadFolders:end",
+        "resolveStored:start",
+        "resolveStored:end",
+        "queryStored:start",
+        "queryStored:end",
+        "requestStored:start",
+        "requestStored:end",
+        "resolveEach:start",
+        "resolveEach:end",
+    ]);
+    assert.deepEqual(pickedSteps, [
+        "loadFolders:start",
+        "loadFolders:end",
+        "resolveStored:start",
+        "resolveStored:end",
+        "picker:start",
+        "picker:end",
+        "sameEntry:start",
+        "sameEntry:end",
+        "saveFolders:start",
+        "saveFolders:end",
+        "resolveEach:start",
+        "resolveEach:end",
+    ]);
+    console.log(`stored timeline: ${storedSteps.join(" -> ")}`);
+    console.log(`picker timeline: ${pickedSteps.join(" -> ")}`);
+    for (const event of [
+        ...send.events(),
+        ...first.events(),
+        ...second.events(),
+    ]) {
+        const result = sanitizeDiag(event);
+        assert.equal(result.dropped, 0);
+        assert.deepEqual(result.event, event);
+    }
+});
+
+test("diagnostic exceptions do not change sendBatch or folder return values", async () => {
+    const send = await loadSendBatch(true);
+    const entries = Array.from({ length: 50 }, () => ({
+        handle: { root: { queryPermission: async () => "granted" } },
+    }));
+    assert.equal(await send.api.sendBatch(send.run, entries), undefined);
+    const folder = {
+        resolve: async () => ["private"],
+        queryPermission: async () => "prompt",
+        requestPermission: async () => "granted",
+    };
+    const pickers = await load(true, [folder]);
+    assert.equal(
+        await pickers.api.askToWrite(
+            Array.from({ length: 50 }, () => entry(async () => "granted")),
+            { diagId: "abc123" },
+        ),
+        true,
+    );
+    assert.equal(
+        await pickers.api.writeFolderFor({}, { run: { diagId: "abc123" } }),
+        folder,
+    );
 });

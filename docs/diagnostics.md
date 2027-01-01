@@ -13,6 +13,7 @@ Set `CLOUDGRAM_DIAG_LOG=0` in the API environment and restart the service to dis
 - `diag.start`: diagnostics started.
 - `diag.lost`: events lost; `n` is the count.
 - `err.global`: an uncaught client error; `errName` is its constrained name.
+- `upload.step`: start, end or failure of permission preparation, with elapsed time and counts.
 - `upload.entries.start`, `upload.entries.plan`, `upload.entries.stop`: batch size, planning counts and any stop reason.
 - `run.finish`: final counts, duration, reason and notice severity for an upload run.
 - `ui.notice`: notice severity and a fixed kind, without notice text.

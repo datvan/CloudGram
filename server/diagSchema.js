@@ -37,9 +37,11 @@ const EVENTS = {
     },
     "upload.step": {
         step: [
+            "queryAll",
             "loadFolders",
             "resolveStored",
             "queryStored",
+            "requestStored",
             "saveFolders",
             "resolveEach",
             "picker",

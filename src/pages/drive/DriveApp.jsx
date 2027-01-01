@@ -839,7 +839,11 @@ export default function DriveApp({ mode, onToggleMode }) {
                 run.skipWrite = resolve;
             });
             let allowed;
-            trace(() => diagStage(run.diagId, "perm"));
+            trace(() => {
+                run.diagPermOuter = true;
+                run.diagStage = "perm";
+                diagStage(run.diagId, "perm");
+            });
             try {
                 const roots = [
                     ...new Set(
@@ -848,13 +852,56 @@ export default function DriveApp({ mode, onToggleMode }) {
                             .filter(Boolean),
                     ),
                 ];
-                const permissions = await Promise.all(
-                    roots.map((root) =>
-                        root
-                            .queryPermission({ mode: "readwrite" })
-                            .catch(swallow("driveApp.permission", null)),
-                    ),
-                );
+                let queryStarted;
+                trace(() => {
+                    queryStarted = Date.now();
+                    diag("upload.step", {
+                        run: run.diagId,
+                        step: "queryAll",
+                        phase: "start",
+                        ms: 0,
+                        n: roots.length,
+                    });
+                });
+                let permissions;
+                try {
+                    permissions = await Promise.all(
+                        roots.map((root) =>
+                            root
+                                .queryPermission({ mode: "readwrite" })
+                                .catch(swallow("driveApp.permission", null)),
+                        ),
+                    );
+                    trace(() =>
+                        diag("upload.step", {
+                            run: run.diagId,
+                            step: "queryAll",
+                            phase: "end",
+                            ms: Date.now() - queryStarted,
+                            n: roots.length,
+                        }),
+                    );
+                } catch (error) {
+                    trace(() =>
+                        diag("upload.step", {
+                            run: run.diagId,
+                            step: "queryAll",
+                            phase: "fail",
+                            ms: Date.now() - queryStarted,
+                            n: roots.length,
+                            errName: [
+                                "Error",
+                                "TypeError",
+                                "AbortError",
+                                "NotAllowedError",
+                                "SecurityError",
+                            ].includes(error?.name)
+                                ? error.name
+                                : "Error",
+                        }),
+                    );
+                    throw error;
+                }
                 if (run.stopped || !mounted.current) return;
                 if (
                     !run.permissionDenied &&
@@ -872,7 +919,10 @@ export default function DriveApp({ mode, onToggleMode }) {
                     );
                 }
             } finally {
-                trace(() => diagStageEnd(run.diagId));
+                trace(() => {
+                    run.diagPermOuter = false;
+                    diagStageEnd(run.diagId);
+                });
                 if (mounted.current)
                     setWriteWait((current) =>
                         current?.run === run ? null : current,

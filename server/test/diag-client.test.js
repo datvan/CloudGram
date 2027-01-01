@@ -196,3 +196,24 @@ test("browser uses server sanitizer on representative fixtures", async () => {
         assert.deepEqual(h.api.sanitizeDiag(fixture), expected);
     }
 });
+
+test("a burst of per-file events drains early instead of overflowing", async () => {
+    const h = await load();
+    h.api.diag("diag.start");
+    // 1000 events in quick succession, as a 874-file drop emits, no 5 s tick
+    for (let i = 0; i < 10; i++) {
+        for (let j = 0; j < 100; j++)
+            h.api.diag("upload.enqueue", {
+                run: "abc123",
+                file: "ab12",
+                sizeB: 20,
+                ok: true,
+                kind: "new",
+            });
+        await new Promise(setImmediate);
+    }
+    await h.tick();
+    const sent = events(h.calls);
+    assert.equal(sent.filter((e) => e.evt === "upload.enqueue").length, 1000);
+    assert.equal(sent.filter((e) => e.evt === "diag.lost").length, 0);
+});

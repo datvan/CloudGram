@@ -254,23 +254,34 @@ function sameWithin(old, folder) {
 // Diagnostic only: names the await that never returns. The promise (and its
 // value or error) is handed back untouched; only a side chain reports.
 function traceStep(wait, step, make, n) {
-    const started = Date.now();
+    let started;
+    try {
+        started = Date.now();
+    } catch {
+        /* Diagnostics are optional. */
+    }
     const report = (phase, error) => {
         try {
             const name = error?.name;
             diag("upload.step", {
-                run: wait?.run?.diagId,
+                ...(wait?.run?.diagId ? { run: wait.run.diagId } : {}),
                 step,
                 phase,
-                ms: Date.now() - started,
+                ms: phase === "start" ? 0 : Date.now() - started,
                 ...(n === undefined ? {} : { n }),
                 ...(phase === "fail"
                     ? {
-                          errName:
-                              typeof name === "string" &&
-                              /^[A-Z][A-Za-z]{2,39}$/.test(name)
-                                  ? name
-                                  : "Error",
+                          errName: [
+                              "Error",
+                              "TypeError",
+                              "AbortError",
+                              "NotAllowedError",
+                              "SecurityError",
+                              "NotFoundError",
+                              "InvalidStateError",
+                          ].includes(name)
+                              ? name
+                              : "Error",
                       }
                     : {}),
             });
@@ -279,7 +290,13 @@ function traceStep(wait, step, make, n) {
         }
     };
     report("start");
-    const promise = make();
+    let promise;
+    try {
+        promise = make();
+    } catch (error) {
+        report("fail", error);
+        throw error;
+    }
     try {
         Promise.resolve(promise).then(
             () => report("end"),
@@ -367,7 +384,8 @@ function permissionEndOne(wait, item, result, outside = 0) {
         } catch {
             // Diagnostics are optional.
         }
-        if (!wait.permissions.length) diagStageEnd(wait.run?.diagId);
+        if (!wait.permissions.length && !wait.run?.diagPermOuter)
+            diagStageEnd(wait.run?.diagId);
     } catch {
         // Diagnostics are optional.
     }
@@ -389,10 +407,8 @@ async function writeFolderFor(file, wait) {
         if (wait.resolveSlow) break;
         if (
             !(await traceStep(wait, "resolveStored", () =>
-                resolveWithin(folder, file, wait).catch(
-                    swallow("pickers.writeFolder.resolve", null),
-                ),
-            ))
+                resolveWithin(folder, file, wait),
+            ).catch(swallow("pickers.writeFolder.resolve", null)))
         )
             continue;
         const mode = { mode: "readwrite" };
@@ -407,7 +423,9 @@ async function writeFolderFor(file, wait) {
             null,
             permission,
         );
-        const answer = await folder.requestPermission(mode).catch((error) => {
+        const answer = await traceStep(wait, "requestStored", () =>
+            folder.requestPermission(mode),
+        ).catch((error) => {
             permissionError(pending, error);
             return swallow("pickers.writeFolder.permission", null)(error);
         });
@@ -417,17 +435,15 @@ async function writeFolderFor(file, wait) {
     if (!window.showDirectoryPicker) return null;
     const pending = permissionWait(wait, "picker", wait.n ?? 1);
     const folder = await traceStep(wait, "picker", () =>
-        window
-            .showDirectoryPicker({
-                id: "cloudgram-originals",
-                mode: "readwrite",
-                startIn: file,
-            })
-            .catch((error) => {
-                permissionError(pending, error);
-                return swallow("pickers.writeFolder.picker", null)(error);
-            }),
-    );
+        window.showDirectoryPicker({
+            id: "cloudgram-originals",
+            mode: "readwrite",
+            startIn: file,
+        }),
+    ).catch((error) => {
+        permissionError(pending, error);
+        return swallow("pickers.writeFolder.picker", null)(error);
+    });
     if (stale()) return null;
     if (folder) {
         const others = [];
